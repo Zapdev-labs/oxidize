@@ -60,7 +60,7 @@ typedef struct OcVisionEncoder {
     bool initialized;
 } OcVisionEncoder;
 
-/* Initialize the vision encoder with a CLIP model from a GGUF. */
+/* Initialize the vision encoder from `cfg`; computes config.n_patches. */
 OcError oc_vision_init(OcVisionEncoder *enc, const OcVisionConfig *cfg);
 
 /* Set weight matrices (non-owning; caller must keep them alive). */
@@ -72,7 +72,8 @@ OcError oc_vision_set_weights(OcVisionEncoder *enc,
                                const float *cls_emb);
 
 /* Encode an image into a flat embedding vector.
- * `out_embeddings` receives `n_patches * hidden_size` floats.
+ * `out_embeddings` receives `n_patches * hidden_size` floats, or
+ * `(n_patches + 1) * hidden_size` when `cls_emb` is set (CLS first).
  * `out_len` receives the number of floats written. */
 OcError oc_vision_encode(OcVisionEncoder *enc, const OcImage *img,
                          float *out_embeddings, size_t *out_len);

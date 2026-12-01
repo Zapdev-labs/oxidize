@@ -1,13 +1,9 @@
 /*
- * grammar.h — grammar constraints for structured output (JSON, regex, CFG).
+ * grammar.h — grammar constraints for structured output (JSON, choices).
  *
- * Provides a simple grammar constraint system that filters logits during
- * sampling to ensure generated text conforms to a specified grammar (e.g.
- * JSON, specific field names, or a character-level CFG).
- *
- * This is a lightweight implementation focused on JSON schema constraints
- * and character-set filtering. Full CFG parsing (like llama.cpp's GBNF) is
- * left as a future enhancement.
+ * Filters logits during sampling so generated text conforms to a grammar:
+ * well-formed JSON, or one of a fixed set of literal strings. Full CFG
+ * parsing (llama.cpp's GBNF) is not supported.
  */
 #ifndef OXIDIZE_GRAMMAR_H
 #define OXIDIZE_GRAMMAR_H
@@ -48,7 +44,6 @@ typedef struct OcGrammarConstraint {
     size_t json_depth;
 } OcGrammarConstraint;
 
-/* Initialize a grammar constraint. */
 void oc_grammar_init(OcGrammarConstraint *g, OcGrammarType type);
 
 /* Initialize a choice grammar with the given allowed strings. */

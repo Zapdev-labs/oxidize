@@ -6,7 +6,9 @@
  *
  * In the dependency-free C11 port, only the CPU backend is available.
  * The CUDA path (compiled with -DOC_CUDA) populates GPU device info via
- * the existing OcCudaContext; Vulkan/Metal/WebGPU report unavailable.
+ * the existing OcCudaContext; Vulkan (compiled with -DOC_VULKAN) is
+ * available when oc_vk_init() can open a device; Metal/WebGPU report
+ * unavailable.
  */
 #ifndef OXIDIZE_BACKEND_H
 #define OXIDIZE_BACKEND_H

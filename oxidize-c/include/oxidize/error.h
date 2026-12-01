@@ -39,10 +39,10 @@ typedef enum {
 } OcError;
 
 /* Human-readable, NUL-terminated message for the given code. Returns
- * "unknown" for codes outside the enum range. Never returns NULL. */
+ * "unknown error" for codes outside the enum range. Never returns NULL. */
 const char *oc_error_msg(OcError e);
 
-/* True if the code is OC_OK. Convenience for callers. */
+/* True if the code is OC_OK. */
 bool oc_error_is_ok(OcError e);
 
 /* Rich error context with optional message + cause chain. `msg` is owned by

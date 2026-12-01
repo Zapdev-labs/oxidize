@@ -3,7 +3,7 @@
  *
  * Provides safe, NUL-terminated string helpers that the C library lacks or
  * implements awkwardly (e.g. strndup is POSIX, not C11). All allocations
- * here use malloc and must be freed with oc_free (plain free).
+ * here use malloc and must be freed with free().
  */
 #ifndef OXIDIZE_UTIL_STRING_H
 #define OXIDIZE_UTIL_STRING_H
@@ -41,8 +41,8 @@ bool oc_starts_with(const char *s, const char *prefix);
 bool oc_ends_with(const char *s, const char *suffix);
 
 /* Split `s` on the first occurrence of `delim`. Writes the left part (malloc'd,
- * NUL-terminated) to `*out_left` and returns a pointer into `s` past the delim
- * (or NULL if delim not found). Caller frees `*out_left`. If `delim` not found,
+ * NUL-terminated) to `*out_left` and returns a pointer into `s` past the delim.
+ * Caller frees `*out_left`. If `delim` not found,
  * `*out_left` is set to NULL and the whole `s` is returned. */
 const char *oc_split_once(const char *s, char delim, char **out_left);
 

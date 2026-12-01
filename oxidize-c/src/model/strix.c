@@ -129,8 +129,7 @@ bool oc_strix_is_valid_token(const OcStrixState *state, uint32_t token_id,
     (void)token_id;
     if (state->config.mode == OC_STRIX_MODE_NONE) return true;
 
-    /* For JSON mode, check if accepting this token would produce valid JSON.
-     * This is a simplified check. */
+    /* JSON mode checks only the two cases below, not full JSON validity. */
     if (state->config.mode == OC_STRIX_MODE_JSON) {
         /* If complete (depth == 0 and output not empty), reject further tokens. */
         if (oc_strix_is_complete(state)) return false;
@@ -175,7 +174,7 @@ bool oc_strix_is_complete(const OcStrixState *state)
     if (state->config.mode == OC_STRIX_MODE_NONE) return true;
     if (state->output_len == 0) return false;
     if (state->config.mode == OC_STRIX_MODE_JSON) {
-        return state->depth == 0 && !state->in_string && state->output_len > 0;
+        return state->depth == 0 && !state->in_string;
     }
     return true;
 }

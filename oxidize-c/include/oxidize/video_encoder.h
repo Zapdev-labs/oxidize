@@ -1,11 +1,10 @@
 /*
- * video_encoder.h — Per-frame vision encoding + temporal pooling stub.
+ * video_encoder.h — Per-frame vision encoding + projection stub.
  *
  * Port of oxidize-core/src/video/encoder.rs. The C port does not ship
- * a real vision backbone; this module provides a stub encoder that
- * runs a simple (mean/max) temporal pooling over per-frame embeddings
- * and projects them into the LLM hidden space via a 1:1 copy (the
- * projection is a placeholder until real weights are wired in).
+ * a real vision backbone; this module projects per-frame embeddings into
+ * the LLM hidden space, one token per frame: a GEMV when proj_weight is
+ * set, otherwise a copy/pad.
  */
 #ifndef OXIDIZE_VIDEO_ENCODER_H
 #define OXIDIZE_VIDEO_ENCODER_H
@@ -53,10 +52,9 @@ OcError oc_video_encoder_init(OcVideoEncoder *enc,
 void oc_video_encoder_free(OcVideoEncoder *enc);
 
 /* Encode frames: takes [n_frames * frame_dim] per-frame embeddings and
- * produces video tokens. The temporal pooling reduces across frames;
- * the resulting token count is `n_frames` (one token per frame in this
- * stub). `frame_dim` MUST equal config.vision_hidden. The output buffer
- * is (re)allocated to [n_frames * llm_hidden].
+ * produces `n_frames` video tokens (one per frame). `frame_dim` MUST equal
+ * config.vision_hidden. The output buffer is (re)allocated to
+ * [n_frames * llm_hidden].
  *
  * Returns OC_OK on success, OC_ERR_INVALID_ARG on bad args or dim
  * mismatch, OC_ERR_OOM on allocation failure. */

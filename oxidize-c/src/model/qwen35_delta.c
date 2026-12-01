@@ -312,9 +312,8 @@ static void delta_heads(size_t begin, size_t end, size_t tid, void *user_data)
          * v % n_k -- with 48 value and 16 key heads that feeds head 45 the
          * q/k of key head 15 instead of 13, so every recurrent layer
          * accumulates state from the wrong vectors. The per-head RMSNorm
-         * downstream cancels the magnitude and hides this on short prompts,
-         * which is why it surfaced as slow degeneration into repeated
-         * tokens rather than as obvious garbage. */
+         * downstream cancels the magnitude, so that mismatch shows only as
+         * slow degeneration into repeated tokens, not obvious garbage. */
         size_t key_head = head % ctx->g->n_key_heads;
         const float *q = ctx->conv_output + key_head * dk;
         const float *k = ctx->conv_output + key_total + key_head * dk;

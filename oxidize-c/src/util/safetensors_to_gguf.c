@@ -2,8 +2,8 @@
  * safetensors_to_gguf.c — SafeTensors to GGUF conversion implementation.
  *
  * Parses SafeTensors header JSON, maps tensor names from HuggingFace
- * convention to GGUF convention, and writes a GGUF v3 file with the
- * tensors re-quantized to the target type (default F32).
+ * convention to GGUF convention, and writes a GGUF v3 file. Tensors are
+ * written as F32; the target type is recorded only in general.file_type.
  */
 #define _POSIX_C_SOURCE 200809L
 #include "oxidize/safetensors_to_gguf.h"
@@ -54,9 +54,6 @@ OcError oc_safetensors_parse_header(const char *path,
     }
     json[header_len] = '\0';
 
-    /* Get the data offset (where tensor data starts). */
-    /* The data section starts at 8 + header_len. */
-
     *out_json = json;
     *out_len = header_len;
     fclose(f);
@@ -68,7 +65,7 @@ OcError oc_safetensors_parse_header(const char *path,
 /* Simple substring match helpers. */
 static bool contains(const char *s, const char *sub)
 {
-    return s && sub && strstr(s, sub) != NULL;
+    return strstr(s, sub) != NULL;
 }
 
 const char *oc_detect_arch_from_tensors(const char *const *names, size_t n)
@@ -97,7 +94,7 @@ const char *oc_detect_arch_from_tensors(const char *const *names, size_t n)
 const char *oc_map_tensor_name(const char *st_name, const char *arch)
 {
     if (!st_name) return NULL;
-    (void)arch; /* arch can affect mapping in some cases */
+    (void)arch; /* one mapping covers every supported arch */
 
     /* Common HuggingFace → GGUF name mappings.
      * These work for Llama/Mistral/Qwen architectures. */
@@ -240,6 +237,7 @@ OcError oc_safetensors_to_gguf(const OcConvertConfig *cfg)
 
         /* Expect a string key (tensor name). */
         if (*p != '"') break;
+        memset(&tensors[n_tensors], 0, sizeof(tensors[n_tensors]));
         p++; /* skip opening quote */
         size_t name_len = 0;
         while (*p && *p != '"' && name_len < 255) {
@@ -399,6 +397,12 @@ OcError oc_safetensors_to_gguf(const OcConvertConfig *cfg)
 
     /* Write tensors. */
     for (size_t i = 0; i < n_tensors; i++) {
+        /* Malformed entries are skipped like unreadable ones below: more
+         * dims than TensorInfo stores, or a byte range that ends before it
+         * starts. */
+        if (tensors[i].n_dims > 4 ||
+            tensors[i].offset_end < tensors[i].offset_start)
+            continue;
         const char *gguf_name = oc_map_tensor_name(tensors[i].name, arch);
         size_t n_elements = 1;
         for (size_t d = 0; d < tensors[i].n_dims; d++)
@@ -431,8 +435,10 @@ OcError oc_safetensors_to_gguf(const OcConvertConfig *cfg)
             uint8_t *raw = malloc(tsize);
             /* A short read would leave `raw` partly uninitialized and write
              * that garbage into the GGUF, so skip the tensor instead — same
-             * behavior as the F32 branch above. */
-            if (!raw || fread(raw, 1, tsize, st_file) != tsize) {
+             * behavior as the F32 branch above. Likewise a byte range too
+             * small for the shape. */
+            if (!raw || tsize / 2 < n_elements ||
+                fread(raw, 1, tsize, st_file) != tsize) {
                 free(raw);
                 free(f32_data);
                 continue;
@@ -449,7 +455,8 @@ OcError oc_safetensors_to_gguf(const OcConvertConfig *cfg)
             }
         } else if (strcmp(tensors[i].dtype, "BF16") == 0) {
             uint8_t *raw = malloc(tsize);
-            if (!raw || fread(raw, 1, tsize, st_file) != tsize) {
+            if (!raw || tsize / 2 < n_elements ||
+                fread(raw, 1, tsize, st_file) != tsize) {
                 free(raw);
                 free(f32_data);
                 continue;
@@ -493,6 +500,5 @@ OcError oc_safetensors_to_gguf(const OcConvertConfig *cfg)
         fprintf(stderr, "  conversion complete: %zu tensors written\n", n_tensors);
     }
 
-    (void)target_ggml_type;
     return OC_OK;
 }

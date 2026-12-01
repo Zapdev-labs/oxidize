@@ -143,10 +143,8 @@ OcError oc_weight_storage_lookup_embedding(const OcWeightStorage *ws,
     if (!ws || !out || hidden_size == 0 || vocab_size == 0)
         return OC_ERR_INVALID_ARG;
 
-    /* Zero output. */
     memset(out, 0, hidden_size * sizeof(float));
 
-    /* Clamp token to valid range. */
     if (token_idx >= vocab_size)
         token_idx = (uint32_t)(vocab_size - 1);
 
@@ -165,10 +163,6 @@ OcError oc_weight_storage_lookup_embedding(const OcWeightStorage *ws,
         if (!data) return OC_ERR_INVALID_ARG;
         /* Dequantize the specific token row. */
         size_t offset = (size_t)token_idx * oc_quantized_size(ws->qtype, hidden_size);
-        /* Use the quant dequant API if the row fits. */
-        /* For Q8_0: block_width=32, block_size=34. */
-        /* Fall back to scalar dequant for the row. */
-        /* We call oc_quant_dequant_row_scalar which expects the full row. */
         if (offset + oc_quantized_size(ws->qtype, hidden_size) <= sz) {
             size_t row_sz = oc_quantized_size(ws->qtype, hidden_size);
             return oc_quant_dequant_row_scalar(ws->qtype,

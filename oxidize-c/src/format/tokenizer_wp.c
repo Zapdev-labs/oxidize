@@ -126,13 +126,14 @@ OcError oc_wp_new(const char *const *vocab_tokens, size_t n_tokens,
     wp->vocab_size = n_tokens;
     wp->id_to_token = oc_arena_alloc(arena,
                                       n_tokens * sizeof(char *), sizeof(void *));
-    if (!wp->vocab || !wp->id_to_token) return OC_ERR_OOM;
+    if (!wp->vocab || !wp->id_to_token) { oc_wp_free(wp); return OC_ERR_OOM; }
 
     for (size_t id = 0; id < n_tokens; ++id) {
         char *dup = oc_arena_dup(arena, vocab_tokens[id]);
-        if (!dup) return OC_ERR_OOM;
+        if (!dup) { oc_wp_free(wp); return OC_ERR_OOM; }
         wp->id_to_token[id] = dup;
-        oc_hashtable_put(wp->vocab, dup, (void *)(uintptr_t)id, NULL);
+        OcError e = oc_hashtable_put(wp->vocab, dup, (void *)(uintptr_t)id, NULL);
+        if (e != OC_OK) { oc_wp_free(wp); return e; }
     }
 
     *out = wp;
@@ -463,7 +464,12 @@ OcError oc_wp_load_from_gguf(const OcGgufFile *gguf, OcArena *arena,
     for (size_t id = 0; id < vocab_size; ++id) {
         char *tok = *(char *const *)oc_vector_get(&tokens, id);
         wp->id_to_token[id] = tok;
-        oc_hashtable_put(wp->vocab, tok, (void *)(uintptr_t)id, NULL);
+        e = oc_hashtable_put(wp->vocab, tok, (void *)(uintptr_t)id, NULL);
+        if (e != OC_OK) {
+            oc_vector_free(&tokens);
+            oc_wp_free(wp);
+            return e;
+        }
     }
 
     oc_vector_free(&tokens);

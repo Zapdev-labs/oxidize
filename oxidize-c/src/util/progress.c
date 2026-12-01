@@ -17,7 +17,6 @@ static uint64_t now_ms(void)
 
 static void copy_str(char *dst, size_t cap, const char *src)
 {
-    if (!dst || cap == 0 || !src) return;
     size_t n = strlen(src);
     if (n >= cap) n = cap - 1;
     memcpy(dst, src, n);
@@ -57,6 +56,7 @@ OcError oc_progress_update(OcProgress *prog, uint64_t completed)
 {
     if (!prog || prog->n_stages == 0) return OC_ERR_INVALID_ARG;
     if (prog->cancelled) return OC_ERR_MODEL;
+    if (prog->current_stage >= prog->n_stages) return OC_ERR_MODEL;
     OcProgressStage *s = &prog->stages[prog->current_stage];
     s->completed = completed;
     if (s->total > 0 && completed >= s->total) {

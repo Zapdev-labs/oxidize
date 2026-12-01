@@ -238,12 +238,10 @@ size_t oc_ws_build_frame(uint8_t opcode, bool fin, bool masked,
     if (out == NULL) return 0;
     if (payload == NULL && payload_len > 0) return 0;
     size_t hdr = 2u;
-    if (payload_len < 126u) {
-        /* nothing */
-    } else if (payload_len < 65536u) {
-        hdr += 2u;
-    } else {
+    if (payload_len >= 65536u) {
         hdr += 8u;
+    } else if (payload_len >= 126u) {
+        hdr += 2u;
     }
     if (masked) hdr += 4u;
     size_t total = hdr + payload_len;

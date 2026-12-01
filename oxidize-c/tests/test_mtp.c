@@ -194,3 +194,19 @@ Test(mtp, free_null)
 {
     oc_mtp_engine_free(NULL);
 }
+
+Test(mtp, engine_init_rejects_hidden_above_max)
+{
+    OcMtpConfig cfg;
+    oc_mtp_config_init(&cfg);
+    cfg.vocab_size = 4;
+    OcMtpEngine engine;
+    /* hidden_buf and the draft scratch hold OC_MTP_MAX_HIDDEN floats. */
+    cfg.hidden_size = OC_MTP_MAX_HIDDEN;
+    cr_assert_eq(oc_mtp_engine_init(&engine, &cfg), OC_OK);
+    oc_mtp_engine_free(&engine);
+    cfg.hidden_size = OC_MTP_MAX_HIDDEN + 1;
+    OcError e = oc_mtp_engine_init(&engine, &cfg);
+    if (e == OC_OK) oc_mtp_engine_free(&engine);
+    cr_assert_eq(e, OC_ERR_INVALID_ARG);
+}

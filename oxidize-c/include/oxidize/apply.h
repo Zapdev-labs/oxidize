@@ -38,22 +38,14 @@ OcError oc_apply_result_init(OcApplyResult *result);
 /* Apply a tuning plan: read fields from `plan` and populate `result`. */
 OcError oc_apply_plan(const OcPlan *plan, OcApplyResult *result);
 
-/* Set thread count at runtime. */
 OcError oc_apply_set_threads(uint32_t n);
-
-/* Set batch size at runtime. */
 OcError oc_apply_set_batch_size(uint32_t n);
 
 /* Set NUMA strategy ("none", "single", "interleave"). */
 OcError oc_apply_set_numa(const char *strategy);
 
-/* Toggle flash attention. */
 OcError oc_apply_enable_flash_attn(bool enable);
-
-/* Toggle OXK kernels. */
 OcError oc_apply_enable_oxk(bool enable);
-
-/* Toggle mlock. */
 OcError oc_apply_enable_mlock(bool enable);
 
 /* Format `result` as a human-readable string into `out` (NUL-terminated).

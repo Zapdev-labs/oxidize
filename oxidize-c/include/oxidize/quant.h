@@ -6,15 +6,13 @@
  * C11. Block layouts and bit-stream layouts are bit-exact ports of the Rust
  * reference; numerical parity is a hard invariant (VAL-QUANT-001..015).
  *
- * Scope of the `quant-standard-types` feature: the "standard" GGUF quant
- * types (F32/F16/BF16/Q4_0/Q4_1/Q5_0/Q5_1/Q8_0/Q2_K/Q3_K_S/M/L/Q4_K_S/M/
- * Q5_K_S/M/Q6_K/I8/I16/I32/I64/F64). Custom AL-family, IQ-family, and NVFP4
- * variants are added by the `quant-al-iq-nvfp4` feature; their enum slots
- * exist here so the dispatch table is stable.
+ * Covers the standard GGUF quant types (F32/F16/BF16/Q4_0/Q4_1/Q5_0/Q5_1/
+ * Q8_0/Q2_K/Q3_K_S/M/L/Q4_K_S/M/Q5_K_S/M/Q6_K/I8/I16/I32/I64/F64) plus the
+ * custom AL family, the IQ family, and NVFP4.
  *
- * SIMD dispatch (scalar vs AVX2 vs AVX-512) is layered on top by the
- * `quant-simd-dispatch` feature; this file provides only the scalar reference
- * path. SIMD kernels must produce output byte-identical to the scalar path.
+ * oc_quant_dequant_row tries a SIMD kernel first and falls back to the
+ * scalar reference (oc_quant_dequant_row_scalar). SIMD kernels must produce
+ * output byte-identical to the scalar path.
  */
 #ifndef OXIDIZE_QUANT_H
 #define OXIDIZE_QUANT_H
@@ -58,7 +56,7 @@ extern "C" {
 #define OC_BLOCK_Q5_K_SIZE   176u  /* 2*f16 + 12 + QK_K/2 + QK_K/8 = 4+12+128+32 */
 #define OC_BLOCK_Q6_K_SIZE   210u  /* f16 + QK_K/16 + 3*QK_K/4  = 2+16+192    */
 #define OC_BLOCK_Q8_K_SIZE   292u  /* f32 + QK_K + QK_K/16*i16  = 4+256+32    */
-/* AL-family + IQ-family + NVFP4 block sizes (added by al-iq-nvfp4 feature).
+/* AL-family + IQ-family + NVFP4 block sizes.
  * Ported bit-exact from oxidize-core/src/compute/quantization.rs:
  *   BLOCK_AL5_XS_SIZE = 2 + QK_AL*3/8 = 2 + 12 = 14
  *   BLOCK_IQ1_S_SIZE  = sizeof_of_f16() + QK_K/8  + QK_K/16  = 2 + 32 + 16 = 50

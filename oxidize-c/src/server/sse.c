@@ -36,13 +36,10 @@ static bool buf_append(char *buf, size_t cap, size_t *off, const char *s)
 }
 
 /* Write all bytes to fd, retrying on EINTR. Returns true if all bytes were
- * written, false on a hard error (broken pipe, connection reset, etc.).
- * Blocks SIGPIPE around the write so a dead client does not kill the
- * process; instead write() returns -1/EPIPE and we treat it as a
- * disconnect. */
+ * written, false on a hard error (broken pipe, connection reset, etc.). */
 static bool write_all(int fd, const char *buf, size_t len)
 {
-    /* Block SIGPIPE for the lifetime of this process so a dead client
+    /* Ignore SIGPIPE for the lifetime of this process so a dead client
      * surfaces as EPIPE instead of terminating the server. This is a
      * one-time setup; subsequent calls are no-ops. */
     static bool sigpipe_blocked = false;
@@ -341,7 +338,6 @@ OcError oc_sse_server_broadcast(OcSseServer *s, const OcSseEvent *ev)
     if (n == 0) return OC_ERR_INTERNAL;
 
     size_t ok = 0;
-    size_t failed = 0;
     for (size_t i = 0; i < OC_SSE_MAX_CLIENTS; i++) {
         if (!s->clients[i].in_use) continue;
         if (!write_all(s->clients[i].fd, buf, n)) {
@@ -349,7 +345,6 @@ OcError oc_sse_server_broadcast(OcSseServer *s, const OcSseEvent *ev)
             s->clients[i].in_use = false;
             s->clients[i].fd = -1;
             s->n_clients--;
-            failed++;
         } else {
             if (ev->id && *ev->id) {
                 size_t ilen = strlen(ev->id);
@@ -362,7 +357,6 @@ OcError oc_sse_server_broadcast(OcSseServer *s, const OcSseEvent *ev)
         }
     }
     if (ok == 0) return OC_ERR_NETWORK;
-    (void)failed;
     return OC_OK;
 }
 

@@ -9,8 +9,10 @@
 #define _GNU_SOURCE 1
 #include <criterion/criterion.h>
 
+#include "oxidize/llama.h"
 #include "oxidize/realtime.h"
 
+#include <stdlib.h>
 #include <string.h>
 
 /* ─── Message type parsing ─────────────────────────────────────────────────── */
@@ -162,4 +164,56 @@ Test(realtime, session_update_applies_config)
     cr_assert_str_eq(sess.cfg.voice, "nova");
     cr_assert_eq(sess.cfg.max_response_tokens, 128u);
     oc_realtime_session_free(&sess);
+}
+
+/* ─── KV cache choice (loaded model) ─────────────────────────────────────── */
+
+static OcLlamaModel *tiny_model(uint32_t n_ctx)
+{
+    OcLlamaModel *m = calloc(1, sizeof(*m));
+    cr_assert_not_null(m);
+    m->cfg.n_ctx = n_ctx;
+    m->cfg.n_layer = 1;
+    m->cfg.n_embd = 8;
+    m->cfg.n_ff = 8;
+    m->cfg.n_head = 2;
+    m->cfg.n_head_kv = 2;
+    m->cfg.head_dim = 4;
+    m->cfg.kv_head_dim = 4;
+    m->cfg.vocab_size = 4;
+    return m;
+}
+
+/* With OX_KV_TYPE unset, an 8K-context realtime session gets the cache the
+ * HTTP routes give an 8K server (Q8), not a dense f32 one. */
+Test(realtime, session_kv_type_matches_http_default)
+{
+    unsetenv("OX_KV_TYPE");
+    OcLlamaModel *model = tiny_model(8192);
+    OcRealtimeSession sess;
+    OcWsSession ws;
+    memset(&ws, 0, sizeof(ws));
+    ws.fd = -1;
+    cr_assert_eq(oc_realtime_session_init(&sess, &ws, model, NULL), OC_OK);
+    cr_assert(sess.has_llama_sess);
+    cr_assert_eq(sess.llama_sess.kv_type, OC_KV_Q8, "got kv_type %d",
+                 (int)sess.llama_sess.kv_type);
+    oc_realtime_session_free(&sess);
+    free(model);
+}
+
+/* An explicit KV type (the server's --kv-type or tuning plan) wins. */
+Test(realtime, session_init_kv_uses_given_type)
+{
+    unsetenv("OX_KV_TYPE");
+    OcLlamaModel *model = tiny_model(8192);
+    OcRealtimeSession sess;
+    OcWsSession ws;
+    memset(&ws, 0, sizeof(ws));
+    ws.fd = -1;
+    cr_assert_eq(oc_realtime_session_init_kv(&sess, &ws, model, NULL, OC_KV_F32),
+                 OC_OK);
+    cr_assert_eq(sess.llama_sess.kv_type, OC_KV_F32);
+    oc_realtime_session_free(&sess);
+    free(model);
 }

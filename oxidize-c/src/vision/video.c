@@ -27,7 +27,6 @@ void oc_video_sampler_init(OcVideoFrameSampler *s, OcVideoFrameConfig cfg)
     s->cfg = cfg;
     if (s->cfg.max_frames == 0) s->cfg.max_frames = 32;
     if (s->cfg.scene_threshold <= 0.0f) s->cfg.scene_threshold = 0.3f;
-    s->has_prev_hist = false;
 }
 
 void oc_video_sampler_reset(OcVideoFrameSampler *s)
@@ -59,7 +58,6 @@ OcError oc_video_sampler_plan(OcVideoFrameSampler *s, uint32_t total_frames,
     return OC_OK;
 }
 
-/* Scene-change detection via histogram difference. */
 bool oc_video_sampler_process(OcVideoFrameSampler *s, const OcVideoFrame *frame)
 {
     if (!s || !frame) return false;
@@ -79,10 +77,9 @@ bool oc_video_sampler_process(OcVideoFrameSampler *s, const OcVideoFrame *frame)
         if (s->cfg.n_frames > 0 && s->total_frames_seen > 0) {
             /* Approximate: accept roughly n_frames spread across. */
             uint32_t stride = 1;
-            if (s->cfg.n_frames > 0 && s->cfg.n_frames < s->total_frames_seen) {
+            if (s->cfg.n_frames < s->total_frames_seen) {
                 stride = s->total_frames_seen / s->cfg.n_frames;
             }
-            if (stride == 0) stride = 1;
             if (s->frames_selected == 0) {
                 s->frames_selected++;
                 return true;
@@ -188,7 +185,6 @@ float oc_video_histogram_diff(const uint32_t a[64], const uint32_t b[64])
     }
     if (sum_a == 0 && sum_b == 0) return 0.0f;
     float norm = (sum_a > sum_b) ? sum_a : sum_b;
-    if (norm == 0) norm = 1.0f;
 
     for (int i = 0; i < 64; i++) {
         float fa = (float)a[i] / norm;
@@ -236,7 +232,6 @@ OcError oc_video_aggregate(const float *frame_embeddings,
         out->dim = dim;
         out->data = malloc(dim * sizeof(float));
         if (!out->data) return OC_ERR_OOM;
-        /* Initialize to -inf. */
         for (size_t d = 0; d < dim; d++) out->data[d] = -INFINITY;
         for (uint32_t f = 0; f < n_frames; f++) {
             for (size_t d = 0; d < dim; d++) {

@@ -1,5 +1,6 @@
 #define _POSIX_C_SOURCE 200809L
 #include <criterion/criterion.h>
+#include <criterion/redirect.h>
 #include "oxidize/hf_metadata.h"
 #include "oxidize/tokenizer.h"
 #include <stdio.h>
@@ -69,4 +70,24 @@ Test(hf_metadata, rejects_bad_json_config_and_semantics) {
     const char *tokens[]={"{\"model\":{\"type\":\"WordPiece\"}}","{\"normalizer\":{\"type\":\"NFC\"},\"model\":{\"type\":\"Unigram\",\"vocab\":[]}}","{\"model\":{\"type\":\"Unigram\",\"vocab\":[[\"a\",1]]},\"pre_tokenizer\":{\"type\":\"Metaspace\"}}","{"};
     for(size_t i=0;i<4;i++){write_file(dir,"tokenizer.json",tokens[i]);OcLlamaConfig c;OcModelArchitecture arch;OcGgufFile m={0};cr_assert_neq(oc_hf_metadata_load(dir,&c,&arch,&m),OC_OK);cr_assert_null(m.arena);cr_assert_eq(c.n_embd,0);}
     cleanup(dir);
+}
+
+/* A rejected config.json or tokenizer.json logs one summary line each, with
+ * no per-check source-line traces. */
+Test(hf_metadata, load_errors_log_only_the_summary, .init = cr_redirect_stderr)
+{
+    char dir[]="/tmp/oc-hf-XXXXXX";
+    cr_assert_not_null(mkdtemp(dir));
+    write_file(dir,"tokenizer.json",bpe);
+    write_file(dir,"config.json","{\"model_type\":\"llama\",\"hidden_size\":-1}");
+    OcLlamaConfig c; OcModelArchitecture arch; OcGgufFile m={0};
+    cr_assert_eq(oc_hf_metadata_load(dir,&c,&arch,&m),OC_ERR_FORMAT);
+    write_file(dir,"config.json",config);
+    write_file(dir,"tokenizer.json","{\"model\":{\"type\":\"WordPiece\"}}");
+    cr_assert_eq(oc_hf_metadata_load(dir,&c,&arch,&m),OC_ERR_TOKENIZER);
+    cleanup(dir);
+    fflush(stderr);
+    cr_assert_stderr_eq_str(
+        "ERROR: HF config.json: invalid dense llama/mistral/qwen2 or qwen4exp config, or unsupported architecture, rope scaling, activation, or sliding window\n"
+        "ERROR: HF tokenizer.json: invalid vocabulary or unsupported normalizer, pre-tokenizer, decoder, post-processor, or added-token behavior\n");
 }

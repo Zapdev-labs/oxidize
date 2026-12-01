@@ -143,7 +143,7 @@ static void merge_free(OcMergeArray *ma)
 #define TOKEN_MAP_INIT_CAP 256
 
 typedef struct {
-    char    *key;     /* NULL = empty slot; "\0__DELETED__" = tombstone */
+    char    *key;     /* NULL = empty slot */
     uint32_t value;
 } TokenMapEntry;
 
@@ -197,12 +197,6 @@ static OcError tokenmap_grow(TokenMap *m)
     /* Rehash all live entries. */
     for (size_t i = 0; i < m->cap; i++) {
         if (m->entries[i].key != NULL && m->entries[i].key[0] != '\0') {
-            /* Skip tombstones (key = "\0__DELETED__" — but we use a single
-             * char check; tombstones are marked by key pointing to a static
-             * sentinel). Actually, we use a simpler scheme: key is NULL for
-             * empty, and a non-NULL but empty string "" for tombstone. But
-             * empty string is a valid token... Let's use a dedicated flag. */
-            /* For simplicity, we never insert empty strings as keys. */
             uint64_t h = fnv1a(m->entries[i].key);
             size_t idx = (size_t)(h & (ncap - 1));
             while (nentries[idx].key != NULL) {
@@ -218,12 +212,6 @@ static OcError tokenmap_grow(TokenMap *m)
     return OC_OK;
 }
 
-/* Tombstone sentinel: we mark deleted entries with a special key value.
- * Since empty slots have key == NULL, we use a non-NULL sentinel. */
-static char tombstone_sentinel = 1; /* address used as marker */
-
-#define IS_TOMBSTONE(e) ((e)->key == &tombstone_sentinel)
-
 static OcError tokenmap_put(TokenMap *m, const char *key, uint32_t value)
 {
     if (key == NULL || key[0] == '\0') {
@@ -238,7 +226,7 @@ static OcError tokenmap_put(TokenMap *m, const char *key, uint32_t value)
     }
     uint64_t h = fnv1a(key);
     size_t idx = (size_t)(h & (m->cap - 1));
-    while (m->entries[idx].key != NULL && !IS_TOMBSTONE(&m->entries[idx])) {
+    while (m->entries[idx].key != NULL) {
         if (strcmp(m->entries[idx].key, key) == 0) {
             /* Key exists — update value. */
             m->entries[idx].value = value;
@@ -246,22 +234,12 @@ static OcError tokenmap_put(TokenMap *m, const char *key, uint32_t value)
         }
         idx = (idx + 1) & (m->cap - 1);
     }
-    /* Insert. */
-    if (IS_TOMBSTONE(&m->entries[idx])) {
-        /* Reuse tombstone slot. */
-        m->entries[idx].key = strdup(key);
-        if (m->entries[idx].key == NULL) {
-            return OC_ERR_OOM;
-        }
-        m->entries[idx].value = value;
-    } else {
-        m->entries[idx].key = strdup(key);
-        if (m->entries[idx].key == NULL) {
-            return OC_ERR_OOM;
-        }
-        m->entries[idx].value = value;
-        m->count++;
+    m->entries[idx].key = strdup(key);
+    if (m->entries[idx].key == NULL) {
+        return OC_ERR_OOM;
     }
+    m->entries[idx].value = value;
+    m->count++;
     return OC_OK;
 }
 
@@ -273,8 +251,7 @@ static bool tokenmap_get(const TokenMap *m, const char *key, uint32_t *out)
     uint64_t h = fnv1a(key);
     size_t idx = (size_t)(h & (m->cap - 1));
     while (m->entries[idx].key != NULL) {
-        if (!IS_TOMBSTONE(&m->entries[idx]) &&
-            strcmp(m->entries[idx].key, key) == 0) {
+        if (strcmp(m->entries[idx].key, key) == 0) {
             *out = m->entries[idx].value;
             return true;
         }
@@ -371,18 +348,13 @@ static int utf8_encode(uint32_t cp, char *buf)
 
 /* ─── Pre-tokenization ─────────────────────────────────────────────────── */
 
-/* Check if a byte is whitespace or punctuation (for pre-tokenization). */
+/* Check if a byte is whitespace (for pre-tokenization). */
 static bool is_word_separator(char c)
 {
     if (c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\v' ||
         c == '\f') {
         return true;
     }
-    /* Treat common punctuation as separators (and include them as their own
-     * tokens so they're not lost). We split on punctuation but keep the
-     * punctuation as a separate word. */
-    /* For simplicity: punctuation is a separator. Each run of punctuation
-     * chars forms a single word. */
     return false;
 }
 
@@ -506,7 +478,6 @@ static OcError find_best_pair(const OcWordArray *words, uint32_t *best_left,
 
             /* Not found — need to insert. Check load factor first. */
             if ((npairs + 1) * 2 >= map_cap) {
-                /* Grow the map. */
                 size_t ncap = map_cap * 2;
                 PairMapEntry *nmap = calloc(ncap, sizeof(PairMapEntry));
                 if (!nmap) { free(pairs); free(map); return OC_ERR_OOM; }
@@ -532,7 +503,6 @@ static OcError find_best_pair(const OcWordArray *words, uint32_t *best_left,
                 }
             }
 
-            /* Grow pairs array if needed. */
             if (npairs >= pairs_cap) {
                 size_t ncap = pairs_cap * 2;
                 PairCount *np = realloc(pairs, ncap * sizeof(PairCount));
@@ -541,7 +511,6 @@ static OcError find_best_pair(const OcWordArray *words, uint32_t *best_left,
                 pairs_cap = ncap;
             }
 
-            /* Insert new pair. */
             pairs[npairs].left = l;
             pairs[npairs].right = r;
             pairs[npairs].count = 1;
@@ -610,16 +579,14 @@ OcError oc_bpe_trainer_train(OcBpeTrainer *t, const char *corpus, size_t corpus_
         return OC_ERR_INVALID_ARG;
     }
 
-    /* Reset trainer state. */
     trainer_reset(t);
 
-    /* Re-init the token map. */
     OcError e = tokenmap_init(&t->token_to_id);
     if (e != OC_OK) {
         return e;
     }
 
-    /* ── Step 1: Pre-tokenize the corpus ──────────────────────────── */
+    /* ── Pre-tokenize the corpus ──────────────────────────────────── */
     /* Split into words (whitespace + punctuation boundaries), then split
      * each word into individual UTF-8 codepoint symbols. */
 
@@ -700,7 +667,7 @@ OcError oc_bpe_trainer_train(OcBpeTrainer *t, const char *corpus, size_t corpus_
         }
     }
 
-    /* ── Step 2-6: Iterative BPE merge loop ───────────────────────── */
+    /* ── Iterative BPE merge loop ─────────────────────────────────── */
     size_t merges_done = 0;
     size_t max_merges = t->config.max_merges;
     size_t max_vocab = t->config.max_vocab_size;
@@ -715,7 +682,6 @@ OcError oc_bpe_trainer_train(OcBpeTrainer *t, const char *corpus, size_t corpus_
             break;
         }
 
-        /* Find the best pair. */
         uint32_t best_left, best_right;
         size_t best_count;
         e = find_best_pair(&words, &best_left, &best_right, &best_count);
@@ -723,12 +689,10 @@ OcError oc_bpe_trainer_train(OcBpeTrainer *t, const char *corpus, size_t corpus_
             goto train_fail_words;
         }
 
-        /* Check if the best pair meets the min frequency threshold. */
         if (best_count < min_freq) {
             break;
         }
 
-        /* Build the merged token string. */
         const char *left_str = t->vocab.data[best_left].token;
         const char *right_str = t->vocab.data[best_right].token;
         char *merged_str = build_merged_token(left_str, right_str);
@@ -737,13 +701,11 @@ OcError oc_bpe_trainer_train(OcBpeTrainer *t, const char *corpus, size_t corpus_
             goto train_fail_words;
         }
 
-        /* Add the merged token to the vocab. */
         uint32_t merged_id;
-        /* Check if it already exists (shouldn't normally, but be safe). */
+        /* Stop when the merged string is already a token: skipping the
+         * merge would select the same pair again forever. */
         if (tokenmap_get(&t->token_to_id, merged_str, &merged_id)) {
             free(merged_str);
-            /* This token already exists — skip this merge to avoid
-             * infinite loop. */
             break;
         }
 
@@ -759,19 +721,16 @@ OcError oc_bpe_trainer_train(OcBpeTrainer *t, const char *corpus, size_t corpus_
             goto train_fail_words;
         }
 
-        /* Record the merge rule. */
         e = merge_push(&t->merges, best_left, best_right, merged_id);
         if (e != OC_OK) {
             goto train_fail_words;
         }
 
-        /* Apply the merge to all words. */
         apply_merge(&words, best_left, best_right, merged_id);
 
         merges_done++;
     }
 
-    /* Free the words array (symbols are just ids, no owned strings). */
     for (size_t wi = 0; wi < words.len; wi++) {
         OcUint32Array_free(&words.data[wi]);
     }

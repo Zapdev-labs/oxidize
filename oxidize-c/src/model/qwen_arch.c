@@ -63,7 +63,6 @@ OcError oc_qwen_model_init(OcQwenModel *model, const OcQwenConfig *cfg)
         cfg = &defaults;
     }
 
-    /* Validate config. */
     if (cfg->n_layers == 0 || cfg->hidden_dim == 0 ||
         cfg->vocab_size == 0 || cfg->n_heads == 0 || cfg->head_dim == 0)
         return OC_ERR_INVALID_ARG;
@@ -73,20 +72,16 @@ OcError oc_qwen_model_init(OcQwenModel *model, const OcQwenConfig *cfg)
     memset(model, 0, sizeof(*model));
     model->config = *cfg;
 
-    /* Allocate layers array. */
     model->layers = calloc(cfg->n_layers, sizeof(OcQwenLayer));
     if (!model->layers) goto fail;
 
-    /* Allocate token embedding. */
     size_t emb_size = (size_t)cfg->vocab_size * cfg->hidden_dim;
     model->tok_emb = calloc(emb_size, sizeof(float));
     if (!model->tok_emb) goto fail;
 
-    /* Allocate output norm. */
     model->output_norm = calloc(cfg->hidden_dim, sizeof(float));
     if (!model->output_norm) goto fail;
 
-    /* Allocate output (unless tied). */
     if (!cfg->tie_word_embeddings) {
         model->output = calloc(emb_size, sizeof(float));
         if (!model->output) goto fail;
@@ -104,6 +99,8 @@ OcError oc_qwen_forward(OcQwenModel *model, uint32_t token, float *logits)
 {
     if (!model || !logits) return OC_ERR_INVALID_ARG;
     if (!model->initialized) return OC_ERR_MODEL;
+    if (model->kv_seq_len >= model->config.max_position)
+        return OC_ERR_INVALID_ARG;
 
     OcQwenConfig *cfg = &model->config;
     size_t h = cfg->hidden_dim;
@@ -117,7 +114,7 @@ OcError oc_qwen_forward(OcQwenModel *model, uint32_t token, float *logits)
     size_t vocab = cfg->vocab_size;
     float eps = cfg->norm_eps;
 
-    /* 1. Token embedding. */
+    /* Token embedding. */
     float *hidden = malloc(h * sizeof(float));
     if (!hidden) return OC_ERR_OOM;
     size_t tok_idx = (size_t)token;
@@ -127,17 +124,24 @@ OcError oc_qwen_forward(OcQwenModel *model, uint32_t token, float *logits)
     else
         memset(hidden, 0, h * sizeof(float));
 
-    /* Static KV cache. */
-    static float *s_keys = NULL;
-    static float *s_values = NULL;
-    static size_t s_kv_cap = 0;
-    static size_t s_seq_len = 0;
-    if (s_kv_cap == 0) {
-        s_kv_cap = 256;
-        s_keys = calloc(s_kv_cap * kv_len, sizeof(float));
-        s_values = calloc(s_kv_cap * kv_len, sizeof(float));
-        s_seq_len = 0;
+    if (!model->kv_cache_k) {
+        size_t cache_len = (size_t)cfg->n_layers * cfg->max_position
+                         * kv_len;
+        model->kv_cache_k = calloc(cache_len, sizeof(float));
+        model->kv_cache_v = calloc(cache_len, sizeof(float));
+        if (!model->kv_cache_k || !model->kv_cache_v) {
+            free(model->kv_cache_k);
+            free(model->kv_cache_v);
+            model->kv_cache_k = NULL;
+            model->kv_cache_v = NULL;
+            free(hidden);
+            return OC_ERR_OOM;
+        }
+        model->kv_cache_cap = cfg->max_position;
+        model->kv_seq_len = 0;
     }
+    size_t cap = model->kv_cache_cap;
+    size_t pos = model->kv_seq_len;
 
     for (uint32_t li = 0; li < cfg->n_layers; li++) {
         OcQwenLayer *layer = &model->layers[li];
@@ -200,7 +204,6 @@ OcError oc_qwen_forward(OcQwenModel *model, uint32_t token, float *logits)
         }
 
         /* RoPE. */
-        size_t pos = s_seq_len;
         float theta = cfg->rope_theta;
         for (size_t hh = 0; hh < n_heads; hh++) {
             float *qh = q + hh * hd;
@@ -222,19 +225,16 @@ OcError oc_qwen_forward(OcQwenModel *model, uint32_t token, float *logits)
         }
 
         /* KV cache append. */
-        if (s_seq_len < s_kv_cap) {
-            size_t off = s_seq_len * kv_len;
-            memcpy(s_keys + off, k, kv_size * sizeof(float));
-            memcpy(s_values + off, v, kv_size * sizeof(float));
-            s_seq_len++;
-        }
+        float *layer_k = model->kv_cache_k + (size_t)li * cap * kv_len;
+        float *layer_v = model->kv_cache_v + (size_t)li * cap * kv_len;
+        memcpy(layer_k + pos * kv_len, k, kv_size * sizeof(float));
+        memcpy(layer_v + pos * kv_len, v, kv_size * sizeof(float));
 
         /* Attention decode. */
         float *attn_out = calloc(q_size, sizeof(float));
         if (!attn_out) { free(hidden); free(normed); free(q); free(k); free(v); return OC_ERR_OOM; }
-        if (s_seq_len > 0)
-            oc_flash_attention_decode_heads_f32(q, s_keys, s_values,
-                s_seq_len, hd, kv_len, n_heads, n_kv_heads, attn_out);
+        oc_flash_attention_decode_heads_f32(q, layer_k, layer_v,
+            pos + 1, hd, kv_len, n_heads, n_kv_heads, attn_out);
 
         /* Output proj + residual. */
         float *attn_resid = calloc(h, sizeof(float));
@@ -295,6 +295,8 @@ OcError oc_qwen_forward(OcQwenModel *model, uint32_t token, float *logits)
         free(gate_out); free(up_out); free(act); free(mlp_out);
     }
 
+    model->kv_seq_len++;
+
     /* Final norm + output. */
     float *normed = malloc(h * sizeof(float));
     if (!normed) { free(hidden); return OC_ERR_OOM; }
@@ -332,5 +334,7 @@ void oc_qwen_free(OcQwenModel *model)
     free(model->tok_emb);
     free(model->output_norm);
     free(model->output);
+    free(model->kv_cache_k);
+    free(model->kv_cache_v);
     memset(model, 0, sizeof(*model));
 }

@@ -1,6 +1,7 @@
 /* test_progress.c — Progress tracking tests. */
 #include <criterion/criterion.h>
 #include "oxidize/progress.h"
+#include <stdlib.h>
 #include <string.h>
 
 Test(prog, init)
@@ -74,6 +75,30 @@ Test(prog, advance_last)
     cr_assert(!prog.running);
     cr_assert_eq(prog.current_stage, 1);
     oc_progress_free(&prog);
+}
+
+Test(prog, update_after_last_stage_fails)
+{
+    OcProgress prog;
+    oc_progress_init(&prog);
+    oc_progress_add_stage(&prog, "only", 10);
+    cr_assert_eq(oc_progress_advance(&prog), OC_OK);
+    cr_assert_eq(oc_progress_update(&prog, 7), OC_ERR_MODEL);
+    cr_assert_eq(prog.stages[0].completed, 0);
+    cr_assert_eq(prog.stages[1].completed, 0);
+    oc_progress_free(&prog);
+}
+
+Test(prog, update_after_complete_with_full_stage_table_fails)
+{
+    OcProgress *prog = malloc(sizeof(*prog));
+    cr_assert_not_null(prog);
+    oc_progress_init(prog);
+    for (int i = 0; i < OC_PROGRESS_MAX_STAGES; i++)
+        cr_assert_eq(oc_progress_add_stage(prog, "s", 1), OC_OK);
+    cr_assert_eq(oc_progress_complete(prog), OC_OK);
+    cr_assert_eq(oc_progress_update(prog, 1), OC_ERR_MODEL);
+    free(prog);
 }
 
 Test(prog, complete)

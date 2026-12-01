@@ -74,27 +74,29 @@ int oc_rope_yarn_find_correction_dim(int dim, const OcRopeScalingConfig *cfg)
     return (int)((float)dim * logf(ratio) / (2.0f * logf(base)));
 }
 
-void oc_rope_yarn_find_correction_range(int *lo, int *hi,
+static float yarn_corr_dim(int dim, uint32_t orig_ctx, float n_rot, float base)
+{
+    return (float)dim * logf((float)orig_ctx / (n_rot * 2.0f * 3.14159265f)) /
+           (2.0f * logf(base));
+}
+
+void oc_rope_yarn_find_correction_range(int *lo, int *hi, int dim, float base,
                                        const OcRopeScalingConfig *cfg)
 {
-    if (!lo || !hi || !cfg) {
+    if (!lo || !hi || !cfg || dim <= 0) {
         if (lo) *lo = 0;
         if (hi) *hi = 0;
         return;
     }
-    /* lo = floor(corr_dim(beta_fast)), hi = ceil(corr_dim(beta_slow)) */
-    OcRopeScalingConfig tmp = *cfg;
-    tmp.beta_fast = cfg->beta_fast;  /* beta_fast=32 → low-freq dim */
-    *lo = oc_rope_yarn_find_correction_dim(0, cfg);
-    tmp.beta_fast = cfg->beta_slow;  /* beta_slow=1 → high-freq dim */
-    *hi = oc_rope_yarn_find_correction_dim(0, &tmp);
-    if (*lo > *hi) {
-        int t = *lo;
-        *lo = *hi;
-        *hi = t;
-    }
-    /* Clamp to valid range [0, dim-1]. dim is not known here, so clamp >= 0. */
-    if (*lo < 0) *lo = 0;
+    /* Clamp in float: a non-finite or out-of-range corr dim (base == 1,
+     * original_max_pos == 0) would make the float-to-int conversion UB. */
+    float max_dim = (float)(dim - 1);
+    float start = floorf(yarn_corr_dim(dim, cfg->original_max_pos,
+                                       cfg->beta_fast, base));
+    float end = ceilf(yarn_corr_dim(dim, cfg->original_max_pos,
+                                    cfg->beta_slow, base));
+    *lo = (int)fminf(fmaxf(start, 0.0f), max_dim);
+    *hi = (int)fminf(fmaxf(end, 0.0f), max_dim);
 }
 
 float oc_rope_yarn_linear_ramp_factor(float min_val, float max_val,
@@ -156,32 +158,13 @@ float oc_rope_apply_yarn(float freq, uint32_t pos,
                          const OcRopeScalingConfig *cfg, uint32_t dim)
 {
     if (!cfg) return freq * (float)pos;
-    /* YaRN: blend between extrapolated (high-freq) and interpolated (low-freq)
-     * position scaling using a linear ramp. */
+    (void)dim;
     float freq_scale = 1.0f / cfg->scale_factor;
-    float mscale = oc_rope_yarn_mscale(cfg->scale_factor);
 
-    /* Compute correction range. */
-    int corr_lo, corr_hi;
-    /* cfg already carries beta_fast, so the low end needs no copy. */
-    corr_lo = oc_rope_yarn_find_correction_dim((int)dim, cfg);
-    OcRopeScalingConfig tmp_slow = *cfg;
-    tmp_slow.beta_fast = cfg->beta_slow;
-    corr_hi = oc_rope_yarn_find_correction_dim((int)dim, &tmp_slow);
-    if (corr_lo > corr_hi) { int t = corr_lo; corr_lo = corr_hi; corr_hi = t; }
-    if (corr_lo < 0) corr_lo = 0;
-    if (corr_hi > (int)dim - 1) corr_hi = (int)dim - 1;
-
-    (void)freq;  /* freq is handled by caller via dim index */
-
-    /* This function returns the effective angle for this freq at this pos.
-     * But the actual per-dimension logic is in oc_rope_apply. This helper
-     * returns the extrapolated angle (no interpolation) as a fallback. */
+    /* The per-dimension ramp and mscale live in oc_rope_apply; this helper
+     * returns the fully interpolated angle for this freq at this pos. */
     float theta_extrap = freq * (float)pos;
     float theta_interp = theta_extrap * freq_scale;
-    (void)mscale;
-    (void)corr_lo;
-    (void)corr_hi;
     return theta_interp;
 }
 

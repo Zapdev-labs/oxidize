@@ -12,8 +12,6 @@
 #include <stdlib.h>
 #include <string.h>
 
-/* ─── State ─────────────────────────────────────────────────────────── */
-
 /* ─── Helpers ───────────────────────────────────────────────────────── */
 
 /* Deterministic LCG for reproducible fold assignment. */
@@ -167,7 +165,6 @@ OcError oc_validation_k_fold(const OcValidationState *state,
     if (k == 0) k = 1;
     if (k > OC_VALIDATION_MAX_FOLDS) k = OC_VALIDATION_MAX_FOLDS;
     if (k > n && n > 0) k = n;          /* at most one fold per sample     */
-    if (k == 0) k = 1;
     out_result->n_folds = k;
 
     if (n == 0) return OC_OK;

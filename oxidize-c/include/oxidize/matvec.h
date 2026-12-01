@@ -3,8 +3,7 @@
  *
  * Port of the Rust scalar-fallback `gemv_weight` / `gemv_quantized_f32`
  * (dequant-one-row-then-f32-dot) path from oxidize-core/src/compute/tensor/
- * kernels/gemv.rs. The fused q8_k int-dot fast paths are a future
- * optimization; this path is correct for ALL quant types and reuses the
+ * kernels/gemv.rs. This path is correct for ALL quant types and reuses the
  * SIMD-accelerated `oc_quant_dequant_row` for the dequant step.
  *
  * Weight layout (GGUF row-major, dims[0]=cols innermost, dims[1]=rows):
@@ -92,7 +91,7 @@ OcMatvecFusedTestStats oc_matvec_fused_test_stats(void);
  * Same product as oc_matvec_quantized(), but against `n_vec` activation
  * vectors at once. This is what makes prompt prefill fast: a single-vector
  * GEMV re-reads the entire weight matrix from DRAM for every token, so a
- * 500-token prompt streamed 500 copies of the model through memory. Sharing
+ * 500-token prompt streams 500 copies of the model through memory. Sharing
  * one pass over the weights across a tile of tokens turns that into
  * ceil(n_vec / tile) passes.
  *

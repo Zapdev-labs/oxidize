@@ -2,6 +2,7 @@
 #include <criterion/criterion.h>
 #include "oxidize/dflash.h"
 #include <math.h>
+#include <stdlib.h>
 #include <string.h>
 
 Test(dflash, config_init)
@@ -409,6 +410,65 @@ Test(dflash_model, forward_with_target_hidden)
     float hidden[4] = {0};
     OcError e = oc_dflash_forward_token(&m, 1, target_hidden, 8, hidden, 4);
     cr_assert_eq(e, OC_OK);
+
+    oc_dflash_model_free(&m);
+}
+
+Test(dflash_model, logits_rejects_short_buffer)
+{
+    OcDFlashModelConfig cfg;
+    oc_dflash_model_config_init(&cfg);
+    cfg.hidden_size = 4;
+    cfg.num_hidden_layers = 1;
+    cfg.num_attention_heads = 2;
+    cfg.num_key_value_heads = 2;
+    cfg.intermediate_size = 8;
+    cfg.vocab_size = 8;
+    cfg.num_target_layers = 1;
+
+    OcDFlashDraftModel m;
+    cr_assert_eq(oc_dflash_model_init(&m, &cfg), OC_OK);
+    m.output.data = calloc(8 * 4, sizeof(float));
+    cr_assert_not_null(m.output.data);
+    m.output.rows = 8;
+    m.output.cols = 4;
+
+    float hidden[4] = {1.0f, 0.5f, -0.3f, 0.2f};
+    float *logits = calloc(4, sizeof(float));
+    cr_assert_not_null(logits);
+    cr_assert_eq(oc_dflash_logits(&m, hidden, 4, logits, 4), OC_ERR_INVALID_ARG);
+    free(logits);
+    oc_dflash_model_free(&m);
+}
+
+/* The fusion weight is [hidden x fc.cols]; a target_hidden of another length
+ * is refused instead of read against the weight at the wrong width. */
+Test(dflash_model, forward_rejects_target_hidden_wider_than_fc)
+{
+    OcDFlashModelConfig cfg;
+    oc_dflash_model_config_init(&cfg);
+    cfg.hidden_size = 4;
+    cfg.num_hidden_layers = 1;
+    cfg.num_attention_heads = 2;
+    cfg.num_key_value_heads = 2;
+    cfg.intermediate_size = 8;
+    cfg.vocab_size = 8;
+    cfg.num_target_layers = 1;
+
+    OcDFlashDraftModel m;
+    cr_assert_eq(oc_dflash_model_init(&m, &cfg), OC_OK);
+    m.fc.data = calloc(4 * 2, sizeof(float));
+    cr_assert_not_null(m.fc.data);
+    m.fc.rows = 4;
+    m.fc.cols = 2;
+
+    float target_hidden[8] = {0.1f, 0.2f, 0.3f, 0.4f, 0.5f, 0.6f, 0.7f, 0.8f};
+    float hidden[4] = {0};
+    cr_assert_eq(oc_dflash_forward_token(&m, 1, target_hidden, 8, hidden, 4),
+                 OC_ERR_INVALID_ARG);
+    cr_assert_eq(m.position_offset, 0u);
+    cr_assert_eq(oc_dflash_forward_token(&m, 1, target_hidden, 2, hidden, 4),
+                 OC_OK);
 
     oc_dflash_model_free(&m);
 }

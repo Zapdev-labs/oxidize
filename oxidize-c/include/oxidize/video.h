@@ -79,7 +79,6 @@ typedef struct OcVideoFrameSampler {
     uint32_t  frames_selected;
 } OcVideoFrameSampler;
 
-/* Initialize a frame sampler. */
 void oc_video_sampler_init(OcVideoFrameSampler *s, OcVideoFrameConfig cfg);
 
 /* Process a single decoded frame. Returns true if the frame was selected
@@ -116,7 +115,6 @@ OcError oc_video_aggregate(const float *frame_embeddings, /* [n_frames * dim] */
                             OcTemporalAggregation method,
                             OcVideoEmbedding *out);
 
-/* Free a video embedding. */
 void oc_video_embedding_free(OcVideoEmbedding *emb);
 
 /* ─── Video + text multimodal prompt ───────────────────────────────────── */

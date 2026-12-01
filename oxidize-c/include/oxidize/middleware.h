@@ -1,7 +1,6 @@
 /*
  * middleware.h — server middleware stack (auth, rate limit, metrics, audit, CORS).
  *
- * Implements the `server-middleware` feature on top of server-http-core.
  * Each incoming request passes through the configured middleware chain before
  * the route handler is dispatched, and each response passes back through for
  * post-processing (audit recording, metrics, CORS headers).
@@ -62,9 +61,9 @@ typedef struct OcRateLimitConfig {
 
 /* ─── Metrics ─────────────────────────────────────────────────────────────
  *
- * Atomic counters updated by every request. `avg_latency_ms` is a running
- * average maintained with a compare-and-swap loop. The latency histogram
- * has fixed buckets covering common latency bands. */
+ * Atomic counters updated by every request. `avg_latency_ms` is derived
+ * from `total_latency_ms` at format time. The latency histogram has fixed
+ * buckets covering common latency bands. */
 #define OC_METRICS_HIST_BUCKETS 8u
 
 typedef struct OcMetrics {

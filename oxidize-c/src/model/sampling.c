@@ -87,25 +87,6 @@ static void softmax_inplace(float *logits, size_t n)
     for (size_t i = 0; i < n; i++) logits[i] *= inv;
 }
 
-/* ─── Top-K selection (partial selection sort) ──────────────────────────
- * Returns the number of candidates kept (min(k, n)) and writes their indices
- * to `out_idx` in descending-logit order. `logits` is read-only. */
-static size_t top_k_select(const float *logits, size_t n, size_t k,
-                           size_t *out_idx)
-{
-    if (k == 0 || k > n) k = n;
-    /* Copy indices, then selection-sort the top-k. */
-    for (size_t i = 0; i < n; i++) out_idx[i] = i;
-    for (size_t i = 0; i < k; i++) {
-        size_t best = i;
-        for (size_t j = i + 1; j < n; j++) {
-            if (logits[out_idx[j]] > logits[out_idx[best]]) best = j;
-        }
-        size_t tmp = out_idx[i]; out_idx[i] = out_idx[best]; out_idx[best] = tmp;
-    }
-    return k;
-}
-
 typedef struct RankedLogit {
     float value;
     size_t index;
@@ -121,6 +102,40 @@ static int compare_ranked_logit_desc(const void *left, const void *right)
     if (a->value < b->value) return 1;
     if (a->value > b->value) return -1;
     return (a->index > b->index) - (a->index < b->index);
+}
+
+#define TOP_K_SELECTION_MAX 64
+
+/* ─── Top-K selection ───────────────────────────────────────────────────
+ * Returns the number of candidates kept (min(k, n)) and writes their indices
+ * to `out_idx` in descending-logit order. `logits` is read-only. */
+static size_t top_k_select(const float *logits, size_t n, size_t k,
+                           size_t *out_idx)
+{
+    if (k == 0 || k > n) k = n;
+    /* Selection sort costs O(k*n): past a few dozen candidates (or with
+     * top_k disabled, k == n) a full O(n log n) sort is far cheaper. */
+    if (k > TOP_K_SELECTION_MAX) {
+        RankedLogit *ranked = malloc(n * sizeof(*ranked));
+        if (ranked) {
+            for (size_t i = 0; i < n; i++)
+                ranked[i] = (RankedLogit){ logits[i], i };
+            qsort(ranked, n, sizeof(*ranked), compare_ranked_logit_desc);
+            for (size_t i = 0; i < n; i++) out_idx[i] = ranked[i].index;
+            free(ranked);
+            return k;
+        }
+    }
+    /* Copy indices, then selection-sort the top-k. */
+    for (size_t i = 0; i < n; i++) out_idx[i] = i;
+    for (size_t i = 0; i < k; i++) {
+        size_t best = i;
+        for (size_t j = i + 1; j < n; j++) {
+            if (logits[out_idx[j]] > logits[out_idx[best]]) best = j;
+        }
+        size_t tmp = out_idx[i]; out_idx[i] = out_idx[best]; out_idx[best] = tmp;
+    }
+    return k;
 }
 
 /* ─── Top-P (nucleus) selection ─────────────────────────────────────────
@@ -197,7 +212,7 @@ uint32_t oc_mirostat_v2_sample(const float *logits, size_t vocab_size,
     float m = (mu != NULL) ? *mu : 10.0f;
     if (!(m > 0.0f)) m = 2.0f * tau;           /* init if caller passed 0    */
 
-    /* Step 1: softmax over the full vocabulary (max-subtraction, stable).
+    /* Softmax over the full vocabulary (max-subtraction, stable).
      * We need the per-token probability of the sampled token, so compute the
      * full normalized distribution. */
     float mx = logits[0];
@@ -264,7 +279,7 @@ uint32_t oc_mirostat_v2_sample(const float *logits, size_t vocab_size,
     uint32_t chosen = sample_categorical(idx, selected_probs, keep, &rng);
     if (rng_state != NULL) *rng_state = rng;
 
-    /* Step 3: observed surprise of the sampled token. */
+    /* Observed surprise of the sampled token. */
     float p_chosen = expf(logits[chosen] - mx) * inv;
     if (!(p_chosen > 0.0f)) p_chosen = 1e-38f;   /* avoid -inf on degenerate */
     float surprise = -log2f(p_chosen);
@@ -274,13 +289,12 @@ uint32_t oc_mirostat_v2_sample(const float *logits, size_t vocab_size,
     free(selected_probs);
     free(probs);
 
-    /* Step 4 & 5: update + clamp the running surprise estimate. */
+    /* Update + clamp the running surprise estimate. */
     m = m - eta * (surprise - tau);
     if (m < 0.0f) m = 0.0f;
     if (m > 2.0f * tau) m = 2.0f * tau;
     if (mu != NULL) *mu = m;
 
-    /* Step 6: return the sampled token. */
     return (uint32_t)chosen;
 }
 
@@ -398,11 +412,8 @@ uint32_t oc_sample(const float *logits_in, size_t vocab_size,
             result = oc_argmax(logits, vocab_size);
         }
     } else if (cfg->type == OC_SAMPLER_MIROSTAT_V2) {
-        /* Mirostat v2 is inherently stateful across calls (mu is the running
-         * surprise estimate). oc_sample is single-shot and takes a const
-         * config, so we run one step using cfg->mu as the starting estimate
-         * and discard the update. For stateful multi-step decoding, call
-         * oc_mirostat_v2_sample directly and persist mu between calls. */
+        /* Mirostat v2 is stateful across calls: mu is the running surprise
+         * estimate, and the update is written back to cfg->mu. */
         if (!(cfg->mu > 0.0f)) cfg->mu = 2.0f * cfg->tau;
         result = oc_mirostat_v2_sample(logits, vocab_size, cfg, &cfg->mu, &rng);
     } else if (cfg->type == OC_SAMPLER_MIN_P) {
@@ -452,7 +463,8 @@ uint32_t oc_sample(const float *logits_in, size_t vocab_size,
             return result;
         }
         float *probs = malloc(vocab_size * sizeof(float));
-        if (probs != NULL) {
+        RankedLogit *ranked = malloc(vocab_size * sizeof(*ranked));
+        if (probs != NULL && ranked != NULL) {
             softmax_inplace(logits, vocab_size);
             memcpy(probs, logits, vocab_size * sizeof(float));
             /* Compute entropy H = -sum(p * log2(p)). */
@@ -462,28 +474,20 @@ uint32_t oc_sample(const float *logits_in, size_t vocab_size,
                     entropy -= (double)probs[i] * log2((double)probs[i]);
                 }
             }
-            /* Score = |(-log2(p)) - H| (surprise deviation from entropy). */
+            /* Score = |(-log2(p)) - H| (surprise deviation from entropy),
+             * negated so the descending sort puts the most typical first. */
             for (size_t i = 0; i < vocab_size; i++) {
                 float surprise = probs[i] > 0.0f ? -log2f(probs[i]) : 999.0f;
-                logits[i] = fabsf(surprise - (float)entropy);
+                ranked[i] = (RankedLogit){ -fabsf(surprise - (float)entropy), i };
             }
-            /* Sort ascending by score (lowest deviation = most typical). */
-            /* Simple insertion sort for small vocab; use argsort for large. */
-            for (size_t i = 0; i < vocab_size; i++) idx[i] = i;
-            /* Partial sort: find the cumulative probability threshold. */
-            /* Bubble sort (vocab is small enough in practice). */
-            for (size_t i = 0; i < vocab_size - 1; i++) {
-                for (size_t j = i + 1; j < vocab_size; j++) {
-                    if (logits[idx[j]] < logits[idx[i]]) {
-                        uint32_t tmp = idx[i]; idx[i] = idx[j]; idx[j] = tmp;
-                    }
-                }
-            }
-            /* Accumulate until typical_p threshold. */
+            qsort(ranked, vocab_size, sizeof(*ranked), compare_ranked_logit_desc);
+            for (size_t i = 0; i < vocab_size; i++) idx[i] = ranked[i].index;
+            /* Accumulate until typical_p threshold. probs is compacted in
+             * place, so each kept mass is read from the untouched copy. */
             double cum = 0.0;
             size_t keep = 0;
             for (size_t i = 0; i < vocab_size && cum < (double)cfg->typical_p; i++) {
-                probs[keep] = probs[idx[i]];
+                probs[keep] = logits[idx[i]];
                 idx[keep] = idx[i];
                 cum += (double)probs[keep];
                 keep++;
@@ -500,26 +504,24 @@ uint32_t oc_sample(const float *logits_in, size_t vocab_size,
                 }
                 result = sample_categorical(idx, probs, keep, &rng);
             }
-            free(probs);
         } else {
             result = oc_argmax(logits, vocab_size);
         }
+        free(ranked);
+        free(probs);
     } else if (cfg->type == OC_SAMPLER_TAIL_FREE) {
         /* Tail-free sampling: compute |d2(p)| (second derivative of sorted
          * probabilities), then filter by the z-threshold. */
         float *probs = malloc(vocab_size * sizeof(float));
-        if (probs != NULL) {
+        RankedLogit *ranked = malloc(vocab_size * sizeof(*ranked));
+        if (probs != NULL && ranked != NULL) {
             softmax_inplace(logits, vocab_size);
             memcpy(probs, logits, vocab_size * sizeof(float));
             /* Sort by descending probability. */
-            for (size_t i = 0; i < vocab_size; i++) idx[i] = i;
-            for (size_t i = 0; i < vocab_size - 1; i++) {
-                for (size_t j = i + 1; j < vocab_size; j++) {
-                    if (probs[idx[j]] > probs[idx[i]]) {
-                        uint32_t tmp = idx[i]; idx[i] = idx[j]; idx[j] = tmp;
-                    }
-                }
-            }
+            for (size_t i = 0; i < vocab_size; i++)
+                ranked[i] = (RankedLogit){ probs[i], i };
+            qsort(ranked, vocab_size, sizeof(*ranked), compare_ranked_logit_desc);
+            for (size_t i = 0; i < vocab_size; i++) idx[i] = ranked[i].index;
             /* First derivative: d1[i] = p[i] - p[i+1]. */
             /* Second derivative: d2[i] = |d1[i] - d1[i+1]|. */
             if (vocab_size < 3) {
@@ -561,10 +563,11 @@ uint32_t oc_sample(const float *logits_in, size_t vocab_size,
                     result = oc_argmax(logits, vocab_size);
                 }
             }
-            free(probs);
         } else {
             result = oc_argmax(logits, vocab_size);
         }
+        free(ranked);
+        free(probs);
     } else {
         result = oc_argmax(logits, vocab_size);
     }
@@ -711,7 +714,7 @@ typedef struct {
 
 static void beam_free(OcBeam *b)
 {
-    if (b->tokens) free(b->tokens);
+    free(b->tokens);
     b->tokens = NULL;
     b->n_tokens = 0;
 }
@@ -751,7 +754,7 @@ OcError oc_beam_search(float * const *logits_per_step, size_t n_steps,
     float *probs = malloc(vocab_size * sizeof(float));
     if (!probs) { free(beams); return OC_ERR_OOM; }
 
-    /* Maximum candidates: n_active_beams * vocab_size. */
+    /* Maximum candidates: beam_width * vocab_size. */
     size_t max_candidates = beam_width * vocab_size;
     OcBeam *candidates = malloc(max_candidates * sizeof(OcBeam));
     if (!candidates) { free(probs); free(beams); return OC_ERR_OOM; }
@@ -874,7 +877,7 @@ cleanup:
 void oc_beam_search_result_free(OcBeamSearchResult *result)
 {
     if (!result) return;
-    if (result->tokens) free(result->tokens);
+    free(result->tokens);
     result->tokens = NULL;
     result->n_tokens = 0;
     result->score = 0.0f;

@@ -69,16 +69,9 @@ OcError oc_ssm_push_checkpoint(OcSsmEngine *engine, size_t pos);
 /* Rollback to checkpoint at position pos. Returns OC_ERR_INVALID_ARG if not found. */
 OcError oc_ssm_rollback(OcSsmEngine *engine, size_t pos);
 
-/* Advance the SSM position by n steps. */
 OcError oc_ssm_advance(OcSsmEngine *engine, size_t n);
-
-/* Get the current SSM position. */
 size_t oc_ssm_position(const OcSsmEngine *engine);
-
-/* Get the number of checkpoints stored. */
 size_t oc_ssm_n_checkpoints(const OcSsmEngine *engine);
-
-/* Clear all checkpoints. */
 void oc_ssm_clear_checkpoints(OcSsmEngine *engine);
 
 /* Reset engine state (clears states, conv history, checkpoints, pos). */

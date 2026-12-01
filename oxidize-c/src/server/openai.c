@@ -2,13 +2,13 @@
  * openai.c — OpenAI-compatible HTTP route handlers.
  *
  * Implements GET /v1/models, POST /v1/completions, POST /v1/chat/completions
- * on top of the server-http-core. JSON parsing is minimal (substring search
- * for the fields we need) — robust for the OpenAI request shape, no JSON dep.
+ * on top of http.c. JSON parsing is minimal (substring search for the fields
+ * we need) — robust for the OpenAI request shape, no JSON dep.
  *
  * Generation drives oc_llama_forward + oc_sample. Each request gets a fresh
- * OcLlamaSession (correct, not optimal — concurrent-request pooling is a
- * later feature). When no model is loaded, /v1/models returns a placeholder
- * and completions return 503.
+ * OcLlamaSession; a matching system-prompt prefix is copied from a
+ * process-wide cached session (restore_system_prefix). When no model is
+ * loaded, /v1/models returns a placeholder and completions return 503.
  */
 #define _POSIX_C_SOURCE 200809L   /* strdup */
 #include "oxidize/openai.h"
@@ -20,6 +20,7 @@
 #include "oxidize/llama.h"
 #include "oxidize/log.h"
 #include "oxidize/model.h"
+#include "oxidize/realtime.h"
 #include "oxidize/sampling.h"
 #include "oxidize/scheduler.h"
 #include "oxidize/version.h"
@@ -46,18 +47,20 @@ static OcPromptPrefixCache g_prompt_prefix_cache = {
     .mutex = PTHREAD_MUTEX_INITIALIZER,
 };
 
+/* --kv-type or the tuning plan, else the CLI's resolution: OX_KV_TYPE, else
+ * Q8 at 8K and RQ at 128K. session_init() only reads the environment and
+ * would allocate a dense f32 cache for a long-context server. Shared by the
+ * HTTP routes and realtime sessions. `st->model` must be non-NULL. */
+static OcKvCacheType openai_kv_type(const OcOpenaiState *st)
+{
+    if (st->kv_set) return st->kv_type;
+    return oc_llama_select_kv_type(st->model->cfg.n_ctx, NULL);
+}
+
 static OcError openai_session_init(OcOpenaiState *st, OcLlamaSession *sess)
 {
-    if (st != NULL && st->kv_set)
-        return oc_llama_session_init_kv(st->model, sess, st->kv_type);
-    /* Same resolution as the CLI: OX_KV_TYPE, else Q8 at 8K and RQ at 128K.
-     * session_init() only reads the environment and would allocate a dense
-     * f32 cache for a long-context server. */
-    if (st != NULL && st->model != NULL) {
-        OcKvCacheType kv = oc_llama_select_kv_type(st->model->cfg.n_ctx, NULL);
-        return oc_llama_session_init_kv(st->model, sess, kv);
-    }
-    return oc_llama_session_init(st != NULL ? st->model : NULL, sess);
+    if (st == NULL || st->model == NULL) return OC_ERR_INVALID_ARG;
+    return oc_llama_session_init_kv(st->model, sess, openai_kv_type(st));
 }
 
 static size_t openai_prefill_chunk(const OcOpenaiState *st)
@@ -124,8 +127,8 @@ static OcChatTemplate chat_template_for_state(const OcOpenaiState *st)
  *
  * Finds "key":"value" or "key":number in a JSON body. Returns a pointer to
  * the start of the value (NUL-terminated via a local copy) or NULL. For
- * strings, handles escaped quotes minimally (no \\uXXXX). For numbers,
- * returns a pointer to the digits.
+ * strings, decodes the standard escapes; \\uXXXX becomes UTF-8 without
+ * surrogate pairing. For numbers, returns a pointer to the digits.
  */
 
 static const char *find_json_string_field(const char *json, const char *key,
@@ -227,10 +230,8 @@ static double find_json_double_field(const char *json, const char *key, double d
     return strtod(p, NULL);
 }
 
-/* Extract the content of the LAST "assistant"/"user"/"system" message's
- * "content" field. For chat completions we render the full message array
- * as plain text (a real chat-template renderer is wired by the tokenizer
- * feature — for now we concatenate contents). */
+/* Find the next top-level {...} object in a JSON array, starting at
+ * *cursor. Returns false at the closing ']' or end of input. */
 static bool next_message_object(const char **cursor, const char **start,
                                 const char **end)
 {
@@ -527,7 +528,6 @@ char *oc_openai_error_json(const char *message, const char *type)
 
 /* ─── Generation core ──────────────────────────────────────────────────── */
 
-/* Run generation for `prompt` and return a malloc'd completion string. */
 static bool restore_system_prefix(OcOpenaiState *st, OcLlamaSession *sess,
                                   const uint32_t *tokens, size_t n_tokens)
 {
@@ -567,6 +567,7 @@ static bool restore_system_prefix(OcOpenaiState *st, OcLlamaSession *sess,
     return restored;
 }
 
+/* Run generation for `prompt` and return a malloc'd completion string. */
 static char *generate_completion_unlocked(OcOpenaiState *st,
                                           const char *prompt,
                                           size_t system_prefix_chars,
@@ -778,11 +779,6 @@ bool oc_openai_stream_authorize(const OcHttpRequest *req, int *out_status,
 static void handle_completion(OcOpenaiState *st, const OcHttpRequest *req,
                               int *out_status, const char **out_body)
 {
-    if (!st) {
-        *out_body = oc_openai_error_json("no model loaded", "server_error");
-        *out_status = 503;
-        return;
-    }
     char prompt[8192] = {0};
     if (find_json_string_field(req->body, "prompt", prompt, sizeof(prompt)) == NULL) {
         *out_body = oc_openai_error_json("missing 'prompt' field", "invalid_request_error");
@@ -849,11 +845,6 @@ static void handle_completion(OcOpenaiState *st, const OcHttpRequest *req,
 static void handle_chat_completion(OcOpenaiState *st, const OcHttpRequest *req,
                                    int *out_status, const char **out_body)
 {
-    if (!st) {
-        *out_body = oc_openai_error_json("no model loaded", "server_error");
-        *out_status = 503;
-        return;
-    }
     bool stream = oc_http_json_bool_field(req->body, "stream", false);
     char *prompt = calloc(OC_OPENAI_MAX_PROMPT_BYTES, 1);
     if (prompt == NULL) {
@@ -1219,7 +1210,6 @@ void oc_openai_handler(const OcHttpRequest *req,
          strcmp(req->path, "/v1/chat/completions") == 0))
         *out_content_type = "text/event-stream";
 
-    /* Compute body length if a body was set. */
     if (*out_body != NULL) {
         *out_body_len = strlen(*out_body);
     }
@@ -1236,8 +1226,7 @@ void oc_openai_handler(const OcHttpRequest *req,
             .status           = *out_status,
             .duration_ms      = ms,
             /* Token accounting is owned by the generation path; the handler
-             * does not see a count, so this stays 0 until generate_completion
-             * reports one. */
+             * does not see a count, so this is 0. */
             .tokens_generated = 0,
         };
         oc_middleware_process_response(st->mw, &rctx, &resp);
@@ -1246,10 +1235,38 @@ void oc_openai_handler(const OcHttpRequest *req,
      * when body_len > 0. Handlers always return malloc'd buffers. */
 }
 
+/* GET /v1/realtime after the WebSocket handshake: one OpenAI Realtime
+ * session per connection, sharing g_generation_mutex with the HTTP routes. */
+static void openai_realtime_upgrade(int fd, const OcHttpRequest *req,
+                                    void *user_data)
+{
+    (void)req;
+    OcOpenaiState *st = user_data;
+    bool loaded = st != NULL && st->model_loaded && st->model != NULL;
+    OcWsSession ws;
+    if (oc_ws_session_init(&ws, fd) != OC_OK) return;
+    OcRealtimeSession rs;
+    pthread_mutex_lock(&g_generation_mutex);
+    OcError e = loaded
+        ? oc_realtime_session_init_kv(&rs, &ws, st->model, st->tokenizer,
+                                      openai_kv_type(st))
+        : oc_realtime_session_init(&rs, &ws, NULL, NULL);
+    pthread_mutex_unlock(&g_generation_mutex);
+    if (e == OC_OK) {
+        rs.inference_lock = &g_generation_mutex;
+        (void)oc_realtime_handle_session(&rs);
+        pthread_mutex_lock(&g_generation_mutex);
+        oc_realtime_session_free(&rs);
+        pthread_mutex_unlock(&g_generation_mutex);
+    }
+    oc_ws_session_free(&ws);
+}
+
 void oc_openai_attach_http(OcHttpServer *srv, OcOpenaiState *st)
 {
     if (srv == NULL) return;
     oc_http_server_set_stream_authorizer(srv, oc_openai_stream_authorize);
+    oc_http_server_set_upgrade_handler(srv, "/v1/realtime", openai_realtime_upgrade);
     if (st == NULL || st->mw == NULL) return;
     char cors[384];
     if (oc_middleware_cors_headers(st->mw, cors, sizeof(cors)) > 0)

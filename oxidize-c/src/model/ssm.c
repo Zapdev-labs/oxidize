@@ -77,8 +77,6 @@ OcError oc_ssm_engine_init(OcSsmEngine *engine, size_t n_layers, size_t state_di
     memset(engine, 0, sizeof(*engine));
     engine->n_layers = n_layers;
     engine->state_dim = state_dim;
-    engine->ssm_pos = 0;
-    engine->n_checkpoints = 0;
 
     engine->ssm_states = calloc(n_layers * state_dim, sizeof(float));
     if (!engine->ssm_states) return OC_ERR_OOM;
@@ -153,7 +151,6 @@ static OcError clone_state(OcSsmEngine *engine, OcSsmCheckpoint *cp)
             cp->states = NULL;
             return e;
         }
-        /* Copy slots. */
         memcpy(cp->conv_rings[i].slots, engine->conv_buffers[i].slots,
                engine->conv_buffers[i].capacity * engine->conv_buffers[i].dim * sizeof(float));
         cp->conv_rings[i].head = engine->conv_buffers[i].head;
@@ -175,7 +172,6 @@ OcError oc_ssm_push_checkpoint(OcSsmEngine *engine, size_t pos)
                     oc_ssm_conv_ring_free(&engine->checkpoints[i].conv_rings[j]);
                 free(engine->checkpoints[i].conv_rings);
             }
-            /* Shift remaining. */
             for (size_t j = i; j < engine->n_checkpoints - 1; j++)
                 engine->checkpoints[j] = engine->checkpoints[j + 1];
             engine->n_checkpoints--;

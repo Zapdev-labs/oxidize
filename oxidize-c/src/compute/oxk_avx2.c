@@ -126,16 +126,15 @@ static const uint8_t oxk_g16_sc_shuf[8][16] = {
  * |w| is fine) but a -128 activation sign-negated by psignb wraps back to
  * -128, and pushing w into the unsigned slot as w+128 lets pair sums hit
  * 2*255*128 — saturated either way. Widen both to i16 instead: two
- * cvtepi8_epi16 per operand, two madd_epi16, exact for every input. This
- * replaces a body that loaded only 16 of the block's 32 bytes. */
+ * cvtepi8_epi16 per operand, two madd_epi16, exact for every input. */
 __attribute__((target("avx2,fma,f16c"), always_inline))
 static inline float q8_0_dot_body(const uint8_t *row, size_t blocks,
                                  const uint8_t *q8)
 {
     float sum = 0.0f;
     size_t b = 0;
-    /* Two blocks per iteration: identical `sum +=` order (still bit-exact),
-     * but the widen+hsum chains of the two blocks overlap in the OoO
+    /* Two blocks per iteration: identical `sum +=` order (bit-exact), but
+     * the widen+hsum chains of the two blocks overlap in the OoO
      * window. */
     for (; b + 2 <= blocks; b += 2) {
         const uint8_t *w0 = row + b * OC_OXK_BLOCK_Q8_0_SIZE;
@@ -248,8 +247,8 @@ static inline float q4_0_dot_body_qs(const uint8_t *row, size_t blocks,
     const __m256i ones = _mm256_set1_epi16(1);
     float sum = 0.0f;
     size_t b = 0;
-    /* Two blocks per iteration: identical `sum +=` order (still bit-exact),
-     * but the hsum chains of the two blocks overlap in the OoO window. */
+    /* Two blocks per iteration: identical `sum +=` order (bit-exact), but
+     * the hsum chains of the two blocks overlap in the OoO window. */
     for (; b + 2 <= blocks; b += 2) {
         const uint8_t *w0 = row + b * OC_OXK_BLOCK_Q4_0_SIZE;
         const uint8_t *w1 = w0 + OC_OXK_BLOCK_Q4_0_SIZE;
@@ -458,10 +457,9 @@ void oc_oxk_dot_rows_q4_0_q8_0_qs_avx2(const uint8_t *rows,
 
 /* ─── AVX2 Q4_1 × Q8_0 dot product ───────────────────────────────────────
  *
- * Real kernel — this symbol forwarded to scalar until now. The value offset
- * stays an addend: the dot scales the raw 0..15 codes and the minimum term
- * mw*dq*q8_sum carries the -8 average, exactly as the scalar reference
- * (including its `sum += A + B` float shape). */
+ * The value offset stays an addend: the dot scales the raw 0..15 codes and
+ * the minimum term mw*dq*q8_sum carries the -8 average, exactly as the
+ * scalar reference (including its `sum += A + B` float shape). */
 
 /* Codes stay unsigned: maddubs(u8 nibble, s8 activation) sums q*a pairs
  * (bound 2*15*127, no saturation). The activation block sum the min term
@@ -906,8 +904,8 @@ static inline float al5_xs_dot_body(const uint8_t *row, size_t blocks,
                 _mm256_srlv_epi32(_mm256_set1_epi32((int)L[g]), shifts), v7);
             const __m256i c1 = _mm256_and_si256(
                 _mm256_srlv_epi32(_mm256_set1_epi32((int)L[g + 1]), shifts), v7);
-            /* packus+permute put codes 16g..16g+15... correction: elements
-             * 8g..8g+15 (two 8-code groups) into 16-bit lane order. */
+            /* packus+permute put elements 8g..8g+15 (two 8-code groups)
+             * into 16-bit lane order. */
             const __m256i w = _mm256_sub_epi16(
                 _mm256_permute4x64_epi64(
                     _mm256_packus_epi32(c0, c1), _MM_SHUFFLE(3, 1, 2, 0)),
@@ -1023,13 +1021,11 @@ static inline float q4_k_dot_body(const uint8_t *row, size_t blocks,
 
 /* ─── AVX2 Q5_K × Q8_K dot product ───────────────────────────────────────
  *
- * Real kernel — this symbol forwarded to scalar until now, which meant every
- * AVX2-only host (all Ryzen consumer CPUs) ran Q5_K_M/Q5_K_S files scalar
- * while AVX-512 hosts had a VNNI kernel. Same structure as Q4_K: the eight
- * 6-bit scales/mins come out of the utmp-style decode (scale k lives in the
- * low byte of sm16 lane k, so a shuffle byte selector of 4gp picks scale
- * 2gp and the adjacent odd byte is a guaranteed zero), the mins term is the
- * bsums madd, and the nibble products are maddubs+madd.
+ * Same structure as Q4_K: the eight 6-bit scales/mins come out of the
+ * utmp-style decode (scale k lives in the low byte of sm16 lane k, so a
+ * shuffle byte selector of 4gp picks scale 2gp and the adjacent odd byte is
+ * a guaranteed zero), the mins term is the bsums madd, and the nibble
+ * products are maddubs+madd.
  *
  * Q5_K's extra degree of freedom is the qh row: 32 bytes where byte l holds
  * the fifth bit of group l's low half at bit 2gp and of its high half at bit
@@ -1116,12 +1112,12 @@ static inline float q5_k_dot_body(const uint8_t *row, size_t blocks,
  * Q6_K block (210 bytes): [128 ql][64 qh][16 int8 scales][f16 d].
  * 256 six-bit values: the low 4 bits come from ql, the high 2 from qh.
  *
- * Bit-exact against oc_oxk_dot_q6_k_q8_k_scalar. That reference was already
- * restructured to accumulate each 16-element scale group in int32 and take
- * one float multiply per block, precisely so a SIMD version could match it
- * exactly rather than approximately — integer reassociation is exact, so the
- * lane-wise sums and the hadd reduction below change nothing. The -32 value
- * offset stays folded out through the activation block sums, as there.
+ * Bit-exact against oc_oxk_dot_q6_k_q8_k_scalar. That reference accumulates
+ * each 16-element scale group in int32 and takes one float multiply per
+ * block, so a SIMD version can match it exactly rather than approximately —
+ * integer reassociation is exact, so the lane-wise sums and the hadd
+ * reduction below change nothing. The -32 value offset stays folded out
+ * through the activation block sums, as there.
  *
  * The 16-wide chunking is not arbitrary: with base = 128*n + l, every scale
  * group boundary in the reference falls on l = 0 and l = 16, so one 16-byte
@@ -1664,9 +1660,7 @@ void oc_oxk_dot_q6_k_prepped_multi_avx2(const void *prep, size_t blocks,
 /* ─── Q4_K prepared-row multi (AVX2) ─────────────────────────────────────
  *
  * The batched-prefill path runs this kernel for every Q4_K weight matrix
- * (the dominant type in Q4_K_M files). The AVX-512 slot below it was wired
- * up but AVX2 hosts were left on the scalar reference, so every Ryzen /
- * consumer Intel part paid scalar unpacking per (row, activation) pair.
+ * (the dominant type in Q4_K_M files).
  *
  * Same prepared-row layout as the scalar/AVX-512 kernels (see
  * oc_oxk_q4_k_prep_row): d[blocks], dmin[blocks], codes[blocks*256],
@@ -1900,21 +1894,14 @@ float oc_oxk_dot_q8_0_q8_0_avx512(const uint8_t *row, size_t blocks,
     return oc_oxk_dot_q8_0_q8_0_scalar(row, blocks, q8);
 }
 
-__attribute__((target("avx512bw,avx512dq,avx512vnni")))
 /* AVX-512 hosts run the AVX2 kernel.
  *
  * A VNNI version (dpbusd, which folds the maddubs+madd pair into a single
- * instruction) was written and measured: bit-exact, and about 6% faster on a
- * Cascade Lake Xeon. It is not kept because clang rejects the intrinsic even
- * with a matching target attribute -- it is stricter than GCC about inlining
- * intrinsics whose own target string differs from the caller's -- and a 6%
- * gain on one compiler is not worth failing the clang build. Q4_K is no
- * longer the bottleneck regardless; what remains of the decode gap is in the
- * still-scalar attention, norm and RoPE code, not here.
- *
- * The point of this entry point is that it no longer forwards to *scalar*,
- * which is what it did before and which made an AVX-512 host run the slowest
- * kernel available. */
+ * instruction) measured bit-exact and about 6% faster on a Cascade Lake
+ * Xeon, but clang rejects the intrinsic even with a matching target
+ * attribute -- it is stricter than GCC about inlining intrinsics whose own
+ * target string differs from the caller's -- and a 6% gain on one compiler
+ * is not worth failing the clang build. */
 __attribute__((target("avx512bw,avx512dq")))
 float oc_oxk_dot_q4_k_q8_k_avx512(const uint8_t *row, size_t blocks,
                                   const uint8_t *q8)
@@ -2209,11 +2196,11 @@ OXK_ROWS_WRAPPERS(iq3_s, iq3_s_dot_body)
 
 #undef OXK_ROWS_WRAPPERS
 
-/* The Q8_0-activation family (classic quants plus the AL aliases) previously
- * had no rows form: matvec.c dispatched one indirect row-dot call per row.
- * These share the single-row bodies, so per-row results are bit-identical,
- * while the caller gets one call per slice segment, inlined block loops and
- * the software prefetch inside the loop. */
+/* Rows forms for the Q8_0-activation family (classic quants plus the AL
+ * aliases). These share the single-row bodies, so per-row results are
+ * bit-identical, while the caller gets one call per slice segment instead of
+ * one indirect row-dot call per row, inlined block loops and the software
+ * prefetch inside the loop. */
 #define OXK_ROWS_WRAPPERS_Q80(NAME, BODY)                                      \
 __attribute__((target("avx2,fma,f16c")))                                        \
 void oc_oxk_dot_rows_##NAME##_q8_0_avx2(const uint8_t *rows,                    \

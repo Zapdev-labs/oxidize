@@ -123,7 +123,7 @@ void oc_lora_apply(const OcLoraAdapter *adapter,
     float scale = adapter->alpha;
     if (scale == 0.0f) scale = (float)adapter->rank;
 
-    /* Step 1: temp = A @ x  (temp has length `rank`)
+    /* temp = A @ x  (temp has length `rank`)
      * A is [rank, cols], x is [cols]. */
     for (uint32_t r = 0; r < adapter->rank; r++) {
         const float *a_row = adapter->a + (size_t)r * adapter->cols;
@@ -134,7 +134,7 @@ void oc_lora_apply(const OcLoraAdapter *adapter,
         temp[r] = dot;
     }
 
-    /* Step 2: out += scale * B @ temp  (out has length `rows`)
+    /* out += scale * B @ temp  (out has length `rows`)
      * B is [rows, rank], temp is [rank]. */
     for (uint32_t r = 0; r < adapter->rows; r++) {
         const float *b_row = adapter->b + (size_t)r * adapter->rank;
@@ -274,7 +274,7 @@ static OcError lora_copy_f32(const OcSafetensorsFile *st,
     if (t->data_length < n * elem) return OC_ERR_FORMAT;
     float *buf = malloc(n * sizeof(float));
     if (!buf) return OC_ERR_OOM;
-        if (strcmp(t->dtype, "F32") == 0) {
+    if (strcmp(t->dtype, "F32") == 0) {
         memcpy(buf, raw, n * sizeof(float));
     } else if (strcmp(t->dtype, "F16") == 0) {
         const uint16_t *h = (const uint16_t *)raw;
@@ -428,12 +428,10 @@ OcLoraPlanError oc_lora_plan_application(const char *const *base_tensor_names,
 
     memset(out_plan, 0, sizeof(*out_plan));
 
-    /* Determine adapter kind. */
     /* base_qtype: 0 = F32/F16/unknown -> Lora, anything else -> Qlora */
     out_plan->kind = (base_qtype == 0) ? OC_ADAPTER_LORA : OC_ADAPTER_QLORA;
 
     /* Collect lora_a and lora_b base names. */
-    /* We use simple arrays since we don't have a hashmap. */
     const char *a_bases[256];
     const char *a_names[256];
     size_t n_a = 0;
@@ -479,21 +477,12 @@ OcLoraPlanError oc_lora_plan_application(const char *const *base_tensor_names,
         }
     }
 
-    /* Match pairs: for each a_base, find matching b_base. */
-    /* Collect unique base names from both a and b. */
-    /* We iterate a and find matching b. */
     size_t max_targets = n_a + n_b;
-    if (max_targets == 0) {
-        out_plan->targets = NULL;
-        out_plan->n_targets = 0;
-        out_plan->missing_base_tensors = NULL;
-        out_plan->n_missing = 0;
-        return OC_LORA_PLAN_OK;
-    }
+    if (max_targets == 0) return OC_LORA_PLAN_OK;
 
     OcLoraTarget *targets = calloc(max_targets, sizeof(OcLoraTarget));
     if (!targets) return OC_LORA_PLAN_INVALID_ARG;
-    size_t n_targets = 0;
+    out_plan->targets = targets;
 
     /* For each lora_a, find the matching lora_b. */
     for (size_t i = 0; i < n_a; i++) {
@@ -507,21 +496,22 @@ OcLoraPlanError oc_lora_plan_application(const char *const *base_tensor_names,
             strip_suffix(b_names[j], suffix_b, &b_base_len);
             if (b_base_len == a_base_len &&
                 strncmp(b_bases[j], a_base, a_base_len) == 0) {
-                /* Found pair. */
-                char *base_str = malloc(a_base_len + 1);
-                memcpy(base_str, a_base, a_base_len);
-                base_str[a_base_len] = '\0';
-
-                targets[n_targets].base_tensor = base_str;
-                targets[n_targets].lora_a_tensor = strdup(a_names[i]);
-                targets[n_targets].lora_b_tensor = strdup(b_names[j]);
-                n_targets++;
+                OcLoraTarget *t = &targets[out_plan->n_targets++];
+                t->base_tensor = malloc(a_base_len + 1);
+                t->lora_a_tensor = strdup(a_names[i]);
+                t->lora_b_tensor = strdup(b_names[j]);
+                if (!t->base_tensor || !t->lora_a_tensor || !t->lora_b_tensor) {
+                    oc_lora_plan_free(out_plan);
+                    return OC_LORA_PLAN_INVALID_ARG;
+                }
+                memcpy(t->base_tensor, a_base, a_base_len);
+                t->base_tensor[a_base_len] = '\0';
                 found_b = true;
                 break;
             }
         }
         if (!found_b) {
-            free(targets);
+            oc_lora_plan_free(out_plan);
             return OC_LORA_PLAN_MISSING_PAIR_FOR_A;
         }
     }
@@ -543,14 +533,19 @@ OcLoraPlanError oc_lora_plan_application(const char *const *base_tensor_names,
             }
         }
         if (!found_a) {
-            free(targets);
+            oc_lora_plan_free(out_plan);
             return OC_LORA_PLAN_MISSING_PAIR_FOR_B;
         }
     }
 
     /* Find missing base tensors. */
+    size_t n_targets = out_plan->n_targets;
     char **missing = calloc(n_targets + 1, sizeof(char *));
-    size_t n_missing = 0;
+    if (!missing) {
+        oc_lora_plan_free(out_plan);
+        return OC_LORA_PLAN_INVALID_ARG;
+    }
+    out_plan->missing_base_tensors = missing;
     for (size_t i = 0; i < n_targets; i++) {
         bool found = false;
         for (size_t j = 0; j < n_base; j++) {
@@ -561,15 +556,15 @@ OcLoraPlanError oc_lora_plan_application(const char *const *base_tensor_names,
             }
         }
         if (!found) {
-            missing[n_missing] = strdup(targets[i].base_tensor);
-            n_missing++;
+            missing[out_plan->n_missing] = strdup(targets[i].base_tensor);
+            if (!missing[out_plan->n_missing]) {
+                oc_lora_plan_free(out_plan);
+                return OC_LORA_PLAN_INVALID_ARG;
+            }
+            out_plan->n_missing++;
         }
     }
 
-    out_plan->targets = targets;
-    out_plan->n_targets = n_targets;
-    out_plan->missing_base_tensors = missing;
-    out_plan->n_missing = n_missing;
     return OC_LORA_PLAN_OK;
 }
 

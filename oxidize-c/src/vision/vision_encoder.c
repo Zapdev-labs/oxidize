@@ -128,7 +128,7 @@ OcError oc_vision_encoder_encode(OcVisionEncoder *encoder,
     if (!hidden) return OC_ERR_OOM;
 
     if (encoder->patch_embed_weight && encoder->patch_embed_bias) {
-        /* Real patch embedding: conv2d-like (im2col + GEMV per patch). */
+        /* Patch embedding: conv2d-like (im2col + GEMV per patch). */
         for (uint32_t p = 0; p < n_patches; p++) {
             uint32_t py = (p / (cfg->image_size / cfg->patch_size)) * cfg->patch_size;
             uint32_t px = (p % (cfg->image_size / cfg->patch_size)) * cfg->patch_size;
@@ -385,9 +385,8 @@ OcError oc_vision_encoder_patch_embed(OcVisionEncoder *encoder,
     if (!out) return OC_ERR_OOM;
     memset(out, 0, n * sizeof(float));
 
-    /* Extract real patch pixels from the image.
-     * For each patch, extract pixel values into a flat vector
-     * [n_patches, patch_dim] where patch_dim = patch_size^2 * n_channels. */
+    /* Extract patch pixels into a flat [n_patches, patch_dim] buffer where
+     * patch_dim = patch_size^2 * n_channels. */
     uint32_t patches_per_row = cfg->image_size / cfg->patch_size;
     if (patches_per_row == 0) patches_per_row = 1;
 

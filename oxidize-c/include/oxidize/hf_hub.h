@@ -47,9 +47,9 @@ extern "C" {
  * is the relative suffix under $HOME). */
 #define OC_HF_DEFAULT_CACHE_SUFFIX ".cache/oxidize/hf"
 
-/* Default HuggingFace API base. Plain HTTP — see file-level comment about
- * TLS. A production caller typically sets api_base to an HTTPS-capable
- * proxy or mirror. */
+/* Default HuggingFace API base. The client refuses https:// URLs (see the
+ * file-level comment about TLS), so callers set api_base to an http://
+ * TLS-terminating proxy or mirror. */
 #define OC_HF_DEFAULT_API_BASE "https://huggingface.co"
 
 /* Default revision (branch) used when none is specified. */

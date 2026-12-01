@@ -5,11 +5,8 @@
  * there), so it is a no-op in the default CI build and only exercises
  * anything on Apple Silicon / Graviton / Ampere.
  *
- * Parity contract (see include/oxidize/oxk_neon.h):
- *   - Q4_0, Q4_1, Q8_0, Q4_K, Q5_K → bit-exact (tolerance 0.0f).
- *   - Q6_K → not bit-exact by construction (the scalar reference adds one f32
- *     term per element; the NEON kernel reduces each 16-element scale group in
- *     int32 first). Checked with a relative tolerance instead.
+ * Parity contract (see include/oxidize/oxk_neon.h): every kernel is
+ * bit-exact against the scalar reference (tolerance 0.0f).
  */
 #include <criterion/criterion.h>
 
@@ -18,7 +15,6 @@
 
 #if defined(__aarch64__)
 
-#include <math.h>
 #include <stdint.h>
 #include <string.h>
 
@@ -170,7 +166,7 @@ Test(oxk_neon, dot_q5_k_q8_k_bit_exact)
                        oc_oxk_dot_q5_k_q8_k_scalar(w, N_BLOCKS, q), 0.0f);
 }
 
-Test(oxk_neon, dot_q6_k_q8_k_close)
+Test(oxk_neon, dot_q6_k_q8_k_bit_exact)
 {
     rng_reset(6);
     uint8_t w[N_BLOCKS * OC_OXK_BLOCK_Q6_K_SIZE];
@@ -181,12 +177,8 @@ Test(oxk_neon, dot_q6_k_q8_k_close)
         put_f16(p + 208, 0x3000 + (uint16_t)b);
     }
     build_q8_k(q, N_BLOCKS);
-    float s = oc_oxk_dot_q6_k_q8_k_scalar(w, N_BLOCKS, q);
-    float n = oc_oxk_dot_q6_k_q8_k_neon(w, N_BLOCKS, q);
-    /* Documented non-bit-exact kernel: relative tolerance only. */
-    float scale = fabsf(s) > 1.0f ? fabsf(s) : 1.0f;
-    cr_assert(fabsf(s - n) <= 1e-4f * scale,
-              "q6_k neon %g vs scalar %g", (double)n, (double)s);
+    cr_assert_float_eq(oc_oxk_dot_q6_k_q8_k_neon(w, N_BLOCKS, q),
+                       oc_oxk_dot_q6_k_q8_k_scalar(w, N_BLOCKS, q), 0.0f);
 }
 
 Test(oxk_neon, dot_zero_blocks_is_zero)
