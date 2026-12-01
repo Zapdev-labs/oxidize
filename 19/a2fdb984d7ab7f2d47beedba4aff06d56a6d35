@@ -1,0 +1,21 @@
+oxidize-c/src/compute/oxk.c
+  s_ac5a00dd89bbda::t_88f6f2b1817afb 1291
+oxidize-c/src/compute/oxk_avx2.c
+  s_ac5a00dd89bbda::t_b9ac77a1e787da 2204
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.5.2",
+  "base_commit_sha": "19a2fdb984d7ab7f2d47beedba4aff06d56a6d35",
+  "prompts": {},
+  "sessions": {
+    "s_ac5a00dd89bbda": {
+      "agent_id": {
+        "tool": "droid",
+        "id": "6ef0fa92-f1c1-4c26-9041-fcba8b3d6a1b",
+        "model": "glm-5.3"
+      },
+      "human_author": "Jackson57279 <jackson@email.zapdev.link>"
+    }
+  }
+}
