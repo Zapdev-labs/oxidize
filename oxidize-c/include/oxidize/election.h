@@ -8,7 +8,7 @@
  *
  * Port of the conceptual protocol from oxidize-core/src/mesh/election.rs
  * (the Rust port uses a bully-style deterministic election; this C port
- * follows the API specified by the task brief: Raft-style term/vote/heartbeat).
+ * uses Raft-style term/vote/heartbeat).
  */
 #ifndef OXIDIZE_ELECTION_H
 #define OXIDIZE_ELECTION_H
@@ -93,8 +93,7 @@ OcError oc_election_request_vote(OcElectionState *state,
 /* Handle a vote response from `voter_id` at `term`. If we are CANDIDATE,
  * term matches, and the vote was for us (granted=true), increment
  * n_votes_received. If n_votes_received reaches majority (n_peers/2 + 1),
- * the caller separately transitions via oc_election_become_leader.
- * Here we accept the count and let the caller decide. */
+ * the caller separately transitions via oc_election_become_leader. */
 OcError oc_election_receive_vote(OcElectionState *state,
                                 uint64_t voter_id, uint64_t term,
                                 bool granted);

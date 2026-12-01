@@ -16,11 +16,6 @@
 
 static void copy_str(char *dst, size_t cap, const char *src)
 {
-    if (!dst || cap == 0) return;
-    if (!src) {
-        dst[0] = '\0';
-        return;
-    }
     size_t n = strlen(src);
     if (n >= cap) n = cap - 1;
     memcpy(dst, src, n);

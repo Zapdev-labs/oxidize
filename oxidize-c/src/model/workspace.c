@@ -30,7 +30,6 @@ OcError oc_workspace_for_config(OcWorkspace *ws, const OcInferenceConfig *cfg)
     /* MLA compressed attention needs more scratch. */
     size_t mla_head_dim = kv_head_dim > head_dim ? kv_head_dim : head_dim;
     size_t mla_storage = 0;
-    /* MLA check: DeepSeek or GLM-MoE-DSA */
     if (cfg->model_type == OC_INF_MODEL_GLM) {
         mla_storage = cfg->num_attention_heads * mla_head_dim;
     }
@@ -60,7 +59,6 @@ OcError oc_workspace_for_config(OcWorkspace *ws, const OcInferenceConfig *cfg)
     ws->n_experts_per_tok = n_experts_per_tok;
     ws->expert_inter = expert_inter;
 
-    /* Allocate all buffers. */
     ws->x = alloc_zeroed(h);
     ws->hidden_a = alloc_zeroed(h);
     ws->hidden_b = alloc_zeroed(h);
@@ -86,7 +84,6 @@ OcError oc_workspace_for_config(OcWorkspace *ws, const OcInferenceConfig *cfg)
     ws->moe_up_all = alloc_zeroed(n_experts_per_tok * expert_inter);
     ws->moe_down_all = alloc_zeroed(n_experts_per_tok * h);
 
-    /* Check all allocations succeeded. */
     float *ptrs[] = { ws->x, ws->hidden_a, ws->hidden_b, ws->intermediate_a,
         ws->intermediate_b, ws->intermediate_c, ws->q_full, ws->k_vec, ws->v_vec,
         ws->attn_result, ws->flash_q, ws->head_scratch, ws->kv_keys_copy,
@@ -155,7 +152,7 @@ size_t oc_workspace_size_bytes(const OcWorkspace *ws)
 {
     if (!ws) return 0;
     size_t total = 0;
-    total += ws->hidden_size * 2;  /* x, hidden_a, hidden_b -> 3 */
+    total += ws->hidden_size * 2;  /* x, hidden_a */
     total += ws->hidden_size;      /* hidden_b */
     total += ws->intermediate_size * 3;
     total += ws->max_qkv * 3;      /* q_full, attn_result, conv_out */

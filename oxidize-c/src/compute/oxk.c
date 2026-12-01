@@ -2,10 +2,10 @@
  * oxk.c — OXK (Oxidize Kernels) scalar reference implementations + dispatcher.
  *
  * Scalar implementations are the reference every SIMD variant must match
- * bit-for-bit. Most x86 variants still forward here; the ones that do not
- * (the Q4_K and Q8_0 dots) are installed by the dispatcher below. Check a
- * variant's body, not its name, before wiring it up — several _avx2 symbols
- * are forwarding stubs.
+ * bit-for-bit. The dispatcher below installs the SIMD variants that have
+ * real bodies. Check a variant's body, not its name, before wiring it up —
+ * the _avx2 matvecs and most _avx512 entry points in oxk.h are forwarding
+ * stubs.
  */
 #define _POSIX_C_SOURCE 200809L
 #include "oxidize/oxk.h"
@@ -62,10 +62,8 @@ void oc_oxk_get_scale_min_k4(unsigned j, const uint8_t scales[12],
                               uint8_t *scale, uint8_t *min)
 {
     /* Must match quantization.c's get_scale_min_k4, which is bit-identical to
-     * ggml's. The j >= 4 branch here previously assembled the 6-bit values
-     * from the wrong bit positions AND the wrong source byte (scales[j]
-     * rather than scales[j+4]), so the upper four scale/min pairs of every
-     * Q4_K and Q5_K block were decoded wrong. */
+     * ggml's. For j >= 4 the low four bits come from scales[j+4], not
+     * scales[j]. */
     if (j < 4) {
         *scale = scales[j] & 63;
         *min   = scales[j + 4] & 63;
@@ -99,9 +97,8 @@ float oc_oxk_dot_q4_0_q8_0_scalar(const uint8_t *row, size_t blocks,
         const int8_t  *qv = (const int8_t *)(qb + 2); /* 32 int8 values */
         int32_t isum = 0;
         /* GGUF Q4_0 splits a block into halves: the low nibble of byte i is
-         * element i, the high nibble is element i+16. Pairing them with
-         * activation elements 2i and 2i+1 (as this did) shuffles the whole
-         * dot product. */
+         * element i, the high nibble is element i+16 (not elements 2i and
+         * 2i+1). */
         for (int i = 0; i < 16; i++) {
             int lo = qs[i] & 0x0F;
             int hi = qs[i] >> 4;
@@ -290,8 +287,7 @@ float oc_oxk_dot_q4_k_q8_k_scalar(const uint8_t *row, size_t blocks,
 
         /* The offset term is scaled by dmin alone, NOT by dw*dmin: the
          * dequantized weight is d*sc*q - dmin*m, so the minimum carries its
-         * own scale. Multiplying it by dw as well left the positive term
-         * right and the correction term wrong by a factor of dw. */
+         * own scale. */
         sum += dw * dq * (float)pos - dmin * dq * (float)min_acc;
     }
     return sum;
@@ -877,8 +873,8 @@ float oc_oxk_dot_q5_k_q8_k_scalar(const uint8_t *row, size_t blocks,
                 uint8_t byte = qs[gp * 32 + l];
                 /* qh[l] carries one high bit per 64-element group: bit 2*gp
                  * for the low-nibble half, bit 2*gp+1 for the high-nibble
-                 * half (the u1/u2 stepping masks in dequant_q5_k). A flat
-                 * 256-bit indexing here is what kept this kernel off. */
+                 * half (the u1/u2 stepping masks in dequant_q5_k), NOT a
+                 * flat 256-bit field. */
                 int lo = (byte & 0x0F) + (((qh[l] >> (2 * gp))     & 1) << 4);
                 int hi = (byte >> 4)   + (((qh[l] >> (2 * gp + 1)) & 1) << 4);
                 sum1 += lo * (int)q8v[gp * 64 + l];
@@ -904,8 +900,7 @@ float oc_oxk_dot_q5_k_q8_k_scalar(const uint8_t *row, size_t blocks,
 
         /* The offset term is scaled by dmin alone, NOT by dw*dmin: the
          * dequantized weight is d*sc*q - dmin*m, so the minimum carries its
-         * own scale. Multiplying it by dw as well left the positive term
-         * right and the correction term wrong by a factor of dw. */
+         * own scale. */
         sum += dw * dq * (float)pos - dmin * dq * (float)min_acc;
     }
     return sum;
@@ -930,11 +925,10 @@ float oc_oxk_dot_q6_k_q8_k_scalar(const uint8_t *row, size_t blocks,
         const uint8_t *bsums = qb + 4 + 256;
 
         /* Integer accumulation per 16-element scale group, one float
-         * multiply per block. Restructured from per-product float
-         * accumulation so the SIMD kernels can be bit-exact against this
-         * reference (the same restructure Q4_K got): all sub-group products
-         * stay in int32, where reassociation is exact. The -32 value offset
-         * is folded out through the activation's stored block sums:
+         * multiply per block, so the SIMD kernels can be bit-exact against
+         * this reference: all sub-group products stay in int32, where
+         * reassociation is exact. The -32 value offset is folded out
+         * through the activation's stored block sums:
          * sum(sc*(q-32)*a) = sum(sc*q*a) - 32*sum(sc*bsum). */
         int32_t grp[16] = {0};
         for (int n = 0; n < 2; n++) {
@@ -971,7 +965,6 @@ void oc_oxk_matvec_q4_0_f32_scalar(const uint8_t *w, size_t n_rows,
 {
     size_t blocks = row_bytes / OC_OXK_BLOCK_Q4_0_SIZE;
     for (size_t r = 0; r < n_rows; r++) {
-        /* Dequantize weight row and dot with f32 input. */
         const uint8_t *row = w + r * row_bytes;
         float sum = 0.0f;
         for (size_t b = 0; b < blocks; b++) {
@@ -1282,16 +1275,8 @@ static void oc_oxk_init_once(void)
     g_ctx.dot_iq3_s_prepped_multi = oc_oxk_dot_iq3_s_prepped_multi_scalar;
 
 #if defined(__x86_64__) || defined(__i386__)
-    /* oxk_avx2.c carries real AVX2 implementations of the Q4_K and Q8_0
-     * dots, but nothing ever installed them: this table was written when
-     * every x86 variant forwarded to scalar and was not revisited when the
-     * kernels landed. The effect was that an AVX-512 host ran the SLOWEST
-     * kernel available for Q4_K — which is the dominant weight type for
-     * K-quant models, so the whole OXK fast path was silently off.
-     *
-     * Every _avx2 symbol installed below now carries a real body; the last
-     * scalar forwarders (Q4_1, Q5_K) were replaced. Check a variant's body,
-     * not its name, before wiring it up here. */
+    /* Every _avx2 symbol installed below carries a real body. Check a
+     * variant's body, not its name, before wiring it up here. */
     /* Every _avx2 body is compiled target("avx2,fma,f16c"), so the ISA
      * level alone is not sufficient: a VM can mask FMA or F16C while still
      * reporting AVX2/AVX-512, and installing these kernels there would
@@ -1301,43 +1286,33 @@ static void oc_oxk_init_once(void)
         g_ctx.dot_q4_0_q8_0 = oc_oxk_dot_q4_0_q8_0_avx2;
         g_ctx.dot_q4_k_q8_k = oc_oxk_dot_q4_k_q8_k_avx2;
         g_ctx.dot_q8_0_q8_0 = oc_oxk_dot_q8_0_q8_0_avx2;
-        /* Q4_1 and Q5_K used to be scalar-forwarding _avx2 symbols; both
-         * have real bodies now, so an AVX2-only host (every Ryzen consumer
-         * CPU) no longer runs them scalar. Q5_0/Q5_1/AL5_XS had no SIMD
-         * path at all — AL6 aliases Q5_0's bitstream, so the custom AL
-         * quants were the ones paying for that. */
         g_ctx.dot_q4_1_q8_0 = oc_oxk_dot_q4_1_q8_0_avx2;
         g_ctx.dot_q5_k_q8_k = oc_oxk_dot_q5_k_q8_k_avx2;
+        /* AL6 aliases Q5_0's bitstream, so the Q5_0 slot also serves the
+         * custom AL quants. */
         g_ctx.dot_q5_0_q8_0 = oc_oxk_dot_q5_0_q8_0_avx2;
         g_ctx.dot_q5_1_q8_0 = oc_oxk_dot_q5_1_q8_0_avx2;
         g_ctx.dot_al5_xs_q8_0 = oc_oxk_dot_al5_xs_q8_0_avx2;
-        /* Q6_K now has a real AVX2 body (not a scalar forwarder). It matters
-         * more than its tensor count suggests: K-quant mixes put ffn_down and
-         * attn_qkv in Q6_K, ~27% of the bytes of a Q4_K_M file, and running
-         * that share scalar left a 6.6x kernel-level gap on the table. */
+        /* Q6_K matters more than its tensor count suggests: K-quant mixes
+         * put ffn_down and attn_qkv in Q6_K, ~27% of the bytes of a Q4_K_M
+         * file. */
         g_ctx.dot_q6_k_q8_k = oc_oxk_dot_q6_k_q8_k_avx2;
-        /* Q2_K/Q3_K: real AVX2 bodies now — the packed dots (maddubs on
-         * the raw 2-bit codes, sharing Q6_K's scale-broadcast trick) and
-         * the prepared-row kernels the batched-prefill path runs. Both are
-         * bit-exact against their scalar references. The AVX-512+VNNI
-         * block below still overrides the prepped slots on hosts that
-         * have it. */
+        /* Q2_K/Q3_K: the packed dots (maddubs on the raw 2-bit codes,
+         * sharing Q6_K's scale-broadcast trick) and the prepared-row
+         * kernels the batched-prefill path runs, all bit-exact against
+         * their scalar references. The AVX-512+VNNI block below overrides
+         * the prepped slots on hosts that have it. */
         g_ctx.dot_q2_k_q8_k = oc_oxk_dot_q2_k_q8_k_avx2;
         g_ctx.dot_q3_k_q8_k = oc_oxk_dot_q3_k_q8_k_avx2;
         g_ctx.dot_q2_k_prepped_1 = oc_oxk_dot_q2_k_prepped_avx2;
         g_ctx.dot_q3_k_prepped_1 = oc_oxk_dot_q3_k_prepped_avx2;
         g_ctx.dot_q2_k_prepped_multi = oc_oxk_dot_q2_k_prepped_multi_avx2;
         g_ctx.dot_q3_k_prepped_multi = oc_oxk_dot_q3_k_prepped_multi_avx2;
-        /* Q6_K shares the Q3_K prepared body (offset 32 vs 4), so the
-         * batched-prefill multi stops being scalar on AVX2 hosts too. */
+        /* Q6_K shares the Q3_K prepared body (offset 32 vs 4). */
         g_ctx.dot_q6_k_prepped_multi = oc_oxk_dot_q6_k_prepped_multi_avx2;
-        /* Q4_K prepped multi: the dominant weight type in Q4_K_M files ran
-         * the scalar reference on every AVX2-only host (Ryzen consumer
-         * parts, most Intel client CPUs) — only AVX-512+VNNI got a SIMD
-         * slot. The AVX2 body above closes that gap. */
         g_ctx.dot_q4_k_prepped_multi = oc_oxk_dot_q4_k_prepped_multi_avx2;
-        /* IQ3_S: real AVX2 bodies, bit-exact against the scalar reference
-         * (test_oxk_iq3_s.c). Also used on AVX-512 hosts. */
+        /* IQ3_S: bit-exact against the scalar reference (test_oxk_iq3_s.c).
+         * Also used on AVX-512 hosts. */
         g_ctx.dot_iq3_s_q8_k = oc_oxk_dot_iq3_s_q8_k_avx2;
         g_ctx.dot_iq2_vq_q8_0 = oc_oxk_dot_iq2_vq_q8_0_avx2;
         g_ctx.iq3_s_prep_row = oc_oxk_iq3_s_prep_row_avx2;

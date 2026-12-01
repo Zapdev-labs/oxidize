@@ -151,10 +151,9 @@ typedef struct OcGgufFile {
     size_t              backing_len;        /* valid iff backing_buf != NULL     */
 } OcGgufFile;
 
-/* Parse a GGUF file from an in-memory byte buffer. `buf` must remain valid
- * for the lifetime of the returned OcGgufFile (string and tensor-name
- * pointers alias into a dup'd copy stored in `out->arena`, NOT into `buf`
- * itself — so the caller may free `buf` immediately after a successful parse).
+/* Parse a GGUF file from an in-memory byte buffer. String and tensor-name
+ * pointers alias into copies stored in `out->arena`, NOT into `buf`, so the
+ * caller may free `buf` immediately after a successful parse.
  * Returns OC_OK, OC_ERR_FORMAT (bad magic/version/alignment/truncated),
  * OC_ERR_OOM, or OC_ERR_INVALID_ARG (NULL args). On error, `*out` is zeroed. */
 OcError oc_gguf_parse(const uint8_t *buf, size_t len, OcGgufFile *out);
@@ -312,11 +311,11 @@ uint64_t oc_gguf_map_total_bytes(const OcGgufMmappedFile *m);
 const uint8_t *oc_gguf_map_tensor_data(const OcGgufMmappedFile *m,
                                        const OcGgufTensorInfo *info);
 
-/* Look up a tensor by mapped name in the unified view (VAL-FOUND-007..011).
+/* Look up a tensor by name in the unified view (VAL-FOUND-007..011).
  * Returns a pointer into `m->unified` (valid until oc_gguf_map_free()), or
  * NULL if not found. The lookup uses the original (unmapped) tensor names
- * stored in the GGUF tensor table; callers that want to look up by mapped
- * name should use `oc_gguf_map_tensor_get_mapped()`. */
+ * stored in the GGUF tensor table; for mapped names see
+ * `oc_gguf_map_mapped_tensor_infos()`. */
 const OcGgufTensorInfo *oc_gguf_map_tensor_get(const OcGgufMmappedFile *m,
                                               const char *name);
 

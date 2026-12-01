@@ -9,9 +9,6 @@
 #include <stdlib.h>
 #include <string.h>
 
-#include <stdlib.h>
-#include <string.h>
-
 OcError oc_phi_config_init(OcPhiConfig *cfg)
 {
     if (!cfg) return OC_ERR_INVALID_ARG;
@@ -102,7 +99,7 @@ OcError oc_phi_forward(OcPhiModel *model, uint32_t token, float *logits)
     size_t vocab = cfg->vocab_size;
     float eps = 1e-5f;
 
-    /* 1. Token embedding. */
+    /* Token embedding. */
     float *hidden = malloc(h * sizeof(float));
     if (!hidden) return OC_ERR_OOM;
     size_t tok_idx = (size_t)token;

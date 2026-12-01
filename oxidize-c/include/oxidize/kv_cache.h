@@ -11,8 +11,8 @@
  *     max_seq_len, dtype).
  *   - OcKvCache: per-layer K/V buffers + current token count + capacity.
  *
- * Currently dtype is stored but only f32 storage is materialized; f16 is
- * reserved for future use and validated but treated as f32 in allocation.
+ * dtype is stored and validated, but storage is always f32: an f16 cache
+ * is allocated as f32.
  */
 #ifndef OXIDIZE_KV_CACHE_H
 #define OXIDIZE_KV_CACHE_H

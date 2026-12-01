@@ -32,22 +32,20 @@ static bool size_mul(size_t a, size_t b, size_t *out)
 
 /* ─── Fused integer GEMV ─────────────────────────────────────────────────
  *
- * The old path dequantized each weight row to f32 and did an f32 dot. For
+ * The dequant path expands each weight row to f32 and does an f32 dot. For
  * Q4_K that expands 144 bytes into 1 KB per 256 weights, so a 4096-wide row
  * writes and re-reads 16 KB of scratch to consume 2.25 KB of weights — the
  * kernel ends up bound on scratch traffic rather than on the weights.
  *
  * The OXK kernels instead quantize the ACTIVATION to Q8 once per matvec and
  * take integer dot products straight against the packed weights, which is
- * what llama.cpp does and roughly what the measured 25x per-core gap was.
- * Those kernels already existed here (including the AVX2/AVX-512/NEON
- * variants) but nothing outside a synthetic benchmark ever called them.
+ * what llama.cpp does.
  *
- * This changes results: the activation carries int8 quantization error it did
- * not before. That is the standard trade — Q8 activations are ~lossless in
- * practice and it is how every fast CPU inference engine works — but it is a
- * real numerical change, so oc_matvec_set_fused() can turn it off, and the
- * dequant path stays as the reference the parity tests compare against.
+ * The activation carries int8 quantization error. That is the standard
+ * trade — Q8 activations are ~lossless in practice and it is how every fast
+ * CPU inference engine works — but it is a real numerical change, so
+ * oc_matvec_set_fused() can turn it off, and the dequant path stays as the
+ * reference the parity tests compare against.
  */
 
 static atomic_bool g_fused_enabled = true;
@@ -93,7 +91,7 @@ typedef enum { ACT_NONE = 0, ACT_Q8_0, ACT_Q8_K } ActKind;
  * dequantized activation the kernel consumes — that removes int8 error from
  * the comparison, so any difference is a real disagreement.
  *
- * Q5_K shares the scale decoding Q4_K needed fixed; it is verified against
+ * Q5_K shares Q4_K's scale decoding; it is verified against
  * the dequant reference on a real model (OC_NO_FUSED=1 A/B) rather than by
  * test_oxk_gguf_layout, because oc_quant_pack_row cannot produce Q5_K. */
 static ActKind fused_act_kind(OcGgufQuantizationType qtype, size_t cols)
@@ -681,13 +679,13 @@ static void matvec_fused_slice(size_t begin, size_t end, size_t tid, void *ud)
     }
 }
 
-/* The single-activation decode path used to run Q2_K/Q3_K through a
- * prepared-row kernel (packed row -> per-thread scratch -> compact dot):
- * with one activation there is nothing to amortize the decode over, and on
- * AVX2 hosts the packed dots are now real SIMD kernels, so the scratch
- * round-trip (~300 B/block) is pure overhead. Every type takes the packed
- * row dot in matvec_fused_slice. The prepped machinery survives in oxk.c
- * and below, where the batched-prefill path still earns it. */
+/* The single-activation decode path does not use the prepared-row kernels
+ * (packed row -> per-thread scratch -> compact dot): with one activation
+ * there is nothing to amortize the decode over, and on AVX2 hosts the
+ * packed dots are SIMD kernels, so the scratch round-trip (~300 B/block)
+ * would be pure overhead. Every type takes the packed row dot in
+ * matvec_fused_slice; only the batched-prefill path below uses the prepped
+ * kernels. */
 
 static void matvec_fused_multi_slice(size_t begin, size_t end, size_t tid,
                                      void *ud)
@@ -1114,7 +1112,7 @@ static void matvec_batch_rows_slice(size_t begin, size_t end, size_t tid,
 /* Largest activation tile routed to matvec_batch_rows_slice, per weight
  * type (bit 0 Q4_K, bit 1 Q6_K, bit 2 IQ3_S, bit 3 Q5_K in
  * OC_SMALL_BATCH_TYPES). Measured on K2-Horizon IQ3_M (Ryzen 6850H,
- * 8 threads); see report-mtp-impl. */
+ * 8 threads). */
 static size_t small_batch_max(OcGgufQuantizationType qtype)
 {
     static int types = -1;

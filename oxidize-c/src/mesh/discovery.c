@@ -19,7 +19,6 @@
 
 static void copy_str(char *dst, size_t cap, const char *src)
 {
-    if (!dst || cap == 0 || !src) { if (dst && cap > 0) dst[0] = '\0'; return; }
     size_t n = strlen(src);
     if (n >= cap) n = cap - 1;
     memcpy(dst, src, n);
@@ -48,7 +47,6 @@ OcError oc_discovery_add_seed(OcDiscoveryState *state, uint64_t id,
     if (!state || !addr) return OC_ERR_INVALID_ARG;
     if (state->n_peers >= OC_DISCOVERY_MAX_PEERS) return OC_ERR_OOM;
 
-    /* Check if peer already exists. */
     for (uint32_t i = 0; i < state->n_peers; i++) {
         if (state->peers[i].id == id) return OC_OK;
     }
@@ -68,11 +66,9 @@ OcError oc_discovery_announce(OcDiscoveryState *state)
 {
     if (!state) return OC_ERR_INVALID_ARG;
 
-    /* Create UDP socket. */
     int sock = socket(AF_INET, SOCK_DGRAM, 0);
     if (sock < 0) return OC_ERR_IO;
 
-    /* Set TTL for multicast. */
     unsigned char ttl = 1;
     setsockopt(sock, IPPROTO_IP, IP_MULTICAST_TTL, &ttl, sizeof(ttl));
 
@@ -85,7 +81,6 @@ OcError oc_discovery_announce(OcDiscoveryState *state)
         return OC_ERR_INVALID_ARG;
     }
 
-    /* Send to multicast address. */
     struct sockaddr_in dst;
     memset(&dst, 0, sizeof(dst));
     dst.sin_family = AF_INET;
@@ -106,7 +101,6 @@ OcError oc_discovery_receive_peer(OcDiscoveryState *state, uint64_t id,
 {
     if (!state || !addr) return OC_ERR_INVALID_ARG;
 
-    /* Check if peer already exists. */
     for (uint32_t i = 0; i < state->n_peers; i++) {
         if (state->peers[i].id == id) {
             state->peers[i].alive = true;
@@ -137,7 +131,6 @@ OcError oc_discovery_tick(OcDiscoveryState *state, uint64_t current_ms)
     if (!state) return OC_ERR_INVALID_ARG;
     state->current_ms = current_ms;
 
-    /* Check for timed-out peers. */
     for (uint32_t i = 0; i < state->n_peers; i++) {
         if (state->peers[i].alive) {
             uint64_t elapsed = current_ms - state->peers[i].last_seen_ms;
@@ -196,7 +189,6 @@ OcError oc_discovery_remove_peer(OcDiscoveryState *state, uint64_t id)
     if (!state) return OC_ERR_INVALID_ARG;
     for (uint32_t i = 0; i < state->n_peers; i++) {
         if (state->peers[i].id == id) {
-            /* Shift remaining peers down. */
             for (uint32_t j = i; j + 1 < state->n_peers; j++)
                 state->peers[j] = state->peers[j + 1];
             state->n_peers--;

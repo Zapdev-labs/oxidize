@@ -297,8 +297,8 @@ static OcError sp_best_segmentation(const OcSentencePieceTokenizer *sp,
     size_t cursor = end;
     while (cursor > 0) {
         if (back_prev[cursor] == SIZE_MAX) {
-            /* Shouldn't happen if best_scores[end] is finite, but guard.
-             * Treated as "no segmentation" (not OOM). */
+            /* Unreachable while best_scores[end] is finite. Treated as
+             * "no segmentation" (not OOM). */
             free(ids_rev);
             free(boundaries); free(best_scores); free(back_prev); free(back_id);
             return OC_OK;

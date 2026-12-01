@@ -244,7 +244,6 @@ OcError oc_eagle3_model_init(OcEagle3DraftModel *m, const OcEagle3Config *cfg)
         return OC_ERR_OOM;
     }
 
-    /* Pre-allocate KV cache capacity for 256 tokens. */
     size_t kv_len = cfg->num_key_value_heads * hd;
     size_t init_cap = 256;
     for (size_t i = 0; i < n_kv; i++) {
@@ -349,7 +348,7 @@ OcError oc_eagle3_forward_decoder(OcEagle3DraftModel *m,
     size_t kv_size = n_kv_heads * hd;
     size_t kv_len = n_kv_heads * hd;
 
-    /* 1. Token embedding. */
+    /* Token embedding. */
     float *embd = malloc(h * sizeof(float));
     if (!embd) return OC_ERR_OOM;
     if (m->tok_embeddings.data && m->tok_embeddings.rows > token) {
@@ -358,7 +357,7 @@ OcError oc_eagle3_forward_decoder(OcEagle3DraftModel *m,
         memset(embd, 0, h * sizeof(float));
     }
 
-    /* 2. Norm embedding. */
+    /* Norm embedding. */
     float *embd_norm = malloc(h * sizeof(float));
     if (!embd_norm) { free(embd); return OC_ERR_OOM; }
     if (m->layer.attn_norm)
@@ -366,7 +365,7 @@ OcError oc_eagle3_forward_decoder(OcEagle3DraftModel *m,
     else
         memcpy(embd_norm, embd, h * sizeof(float));
 
-    /* 3. Norm g_embeddings. */
+    /* Norm g_embeddings. */
     float *g_norm = malloc(h * sizeof(float));
     if (!g_norm) { free(embd); free(embd_norm); return OC_ERR_OOM; }
     if (m->layer.attn_norm_2)
@@ -374,17 +373,17 @@ OcError oc_eagle3_forward_decoder(OcEagle3DraftModel *m,
     else
         memcpy(g_norm, m->g_embeddings, h * sizeof(float));
 
-    /* 4. Residual selection. */
+    /* Residual selection. */
     float *residual = cfg->norm_before_residual ? g_norm : m->g_embeddings;
 
-    /* 5. Concat [embd_norm | g_norm]. */
+    /* Concat [embd_norm | g_norm]. */
     size_t concat_len = 2 * h;
     float *concat = malloc(concat_len * sizeof(float));
     if (!concat) { free(embd); free(embd_norm); free(g_norm); return OC_ERR_OOM; }
     memcpy(concat, embd_norm, h * sizeof(float));
     memcpy(concat + h, g_norm, h * sizeof(float));
 
-    /* 6. QKV projections. */
+    /* QKV projections. */
     float *q = malloc(q_size * sizeof(float));
     float *k = malloc(kv_size * sizeof(float));
     float *v = malloc(kv_size * sizeof(float));
@@ -404,10 +403,10 @@ OcError oc_eagle3_forward_decoder(OcEagle3DraftModel *m,
         eagle3_gemv(m->layer.attention.v_proj.data, kv_size, concat_len, concat, v);
     else memset(v, 0, kv_size * sizeof(float));
 
-    /* 7. RoPE. */
+    /* RoPE. */
     eagle3_apply_rope(q, k, n_heads, n_kv_heads, hd, m->position_offset, cfg->rope_theta);
 
-    /* 8. KV cache append. */
+    /* KV cache append. */
     OcEagle3KvCache *cache = &m->kv_caches[0];
     if (cache->seq_len < cache->capacity) {
         size_t offset = cache->seq_len * kv_len;
@@ -416,7 +415,7 @@ OcError oc_eagle3_forward_decoder(OcEagle3DraftModel *m,
         cache->seq_len++;
     }
 
-    /* 9. Flash attention decode. */
+    /* Flash attention decode. */
     float *attn_out = malloc(q_size * sizeof(float));
     if (!attn_out) {
         free(embd); free(embd_norm); free(g_norm); free(concat);
@@ -432,7 +431,7 @@ OcError oc_eagle3_forward_decoder(OcEagle3DraftModel *m,
         memset(attn_out, 0, q_size * sizeof(float));
     }
 
-    /* 10. Output proj + residual. */
+    /* Output proj + residual. */
     float *hidden = malloc(h * sizeof(float));
     if (!hidden) {
         free(embd); free(embd_norm); free(g_norm); free(concat);
@@ -448,7 +447,7 @@ OcError oc_eagle3_forward_decoder(OcEagle3DraftModel *m,
 
     for (size_t i = 0; i < h; i++) hidden[i] += residual[i];
 
-    /* 11. FFN norm. */
+    /* FFN norm. */
     float *normed_ffn = malloc(h * sizeof(float));
     if (!normed_ffn) {
         free(embd); free(embd_norm); free(g_norm); free(concat);
@@ -460,7 +459,7 @@ OcError oc_eagle3_forward_decoder(OcEagle3DraftModel *m,
     else
         memcpy(normed_ffn, hidden, h * sizeof(float));
 
-    /* 12. MLP: gate * silu(gate) * up -> down. */
+    /* MLP: silu(gate) * up -> down. */
     size_t inter = cfg->intermediate_size;
     float *gate_out = malloc(inter * sizeof(float));
     float *up_out = malloc(inter * sizeof(float));
@@ -491,19 +490,17 @@ OcError oc_eagle3_forward_decoder(OcEagle3DraftModel *m,
     else memset(mlp_out, 0, h * sizeof(float));
     for (size_t i = 0; i < h; i++) hidden[i] += mlp_out[i];
 
-    /* 13. Update state. */
+    /* Update state. */
     memcpy(m->g_embeddings, hidden, h * sizeof(float));
     m->position_offset++;
 
-    /* Copy hidden to output. */
     memcpy(out_hidden, hidden, h * sizeof(float));
 
-    /* 14. Logits. */
+    /* Logits. */
     if (out_logits && logits_len > 0) {
         oc_eagle3_logits_from_hidden(m, hidden, h, out_logits, logits_len);
     }
 
-    /* Cleanup. */
     free(embd); free(embd_norm); free(g_norm); free(concat);
     free(q); free(k); free(v); free(attn_out);
     free(hidden); free(normed_ffn);

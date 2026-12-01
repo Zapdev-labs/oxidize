@@ -222,8 +222,8 @@ OcError oc_tokenizer_apply_chat_template(const OcChatMessage *messages,
                                          char **out_text);
 
 /* Pick the chat template for a GGUF from `tokenizer.chat_template`:
- * OC_TEMPLATE_K2 when it contains `<|ifm|im_start|>`, else OC_TEMPLATE_CHATML
- * (the historical default). NULL gguf → OC_TEMPLATE_CHATML. */
+ * OC_TEMPLATE_K2 when it contains `<|ifm|im_start|>`, else OC_TEMPLATE_CHATML.
+ * NULL gguf → OC_TEMPLATE_CHATML. */
 OcTemplateKind oc_tokenizer_detect_template(const OcGgufFile *gguf);
 
 /* ─── Streaming detokenizer ──────────────────────────────────────────────
@@ -261,20 +261,16 @@ void oc_streaming_detok_reset(OcStreamingDetokenizer *sd);
 
 /* ─── Token healing ──────────────────────────────────────────────────────
  *
- * "Heals" a token sequence by finding a better token boundary at the end.
- * Given a sequence ending with partial tokens, this function finds the
- * set of alternative token sequences that end at a cleaner boundary,
- * and returns the best alternative.
- *
+ * "Heals" a token sequence by re-tokenizing it into its canonical form.
  * This is useful when the last token in a prompt is a partial word;
  * healing finds a longer token that extends the last few tokens into a
  * complete word, reducing generation artifacts.
  */
 
-/* Given a token sequence and the tokenizer, try to heal the last 1-3 tokens.
- * If healing produces a different token sequence, writes it to `*out_ids`
- * (caller frees) and returns OC_OK. If no healing is needed, `*out_ids`
- * is NULL and `*out_count` is 0. */
+/* Decode and re-encode each maximal run of non-special ids; special ids pass
+ * through unchanged. If healing produces a different token sequence, writes
+ * it to `*out_ids` (caller frees) and returns OC_OK. If no healing is needed,
+ * `*out_ids` is NULL and `*out_count` is 0. */
 OcError oc_tokenizer_heal_tokens(const OcTokenizer *tok,
                                  const uint32_t *ids, size_t n_ids,
                                  uint32_t **out_ids, size_t *out_count);

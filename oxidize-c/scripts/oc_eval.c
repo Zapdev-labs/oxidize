@@ -282,7 +282,7 @@ static int run_bench(OcLlamaModel *model, const OcKvOptions *kvo, uint32_t pp,
 /* --kvstats IDS_FILE N: prefill N ids with an f32 cache and print, per
  * layer, how much of the K / V energy is a per-head shared (mean) vector
  * over positions [4, N): frac = |mean|^2 / mean |x|^2, and the ratio of
- * the largest to the median per-position norm. */
+ * the largest to the mean per-position norm. */
 static int run_kvstats(OcLlamaModel *model, const char *path, uint32_t n)
 {
     FILE *f = fopen(path, "r");

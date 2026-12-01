@@ -8,10 +8,7 @@
  * mmap'd GGUF; matvec dequantizes one row at a time via the SIMD-accelerated
  * `oc_quant_dequant_row`.
  *
- * Scope of the `cpu-llama-forward` feature: the standard Llama/Mistral
- * dense path. MoE (Qwen3-MoE), MLA (DeepSeek), Gemma sandwich-norm, and
- * YaRN scaling are added by later features. Tied embeddings (output.weight
- * absent) are supported.
+ * Tied embeddings (output.weight absent) are supported.
  */
 #ifndef OXIDIZE_LLAMA_H
 #define OXIDIZE_LLAMA_H
@@ -470,8 +467,8 @@ typedef struct OcLlamaModel {
  * (layer, position, kv head), cutting that ~4x for a quantization error far
  * below the model's own weight quantization.
  *
- * F32 is the default so existing behaviour is bit-for-bit unchanged; select
- * Q8 explicitly with oc_llama_session_init_kv(), or set OX_KV_TYPE=q8. */
+ * F32 is the default; select Q8 explicitly with oc_llama_session_init_kv(),
+ * or set OX_KV_TYPE=q8. */
 typedef enum {
     OC_KV_F32 = 0,
     OC_KV_Q8  = 1,
@@ -728,7 +725,6 @@ OcError oc_llama_session_load_prerouter(OcLlamaSession *sess, const char *path,
 
 OcError oc_llama_session_load_lora(OcLlamaSession *sess, const char *path);
 
-/* Initialize a session with a fresh KV cache for `model`. */
 /* Initialize a session with an f32 KV cache, unless OX_KV_TYPE=q8 is set in
  * the environment. Equivalent to oc_llama_session_init_kv() with the
  * environment-derived default. */

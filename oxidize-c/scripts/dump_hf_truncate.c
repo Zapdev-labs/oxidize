@@ -456,7 +456,7 @@ int main(int argc, char **argv)
                 size_t n;
             } vecs[] = {
                 {"A_log", 48}, {"dt_bias", 48},
-                {"in_proj_a.weight", SINNER * 0 + 48u * D},
+                {"in_proj_a.weight", 48u * D},
                 {"in_proj_b.weight", 48u * D},
                 {"norm.weight", 128},
             };
@@ -532,7 +532,6 @@ int main(int argc, char **argv)
 
             /* indexer: skipped entirely — the dump config zeroes the
              * compress ratio so both engines run dense attention */
-            (void)0;
         }
     }
 

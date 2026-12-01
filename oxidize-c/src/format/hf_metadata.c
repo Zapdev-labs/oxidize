@@ -143,7 +143,7 @@ static OcError config_load_qwen4exp(const OcJson *j,OcLlamaConfig *c) {
            c->ple_n_heads>OC_Q4E_PLE_MAX_HEADS||c->ple_conv_kernel<2)return OC_ERR_MODEL;
         c->ple_eos=0;const OcJson *ev=oc_json_get(t,"eos_token_id");
         if(ev&&ev->type==OC_JSON_NUMBER)oc_json_u32(ev,&c->ple_eos);
-        c->ple_img=0;if(oc_json_u32(oc_json_get(j,"image_token_id"),&c->ple_img)) {}
+        c->ple_img=0;oc_json_u32(oc_json_get(j,"image_token_id"),&c->ple_img);
         c->ple_enabled=true;
     }
     bool tied=false;if(!flag(t,"tie_word_embeddings",false,&tied))do { oc_log_error("TOKFMT line %d", __LINE__); return OC_ERR_FORMAT; } while (0);c->tied_embeddings=tied;

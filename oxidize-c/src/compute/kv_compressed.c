@@ -1,9 +1,8 @@
 /*
  * kv_compressed.c — facade over RotorQuantCache / HelixCache.
  *
- * P1: attention validates query length before RoPE so a short buffer cannot
- * walk off the end of query_pre_rope (the C++ facade indexed by head_dim
- * unconditionally).
+ * Attention validates query length before RoPE so a short buffer cannot
+ * walk off the end of query_pre_rope.
  *
  * Helix polar pairs are always (2i, 2i+1). Split-halves models are remapped
  * into that pairing before Helix store/attention. Values stay in model order

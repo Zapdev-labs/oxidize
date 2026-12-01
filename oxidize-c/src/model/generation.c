@@ -115,7 +115,6 @@ uint64_t oc_gen_total_tokens(const OcGenResult *result)
 
 /* ─── Full generation loop ────────────────────────────────────────────── */
 
-/* Get monotonic time in seconds. */
 static double get_time_sec(void)
 {
     struct timespec ts;
@@ -153,7 +152,7 @@ OcError oc_gen_run(void *model_ptr,
     result->stopped_on_eos = false;
     result->n_tokens = 0;
 
-    /* 1. Prefill: forward all prompt tokens. */
+    /* Prefill: forward all prompt tokens. */
     double prefill_start = 0.0;
     float *logits = NULL;
     size_t logits_len = 0;
@@ -181,7 +180,7 @@ OcError oc_gen_run(void *model_ptr,
         n_prompt = 1;
     }
 
-    /* 2. Sample first token. */
+    /* Sample first token. */
     uint32_t token = oc_sample(logits, logits_len, &sampler, recent, n_recent);
     if (n_recent < 64) recent[n_recent++] = token;
     result->tokens[result->n_tokens++] = token;
@@ -189,17 +188,13 @@ OcError oc_gen_run(void *model_ptr,
 
     if (callback) callback(token, NULL, user);
 
-    /* Check stop. */
-    if (cfg->stop_on_eos && cfg->top_k == 0) {
-        /* No explicit stop token; just check max_tokens. */
-    }
     if (cfg->stop_on_eos && token == 0) {
         result->stopped_on_eos = true;
         result->tokens_per_sec = 1.0 / result->prefill_time_sec;
         return OC_OK;
     }
 
-    /* 3. Decode loop. */
+    /* Decode loop. */
     double decode_start = get_time_sec();
     size_t pos = n_prompt;
 
@@ -357,8 +352,6 @@ OcError oc_gen_run_mtp(void *model_ptr,
             }
         }
 
-        /* If all draft tokens were rejected, still need to advance.
-         * The target token was already sampled above. */
         last_hidden = oc_inf_model_last_output_hidden(model);
     }
 

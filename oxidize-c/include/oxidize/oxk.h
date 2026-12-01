@@ -124,12 +124,12 @@ typedef void (*OcOxkMatvecQ8_0F32_fn)(const uint8_t *w, size_t n_rows,
                                      size_t row_bytes, const float *x,
                                      float *out);
 
-/* One prepared Q4_K row dotted against `n_act` Q8_K activations spaced
- * `act_stride` bytes apart; `out` receives `n_act` f32 results. */
 /* One prepared row dotted against a single Q8_K activation. */
 typedef float (*OcOxkDotPrepped1_fn)(const void *prep, size_t blocks,
                                      const uint8_t *act);
 
+/* One prepared Q4_K row dotted against `n_act` Q8_K activations spaced
+ * `act_stride` bytes apart; `out` receives `n_act` f32 results. */
 typedef void (*OcOxkDotQ4_KPreppedMulti_fn)(const void *prep, size_t blocks,
                                             const uint8_t *acts,
                                             size_t act_stride, size_t n_act,
@@ -667,7 +667,7 @@ void oc_oxk_matvec_q8_0_f32_avx2(const uint8_t *w, size_t n_rows,
 /* ─── AVX-512 BW+DQ+VNNI direct entry points ────────────────────────────
  *
  * Guarded by `__attribute__((target("avx512bw,avx512dq,avx512vnni")))`.
- * VNNI kernels use `_mm512_dpbusd_epi32` for int8 × uint8 multiply-add. */
+ * Q4_K forwards to the AVX2 kernel; the rest forward to scalar. */
 float oc_oxk_dot_q4_0_q8_0_avx512(const uint8_t *row, size_t blocks_per_row,
                                   const uint8_t *q8);
 float oc_oxk_dot_q4_1_q8_0_avx512(const uint8_t *row, size_t blocks_per_row,

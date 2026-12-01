@@ -108,7 +108,7 @@ OcError oc_gemma_forward(OcGemmaModel *model, uint32_t token, float *logits)
     size_t vocab = cfg->vocab_size;
     float eps = 1e-6f;
 
-    /* 1. Token embedding lookup * embedding_scale. */
+    /* Token embedding lookup * embedding_scale. */
     float *hidden = malloc(h * sizeof(float));
     if (!hidden) return OC_ERR_OOM;
     size_t tok_idx = (size_t)token;

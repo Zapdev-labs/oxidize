@@ -31,7 +31,6 @@
  * anywhere in `haystack` (case-insensitively). Both must be NUL-terminated. */
 static bool ci_substr(const char *haystack, const char *needle)
 {
-    if (!haystack || !needle) return false;
     if (!*needle) return true;
     for (const char *h = haystack; *h; h++) {
         size_t i = 0;
@@ -45,11 +44,10 @@ static bool ci_substr(const char *haystack, const char *needle)
 }
 
 /* Levenshtein distance between two NUL-terminated strings. Uses a stack
- * scratch buffer (rows of size len_b+1); returns SIZE_MAX on overflow or
- * NULL inputs. Bounded by 256 to keep the scratch buffer small. */
+ * scratch buffer (rows of size len_b+1); returns SIZE_MAX when either
+ * string exceeds 256 chars, which keeps the scratch buffer small. */
 static size_t levenshtein(const char *a, const char *b)
 {
-    if (!a || !b) return SIZE_MAX;
     size_t la = strlen(a), lb = strlen(b);
     if (la > 256 || lb > 256) return SIZE_MAX;
     if (la == 0) return lb;
@@ -79,7 +77,6 @@ static size_t levenshtein(const char *a, const char *b)
  * `out` (cap bytes). Returns true on success. */
 static bool basename_no_gguf(const char *path, char *out, size_t cap)
 {
-    if (!path || !out || cap == 0) return false;
     const char *base = strrchr(path, '/');
     base = base ? base + 1 : path;
     size_t len = strlen(base);
@@ -110,7 +107,6 @@ static bool basename_no_gguf(const char *path, char *out, size_t cap)
  * finally to "unknown" if neither is present. */
 static void extract_quant_type(const OcGgufFile *f, char *out, size_t cap)
 {
-    if (!out || cap == 0) return;
     out[0] = '\0';
 
     const char *qs = NULL;
@@ -179,18 +175,6 @@ static void parse_gguf_metadata(OcModelEntry *e)
         e->n_params = u64;
     }
 
-    /* vocab size: prefer tokenizer.ggml.tokens array length if available;
-     * otherwise fall back to the common metadata key. */
-    const char *toks = NULL;
-    size_t toks_len = 0;
-    if (oc_gguf_metadata_get_str(&f, "tokenizer.ggml.tokens", &toks, &toks_len)) {
-        /* The value is an array of strings; the array length is in the
-         * raw metadata. We approximate by reading the count from the
-         * `tokenizer.ggml.model` field (rare) or by counting commas. This
-         * is a best-effort approximation — callers needing exact vocab
-         * should re-parse. */
-        (void)toks; (void)toks_len;
-    }
     if (oc_gguf_metadata_get_u32(&f, "tokenizer.ggml.n_tokens", &u32) ||
         oc_gguf_metadata_get_u32(&f, "llama.vocab_size", &u32)) {
         e->vocab_size = u32;
@@ -204,16 +188,14 @@ static void parse_gguf_metadata(OcModelEntry *e)
 /* Find an entry by exact path match. Returns the index or SIZE_MAX. */
 static size_t find_by_path(const OcModelRegistry *reg, const char *path)
 {
-    if (!reg || !path) return SIZE_MAX;
     for (size_t i = 0; i < reg->count; i++) {
         if (strcmp(reg->entries[i].path, path) == 0) return i;
     }
     return SIZE_MAX;
 }
 
-/* Grow the entries array by one slot if capacity allows. Returns true if a
- * new slot is available (either by growing or reusing an existing empty
- * slot). Sets *idx to the slot index. */
+/* Reserve the next entry slot, growing the array up to max_entries.
+ * Returns false at the cap or on OOM. Sets *idx to the slot index. */
 static bool reserve_slot(OcModelRegistry *reg, size_t *idx)
 {
     if (reg->count >= reg->cap) {
@@ -278,7 +260,6 @@ OcError oc_model_registry_add(OcModelRegistry *reg, const char *path)
         snprintf(e->path, sizeof(e->path), "%s", path);
     }
 
-    /* Populate metadata. */
     struct stat st;
     if (stat(path, &st) == 0) {
         e->size_bytes = (uint64_t)st.st_size;
@@ -310,11 +291,6 @@ OcError oc_model_registry_scan(OcModelRegistry *reg, const char *dir)
               tolower((unsigned char)name[nlen-1]) == 'f')) {
             continue;
         }
-        /* Skip "." and ".." (already filtered by length+ext, but be safe). */
-        if (name[0] == '.' && (name[1] == '\0' ||
-                               (name[1] == '.' && name[2] == '\0'))) {
-            continue;
-        }
 
         char full[OC_MODEL_REGISTRY_MAX_PATH];
         int w = snprintf(full, sizeof(full), "%s/%s", dir, name);
@@ -333,7 +309,6 @@ OcError oc_model_registry_remove(OcModelRegistry *reg, const char *path)
     if (!reg || !path) return OC_ERR_INVALID_ARG;
     size_t idx = find_by_path(reg, path);
     if (idx == SIZE_MAX) return OC_ERR_INVALID_ARG;
-    /* Shift down. */
     if (idx + 1 < reg->count) {
         memmove(&reg->entries[idx], &reg->entries[idx + 1],
                 (reg->count - idx - 1) * sizeof(*reg->entries));
@@ -367,11 +342,6 @@ const OcModelEntry *oc_model_registry_find(const OcModelRegistry *reg,
     return best;
 }
 
-/* Comparator payloads for qsort. */
-typedef struct {
-    OcModelSortKey key;
-} SortCtx;
-
 static int cmp_size(const void *a, const void *b)
 {
     const OcModelEntry *ea = a, *eb = b;
@@ -403,14 +373,9 @@ size_t oc_model_registry_list(const OcModelRegistry *reg,
     size_t n = reg->count < cap ? reg->count : cap;
 
     if (out && n > 0) {
-        /* Build a sorted index array without mutating the registry. */
-        const OcModelEntry **idx = malloc(reg->count * sizeof(*idx));
-        if (!idx) return 0;
-        for (size_t i = 0; i < reg->count; i++) idx[i] = &reg->entries[i];
-
         /* Sort a temporary copy of entries via qsort on a scratch array. */
         OcModelEntry *scratch = malloc(reg->count * sizeof(*scratch));
-        if (!scratch) { free(idx); return 0; }
+        if (!scratch) return 0;
         memcpy(scratch, reg->entries, reg->count * sizeof(*scratch));
 
         switch (key) {
@@ -418,10 +383,9 @@ size_t oc_model_registry_list(const OcModelRegistry *reg,
             case OC_MODEL_SORT_BY_NAME: qsort(scratch, reg->count, sizeof(*scratch), cmp_name); break;
             case OC_MODEL_SORT_BY_DATE: qsort(scratch, reg->count, sizeof(*scratch), cmp_date); break;
         }
-        /* Map sorted entries back to registry pointers by pointer-value
-         * comparison is not stable; instead we re-point by path match. */
+        /* Map the sorted copies back to registry entries by path. */
         bool *used = calloc(reg->count, sizeof(*used));
-        if (!used) { free(idx); free(scratch); return 0; }
+        if (!used) { free(scratch); return 0; }
         for (size_t i = 0; i < n; i++) {
             for (size_t j = 0; j < reg->count; j++) {
                 if (!used[j] && strcmp(reg->entries[j].path, scratch[i].path) == 0) {
@@ -433,7 +397,6 @@ size_t oc_model_registry_list(const OcModelRegistry *reg,
         }
         free(used);
         free(scratch);
-        free(idx);
     }
     return n;
 }

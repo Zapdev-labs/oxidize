@@ -13,7 +13,7 @@
  *   - Scheduler: FCFS queue with prefill chunking, decode, prefix cache hits,
  *     COW on shared decode blocks, and preemption.
  *   - Paged attention kernel: gathers KV from physical blocks via the block
- *     table, computes online softmax attention per head.
+ *     table, computes softmax attention per head.
  */
 #ifndef OXIDIZE_PAGED_ATTENTION_H
 #define OXIDIZE_PAGED_ATTENTION_H
@@ -190,8 +190,8 @@ void    oc_scheduler_invalidate_prefix_cache(OcScheduler *sched);
 /* ─── Paged attention kernel ──────────────────────────────────────────────
  *
  * Computes attention for a single query position, gathering KV cache entries
- * from physical blocks via the block table. Online softmax (numerically
- * stable, single pass).
+ * from physical blocks via the block table. Numerically stable two-pass
+ * softmax.
  *
  *   kv_cache    : flat array containing a complete K region followed by a
  *                 complete V region; each region is

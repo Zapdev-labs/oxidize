@@ -1,10 +1,9 @@
 /*
  * websocket.h — RFC 6455 WebSocket protocol (server side).
  *
- * Implements the `server-websocket` feature: the wire-level protocol
- * (handshake accept computation, frame parsing + construction, session
- * state machine) needed by the OpenAI Realtime API and any other
- * WebSocket-based endpoint.
+ * The wire-level protocol (handshake accept computation, frame parsing +
+ * construction, session state machine) needed by the OpenAI Realtime API
+ * and any other WebSocket-based endpoint.
  *
  * Scope: enough to upgrade an HTTP connection, read/write text and binary
  * frames, and perform the close handshake. Includes a self-contained
@@ -112,8 +111,8 @@ void oc_ws_session_free(OcWsSession *sess);
 /* ─── Socket-level helpers (use the pure parse/build functions internally) ── */
 
 /* Read a complete frame from the session's socket (blocking). Returns OC_OK
- * and fills `frame`; `frame.payload` aliases the session's recv buffer
- * (valid until the next read). Returns OC_ERR_IO on socket error or
+ * and fills `frame`; `frame.payload` aliases a session-owned buffer, already
+ * unmasked (valid until the next read). Returns OC_ERR_IO on socket error or
  * OC_ERR_FORMAT on a malformed frame. */
 OcError oc_ws_read_frame(OcWsSession *sess, OcWsFrame *frame);
 

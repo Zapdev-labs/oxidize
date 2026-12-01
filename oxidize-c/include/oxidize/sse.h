@@ -1,12 +1,10 @@
 /*
  * sse.h — Server-Sent Events (SSE) for the C port.
  *
- * Implements the `server-sse` feature: the text/event-stream wire format
- * used to push incremental updates (token streaming, progress events) to
- * HTTP clients. Built on top of server-http-core: a client is an accepted
- * HTTP connection that has been upgraded to an event stream by writing the
- * SSE content-type and then a sequence of "event: ...\ndata: ...\n\n"
- * blocks.
+ * The text/event-stream wire format used to push incremental updates (token
+ * streaming, progress events) to HTTP clients. A client is an accepted HTTP
+ * connection that has been upgraded to an event stream by writing the SSE
+ * content-type and then a sequence of "event: ...\ndata: ...\n\n" blocks.
  *
  * Wire format (per the HTML spec, https://html.spec.whatwg.org/#server-sent-events):
  *   event: <name>\r\n

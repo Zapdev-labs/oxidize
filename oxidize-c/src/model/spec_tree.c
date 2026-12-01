@@ -201,7 +201,6 @@ OcError oc_spec_tree_prune(OcSpecTree *tree)
             if (!tree->nodes[cur].accepted) { survived = false; break; }
             cur = tree->nodes[cur].parent_idx;
         }
-        /* Root always survives so the tree is never empty after prune. */
         if (i == 0 && (uint32_t)tree->root_idx == 0) survived = true;
         keep[i] = survived;
     }

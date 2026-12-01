@@ -60,7 +60,7 @@ typedef struct OcVisionEncoder {
     bool initialized;
 } OcVisionEncoder;
 
-/* Initialize the vision encoder with a CLIP model from a GGUF. */
+/* Initialize the vision encoder from `cfg`; computes config.n_patches. */
 OcError oc_vision_init(OcVisionEncoder *enc, const OcVisionConfig *cfg);
 
 /* Set weight matrices (non-owning; caller must keep them alive). */

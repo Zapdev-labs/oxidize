@@ -78,7 +78,6 @@ typedef struct OcDFlashWeight {
     size_t cols;
 } OcDFlashWeight;
 
-/* DFlash attention layer. */
 typedef struct OcDFlashAttention {
     OcDFlashWeight q_proj;
     OcDFlashWeight k_proj;
@@ -88,7 +87,6 @@ typedef struct OcDFlashAttention {
     float *k_norm_weight;   /* [head_dim] */
 } OcDFlashAttention;
 
-/* DFlash decoder layer. */
 typedef struct OcDFlashDecoderLayer {
     float *input_layernorm;    /* [hidden_size] */
     OcDFlashAttention attention;
@@ -98,7 +96,6 @@ typedef struct OcDFlashDecoderLayer {
     OcDFlashWeight mlp_down;
 } OcDFlashDecoderLayer;
 
-/* DFlash KV cache. */
 typedef struct OcDFlashKvCache {
     float *keys;
     float *values;
@@ -106,7 +103,6 @@ typedef struct OcDFlashKvCache {
     size_t capacity;
 } OcDFlashKvCache;
 
-/* Full DFlash draft model. */
 typedef struct OcDFlashDraftModel {
     OcDFlashModelConfig config;
     OcDFlashWeight fc;                /* feature fusion */
@@ -154,7 +150,6 @@ OcError oc_dflash_logits(const OcDFlashDraftModel *m,
                           const float *hidden, size_t hidden_len,
                           float *out_logits, size_t logits_len);
 
-/* Free the draft model. */
 void oc_dflash_model_free(OcDFlashDraftModel *m);
 
 #ifdef __cplusplus

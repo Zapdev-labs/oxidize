@@ -76,9 +76,7 @@ typedef struct OcGgufWriter {
 /* Initialize a writer: open `path` for writing, emit the GGUF header (magic,
  * version=3, tensor_count=0, metadata_kv_count=0), and write the
  * `general.architecture` string metadata (as required by the GGUF spec).
- *
- * `path` may be NULL only when the caller intends to set `fp` manually
- * before adding metadata — the normal API path always passes a path.
+ * A NULL `arch_name` skips that key.
  *
  * Returns OC_OK on success, OC_ERR_IO on file open/write failure,
  * OC_ERR_OOM on allocation failure, OC_ERR_INVALID_ARG on bad args.

@@ -65,7 +65,6 @@ OcError oc_model_loader_load(OcModelLoader *loader)
 
     loader->file_size = oc_gguf_map_total_bytes(&loader->mapped);
 
-    /* Extract architecture. */
     const char *arch_str = NULL;
     size_t arch_len = 0;
     if (oc_gguf_metadata_get_str(gguf, "general.architecture", &arch_str, &arch_len)) {
@@ -100,14 +99,12 @@ OcError oc_model_loader_load(OcModelLoader *loader)
     /* Compute hidden_dim (n_embd * 4 for Llama family). */
     loader->metadata.hidden_dim = loader->metadata.n_embd * 4;
 
-    /* Compute param count estimate. */
     if (loader->metadata.n_layers > 0 && loader->metadata.n_embd > 0) {
         /* Rough estimate: 12 * n_layers * n_embd^2 for a standard transformer. */
         loader->metadata.n_params = (uint64_t)loader->metadata.n_layers *
                                      loader->metadata.n_embd * loader->metadata.n_embd * 12;
     }
 
-    /* Copy tensor info. */
     size_t n = gguf->tensor_count;
     if (n > OC_LOADER_MAX_TENSORS) n = OC_LOADER_MAX_TENSORS;
     for (size_t i = 0; i < n; i++) {
@@ -184,8 +181,6 @@ OcError oc_model_loader_list_tensors(const OcModelLoader *loader,
     *out_count = loader->n_tensors;
     return OC_OK;
 }
-
-/* oc_model_arch_name and oc_model_arch_from_str are in model.h */
 
 uint64_t oc_model_loader_param_count(const OcModelLoader *loader)
 {

@@ -118,7 +118,6 @@ OcError oc_multi_model_init(OcMultiModelServer *srv, const OcMultiModelConfig *c
     if (cfg) {
         srv->config = *cfg;
     } else {
-        memset(&srv->config, 0, sizeof(srv->config));
         srv->config.max_models = 4;
         srv->config.enable_hot_swap = true;
     }
@@ -160,7 +159,6 @@ OcError oc_multi_model_load(OcMultiModelServer *srv, const char *model_id, const
 {
     if (!srv || !model_id || !path) return OC_ERR_INVALID_ARG;
 
-    /* Check if already loaded. */
     if (find_slot(srv, model_id)) return OC_OK;
 
     /* Find free slot or evict. */

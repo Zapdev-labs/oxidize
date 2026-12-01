@@ -29,15 +29,11 @@ static const char *find_field_value(const char *json, size_t len,
     int pn = snprintf(pattern, sizeof(pattern), "\"%s\"", key);
     if (pn < 0 || (size_t)pn >= sizeof(pattern)) return NULL;
     const char *end = json + len;
-    const char *p = json;
-    while (p < end) {
-        const char *hit = memmem(p, (size_t)(end - p), pattern, (size_t)pn);
-        if (hit == NULL) return NULL;
-        const char *c = hit + pn;
-        while (c < end && (*c == ' ' || *c == '\t' || *c == ':')) c++;
-        return c;
-    }
-    return NULL;
+    const char *hit = memmem(json, len, pattern, (size_t)pn);
+    if (hit == NULL) return NULL;
+    const char *c = hit + pn;
+    while (c < end && (*c == ' ' || *c == '\t' || *c == ':')) c++;
+    return c;
 }
 
 /* Extract a quoted string field value into `out` (NUL-terminated). Returns
@@ -325,7 +321,7 @@ OcError oc_realtime_process_message(OcRealtimeSession *sess,
         return generate_text_response(sess, delta);
     }
     case OC_RT_MSG_SESSION_UPDATE: {
-        /* Find the "session" object and apply known fields. */
+        /* Apply known session fields. */
         double temp;
         if (extract_json_double(json, len, "temperature", &temp)) {
             sess->cfg.temperature = (float)temp;

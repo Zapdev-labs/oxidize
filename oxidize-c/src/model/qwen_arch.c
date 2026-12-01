@@ -63,7 +63,6 @@ OcError oc_qwen_model_init(OcQwenModel *model, const OcQwenConfig *cfg)
         cfg = &defaults;
     }
 
-    /* Validate config. */
     if (cfg->n_layers == 0 || cfg->hidden_dim == 0 ||
         cfg->vocab_size == 0 || cfg->n_heads == 0 || cfg->head_dim == 0)
         return OC_ERR_INVALID_ARG;
@@ -73,20 +72,16 @@ OcError oc_qwen_model_init(OcQwenModel *model, const OcQwenConfig *cfg)
     memset(model, 0, sizeof(*model));
     model->config = *cfg;
 
-    /* Allocate layers array. */
     model->layers = calloc(cfg->n_layers, sizeof(OcQwenLayer));
     if (!model->layers) goto fail;
 
-    /* Allocate token embedding. */
     size_t emb_size = (size_t)cfg->vocab_size * cfg->hidden_dim;
     model->tok_emb = calloc(emb_size, sizeof(float));
     if (!model->tok_emb) goto fail;
 
-    /* Allocate output norm. */
     model->output_norm = calloc(cfg->hidden_dim, sizeof(float));
     if (!model->output_norm) goto fail;
 
-    /* Allocate output (unless tied). */
     if (!cfg->tie_word_embeddings) {
         model->output = calloc(emb_size, sizeof(float));
         if (!model->output) goto fail;
@@ -117,7 +112,7 @@ OcError oc_qwen_forward(OcQwenModel *model, uint32_t token, float *logits)
     size_t vocab = cfg->vocab_size;
     float eps = cfg->norm_eps;
 
-    /* 1. Token embedding. */
+    /* Token embedding. */
     float *hidden = malloc(h * sizeof(float));
     if (!hidden) return OC_ERR_OOM;
     size_t tok_idx = (size_t)token;

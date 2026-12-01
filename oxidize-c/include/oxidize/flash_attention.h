@@ -5,9 +5,6 @@
  * with online softmax for computing attention without materializing the
  * full QK^T matrix. This reduces memory from O(n^2) to O(n) for the
  * attention computation.
- *
- * This is the scalar C implementation; SIMD and CUDA variants are future
- * enhancements.
  */
 #ifndef OXIDIZE_FLASH_ATTENTION_H
 #define OXIDIZE_FLASH_ATTENTION_H
@@ -99,7 +96,6 @@ OcError oc_attention_scores(const float *q,
 /* f32-to-f16 bit conversion (IEEE 754 half precision). */
 uint16_t oc_f32_to_f16_bits(float value);
 
-/* f16-to-f32 bit conversion. */
 float oc_f16_to_f32_bits(uint16_t h);
 
 /* Parallel multi-head flash attention decode over f32 KV cache.

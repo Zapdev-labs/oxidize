@@ -12,10 +12,10 @@
  * → encode(prompt) → prefill forward loop → sample → decode → print, looping
  * until --n-predict tokens are emitted or EOS is reached.
  *
- * Flag set mirrors the Rust `oxidize-cli` conventions and the learned user
- * preferences (--numa, --auto/--no-auto, --print-plan, --serve-api,
- * --threads). --threads/--numa override the autotune plan and are applied
- * by oc_autotune_apply_thread_numa().
+ * Flag set mirrors the Rust `oxidize-cli` conventions (--numa,
+ * --auto/--no-auto, --print-plan, --serve-api, --threads). --threads/--numa
+ * override the autotune plan and are applied by
+ * oc_autotune_apply_thread_numa().
  */
 #include "oxidize/activation.h"   /* ensure link for forward deps */
 #include "oxidize/autotune.h"
@@ -47,8 +47,7 @@
 #include <string.h>
 #include <time.h>
 
-/* Kept as an alias so the existing call sites read unchanged; the value
- * itself lives in version.h, shared with the server's /openapi.json. */
+/* The value lives in version.h, shared with the server's /openapi.json. */
 #define OC_CLI_VERSION OC_VERSION
 
 /* Apply the context cap to an already-loaded model. `requested` is the --ctx
@@ -68,8 +67,7 @@ static void cap_model_ctx(OcLlamaModel *model, uint32_t requested)
 
 /* Size and start the compute pool. Called once, early, so that every mode —
  * generation, bench, serve, and the subcommands — gets a threaded forward
- * pass; previously only the autotune path touched threading and the forward
- * pass ran on a single core regardless.
+ * pass.
  *
  * Default is physical cores, not logical: these kernels are memory-bandwidth
  * bound, so the second SMT thread on a core mostly adds contention. --threads
@@ -238,15 +236,7 @@ static OcError run_generation(const OcCliArgs *args)
      * advertised value. Defaulting to the model's own number means an 8B
      * Llama-3.1 tries to allocate 34 GB of KV cache before emitting a token,
      * which is the difference between "slow" and "unusable". */
-    {
-        uint32_t want = args->n_ctx > 0 ? args->n_ctx : OC_CLI_DEFAULT_MAX_CTX;
-        if (want < model.cfg.n_ctx) {
-            oc_log(OC_LOG_INFO, "ctx: capping context %u -> %u%s",
-                   model.cfg.n_ctx, want,
-                   args->n_ctx > 0 ? "" : " (default; --ctx N to change)");
-            model.cfg.n_ctx = want;
-        }
-    }
+    cap_model_ctx(&model, args->n_ctx);
     if (args->experts_per_tok > 0 && model.cfg.num_experts > 0) {
         uint32_t k = clamp_experts_per_tok(&model, args->experts_per_tok);
         oc_log(OC_LOG_INFO, "moe: experts-per-tok %u -> %u",
@@ -423,7 +413,6 @@ static OcError run_generation(const OcCliArgs *args)
         }
     }
 
-    /* Encode prompt. */
     uint32_t *ids = NULL;
     size_t n_ids = 0;
     OcSpecialTokenPolicy policy = tok.has_add_bos_token && tok.add_bos_token
@@ -450,7 +439,6 @@ static OcError run_generation(const OcCliArgs *args)
     oc_log(OC_LOG_INFO, "prompt: %zu tokens, generating up to %d",
            n_ids, args->n_predict);
 
-    /* Build sampler config. */
     OcSamplerConfig scfg = OC_SAMPLER_DEFAULT;
     scfg.temperature    = args->temperature;
     scfg.repeat_penalty = repeat_penalty;
@@ -568,7 +556,6 @@ static OcError run_generation(const OcCliArgs *args)
     } else {
         if (recent_len < RECENT_CAP) recent[recent_len++] = next_tok;
         else recent[sess.pos % RECENT_CAP] = next_tok;
-        /* Decode + print the prompt's last token context implicitly; generate. */
         size_t emitted = 0;
         bool eos_reached = false;
         OcMtpStats mtp_stats;
@@ -683,7 +670,6 @@ static OcError run_generation(const OcCliArgs *args)
             }
             if (oc_tokenizer_is_eog(&tok, sampled)) { eos_reached = true; break; }
 
-            /* Decode + print the sampled token. */
             char *piece = NULL;
             if (oc_tokenizer_decode(&tok, &sampled, 1, &piece) == OC_OK && piece) {
                 fputs(piece, stdout);
@@ -692,7 +678,6 @@ static OcError run_generation(const OcCliArgs *args)
             }
             emitted++;
 
-            /* Update recent ring. */
             if (recent_len < RECENT_CAP) recent[recent_len++] = sampled;
             else recent[emitted % RECENT_CAP] = sampled;
 
@@ -809,8 +794,7 @@ int main(int argc, char **argv)
 
     /* Subcommand form (`oxidize-c quantize --input ... --output ...`) takes
      * precedence. Falls through to the flag-only form when argv[1] is not a
-     * known subcommand, so the original `--model/--prompt` invocation and
-     * every existing script keep working. */
+     * known subcommand. */
     OcCliContext ctx;
     if (oc_cli_context_parse(argc, argv, &ctx)) {
         const char *server = NULL;
@@ -999,7 +983,7 @@ int main(int argc, char **argv)
         }
         /* Middleware stack. Metrics + audit are always on so /metrics has
          * something to serve; auth and rate limiting engage only when their
-         * flag is given, leaving the default local invocation unchanged. */
+         * flag is given. */
         OcMiddleware mw;
         uint32_t mw_enabled = OC_MW_METRICS | OC_MW_AUDIT;
         if (args.api_key != NULL)       mw_enabled |= OC_MW_AUTH;
@@ -1060,7 +1044,6 @@ int main(int argc, char **argv)
     }
 
     if (args.inspect && args.model_path) {
-        /* Inspect mode: print model info and exit. */
         OcGgufMmappedFile mf;
         OcError ie = oc_gguf_map_open(args.model_path, &mf);
         if (ie != OC_OK) {
@@ -1126,8 +1109,7 @@ int main(int argc, char **argv)
         return 0;
     }
 
-    if (args.perplexity && args.model_path) {
-        /* Perplexity evaluation mode. */
+    if (args.perplexity) {
         OcLlamaModel model;
         OcError e = oc_llama_load(args.model_path, &model);
         if (e == OC_OK && args.exl3_path) {
@@ -1197,7 +1179,6 @@ int main(int argc, char **argv)
             fprintf(stderr, "error: --bench-iters must be greater than zero\n");
             return 1;
         }
-        /* Benchmark mode: run N iterations and report tok/s. */
         OcLlamaModel model;
         OcError e = oc_llama_load(args.model_path, &model);
         if (e == OC_OK && args.exl3_path) {

@@ -393,18 +393,15 @@ OcError oc_audio_compute_mel(const OcAudioConfig *cfg,
     uint32_t n_mels     = cfg->n_mel_bins;
     uint32_t n_freqs    = n_fft / 2 + 1;
 
-    /* Compute number of frames. */
     if (n_samples < n_fft) {
         return OC_ERR_INVALID_ARG;
     }
     uint32_t n_frames = 1 + (uint32_t)((n_samples - n_fft) / hop);
 
-    /* Allocate Hann window. */
     float *hann = malloc(n_fft * sizeof(float));
     if (!hann) return OC_ERR_OOM;
     oc_audio_hann_window(hann, n_fft);
 
-    /* Allocate mel filter bank. */
     uint32_t fb_n_freqs = 0;
     float *filterbank = malloc((size_t)n_mels * n_freqs * sizeof(float));
     if (!filterbank) { free(hann); return OC_ERR_OOM; }
@@ -416,7 +413,6 @@ OcError oc_audio_compute_mel(const OcAudioConfig *cfg,
         return e;
     }
 
-    /* Allocate working buffers. */
     float *frame_buf = malloc(n_fft * sizeof(float));
     if (!frame_buf) { free(hann); free(filterbank); return OC_ERR_OOM; }
 
@@ -430,7 +426,6 @@ OcError oc_audio_compute_mel(const OcAudioConfig *cfg,
         return OC_ERR_OOM;
     }
 
-    /* Process each frame. */
     for (uint32_t f = 0; f < n_frames; f++) {
         size_t offset = (size_t)f * hop;
 
@@ -488,7 +483,7 @@ OcError oc_audio_compute_mel_from_wav(const OcAudioConfig *cfg,
         fbuf[i] = (float)wav->samples[i] / 32768.0f;
     }
 
-    /* Override sample rate from WAV if config doesn't match. */
+    /* The WAV's sample rate overrides the config's. */
     OcAudioConfig effective = *cfg;
     effective.sample_rate = wav->sample_rate;
 
@@ -577,9 +572,8 @@ OcError oc_audio_encode(OcAudioEncoder *enc, const OcAudioFeatures *feats,
             free(tmp);
         }
     } else {
-        /* Fallback: mean-pool mel bins across each frame (produces 1-D hidden
-         * replicated, or just zeros for hidden_dim). Use mean of mel values
-         * as a simple embedding. */
+        /* Fallback: each frame's embedding is the mean of its mel bins,
+         * replicated across hidden_dim. */
         for (uint32_t t = 0; t < n_frames; t++) {
             const float *mel_vec = feats->mel_spectrogram + (size_t)t * n_mels;
             float *out_frame = out_hidden + (size_t)t * hidden;
@@ -620,17 +614,14 @@ OcError oc_audio_format_prompt(const float *audio_embeddings,
     if (!buf) return OC_ERR_OOM;
 
     size_t pos = 0;
-    /* Opening tag. */
     memcpy(buf + pos, "<audio>", 7);
     pos += 7;
 
-    /* Embedding values. */
     for (size_t i = 0; i < n_embeddings; i++) {
         if (i > 0) {
             buf[pos++] = ',';
             buf[pos++] = ' ';
         }
-        /* Write float with up to 6 decimal places. */
         int written = snprintf(buf + pos, total - pos, "%.6f", audio_embeddings[i]);
         if (written < 0) {
             free(buf);
@@ -639,11 +630,9 @@ OcError oc_audio_format_prompt(const float *audio_embeddings,
         pos += (size_t)written;
     }
 
-    /* Closing tag. */
     memcpy(buf + pos, "</audio>", 8);
     pos += 8;
 
-    /* Append text. */
     if (text && text_len > 0) {
         memcpy(buf + pos, text, text_len);
         pos += text_len;

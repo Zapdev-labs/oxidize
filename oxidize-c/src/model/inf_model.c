@@ -16,21 +16,17 @@ OcError oc_inf_model_init(OcInferenceModel *m, const OcInferenceConfig *cfg)
     memset(m, 0, sizeof(*m));
     m->config = *cfg;
 
-    /* Allocate workspace. */
     OcError e = oc_workspace_for_config(&m->workspace, cfg);
     if (e != OC_OK) goto fail;
 
-    /* Allocate layers array. */
     m->layers_cap = cfg->layer_count > 0 ? cfg->layer_count : 32;
     m->layers = calloc(m->layers_cap, sizeof(OcLayerWeights));
     if (!m->layers) { e = OC_ERR_OOM; goto fail; }
     m->n_layers = 0;
 
-    /* Initialize weight storage. */
     oc_weight_storage_init(&m->tok_embeddings);
     oc_weight_storage_init(&m->output_weight);
 
-    /* Initialize KV cache. */
     OcKvCacheConfig kv_cfg;
     oc_kv_cache_config_init(&kv_cfg);
     kv_cfg.n_layers = cfg->layer_count;
@@ -47,18 +43,9 @@ OcError oc_inf_model_init(OcInferenceModel *m, const OcInferenceConfig *cfg)
     for (size_t i = 0; i < cfg->layer_count; i++)
         m->kv_layer_map[i] = (int32_t)i;
 
-    /* SSM engine (only for Mamba/LFM2 architectures). */
-    /* For standard transformer, n_layers=0 SSM state is fine. */
-    m->ssm_engine.ssm_states = NULL;
-    m->ssm_engine.conv_buffers = NULL;
-
-    /* Last output hidden. */
     m->last_output_hidden = calloc(cfg->hidden_size, sizeof(float));
     m->last_output_hidden_len = cfg->hidden_size;
     if (!m->last_output_hidden) { e = OC_ERR_OOM; goto fail; }
-
-    /* Initialize MTP to NULL. */
-    m->mtp = NULL;
 
     m->loaded = false;
     return OC_OK;
@@ -72,40 +59,26 @@ void oc_inf_model_free(OcInferenceModel *m)
 {
     if (!m) return;
 
-    /* Free layers. */
     if (m->layers) {
         for (size_t i = 0; i < m->n_layers; i++)
             oc_layer_weights_free(&m->layers[i]);
         free(m->layers);
     }
 
-    /* Free MTP. */
     if (m->mtp) {
         oc_mtp_weights_free(m->mtp);
         free(m->mtp);
     }
 
-    /* Free weight storage. */
     oc_weight_storage_free(&m->tok_embeddings);
     oc_weight_storage_free(&m->output_weight);
     free(m->norm_weight);
-
-    /* Free KV cache. */
     oc_kv_cache_free(&m->kv_cache);
-
-    /* Free KV layer map. */
     free(m->kv_layer_map);
-
-    /* Free SSM engine. */
     oc_ssm_engine_free(&m->ssm_engine);
-
-    /* Free workspace. */
     oc_workspace_free(&m->workspace);
-
-    /* Free last output hidden. */
     free(m->last_output_hidden);
 
-    /* Free EAGLE3 capture. */
     free(m->eagle3_capture_layers);
     if (m->eagle3_layer_hiddens) {
         for (size_t i = 0; i < m->eagle3_n_hiddens; i++)
@@ -168,7 +141,6 @@ bool oc_inf_model_is_loaded(const OcInferenceModel *m)
 
 bool oc_inf_model_batched_decode_enabled(void)
 {
-    /* Check OX_BATCHED_DECODE env var. */
     const char *env = getenv("OX_BATCHED_DECODE");
     if (env && (env[0] == '1' || env[0] == 't' || env[0] == 'T'))
         return true;
@@ -271,7 +243,6 @@ OcError oc_inf_model_set_eagle3_capture_layers(OcInferenceModel *m,
         return OC_OK;
     }
 
-    /* Free old. */
     free(m->eagle3_capture_layers);
     if (m->eagle3_layer_hiddens) {
         for (size_t i = 0; i < m->eagle3_n_hiddens; i++)
@@ -284,12 +255,10 @@ OcError oc_inf_model_set_eagle3_capture_layers(OcInferenceModel *m,
     memcpy(m->eagle3_capture_layers, layers, n * sizeof(size_t));
     m->eagle3_n_capture_layers = n;
 
-    /* Allocate per-capture-layer hidden buffers (initially NULL). */
+    /* Per-capture-layer hidden buffers are allocated on first capture. */
     m->eagle3_layer_hiddens = calloc(n, sizeof(float *));
     if (!m->eagle3_layer_hiddens) return OC_ERR_OOM;
     m->eagle3_n_hiddens = n;
-    for (size_t i = 0; i < n; i++)
-        m->eagle3_layer_hiddens[i] = NULL;
 
     return OC_OK;
 }
@@ -334,14 +303,11 @@ OcError oc_inf_model_final_head_from_workspace(OcInferenceModel *m,
 
     if (!normed || !logits || !m->norm_weight) return OC_ERR_MODEL;
 
-    /* Final RMSNorm. */
     oc_rms_norm_f32(m->workspace.x, m->norm_weight, normed, h, m->config.rms_norm_eps);
 
-    /* Save last output hidden. */
     if (m->last_output_hidden && m->last_output_hidden_len >= h)
         memcpy(m->last_output_hidden, normed, h * sizeof(float));
 
-    /* lm_head GEMV. */
     memset(logits, 0, vocab * sizeof(float));
     OcError e = oc_gemv_weight(&m->output_weight, vocab, h, normed, logits);
     if (e != OC_OK) return e;
@@ -428,7 +394,6 @@ OcError oc_gemv_weight_head(const OcWeightStorage *ws,
         return OC_ERR_QUANT;
     }
 
-    /* Bytes per row = (cols / elements_per_block) * bytes_per_block. */
     if (cols % bs.elements_per_block != 0) {
         free(f32_head);
         return OC_ERR_INVALID_ARG;
@@ -436,7 +401,6 @@ OcError oc_gemv_weight_head(const OcWeightStorage *ws,
     size_t bytes_per_row = (cols / bs.elements_per_block) * bs.bytes_per_block;
     size_t per_head_bytes = rows * bytes_per_row;
 
-    /* Get the raw data pointer and total size. */
     const uint8_t *raw = NULL;
     size_t raw_size = 0;
     if (ws->type == OC_WEIGHT_QUANTIZED) {
@@ -452,14 +416,12 @@ OcError oc_gemv_weight_head(const OcWeightStorage *ws,
         return OC_ERR_INVALID_ARG;
     }
 
-    /* Compute byte offset for this head. */
     size_t head_byte_offset = (size_t)head * per_head_bytes;
     if (head_byte_offset + per_head_bytes > raw_size) {
         free(f32_head);
         return OC_ERR_INVALID_ARG;
     }
 
-    /* Dequantize only this head's rows. */
     OcError e = oc_quant_dequant_row(qt, raw + head_byte_offset,
                                      per_head_bytes, f32_head, per_head_elems);
     if (e != OC_OK) {
@@ -467,7 +429,6 @@ OcError oc_gemv_weight_head(const OcWeightStorage *ws,
         return e;
     }
 
-    /* GEMV on the dequantized per-head data. */
     e = oc_gemv_f32(f32_head, rows, cols, input, output);
     free(f32_head);
     return e;
@@ -485,7 +446,6 @@ static OcError forward_mla_layer(OcInferenceModel *m, OcLayerWeights *layer,
     float *x = m->workspace.x;
     float *attn_out = m->workspace.attn_result;
 
-    /* Compute dimensions. */
     size_t q_lora = oc_weight_storage_output_dim(&layer->mla_q_a, h);
     size_t q_len = oc_weight_storage_output_dim(&layer->mla_q_b, q_lora);
     size_t kv_out = oc_weight_storage_output_dim(&layer->mla_kv_a_mqa, h);
@@ -499,14 +459,13 @@ static OcError forward_mla_layer(OcInferenceModel *m, OcLayerWeights *layer,
     if (n_heads > 0) v_head_dim /= n_heads;
     size_t q_pe_dim = kv_head_dim > k_nope_dim ? kv_head_dim - k_nope_dim : 0;
 
-    /* 1. RMSNorm. */
     float *normed = m->workspace.hidden_b;
     if (layer->attn_norm)
         oc_rms_norm_f32(x, layer->attn_norm, normed, h, eps);
     else
         memcpy(normed, x, h * sizeof(float));
 
-    /* 2. Q low-rank projection: q_a -> q_a_norm -> q_b. */
+    /* Q low-rank projection: q_a -> q_a_norm -> q_b. */
     float *c_q = m->workspace.intermediate_a;  /* [q_lora] */
     memset(c_q, 0, q_lora * sizeof(float));
     OcError e = oc_gemv_weight(&layer->mla_q_a, q_lora, h, normed, c_q);
@@ -523,7 +482,7 @@ static OcError forward_mla_layer(OcInferenceModel *m, OcLayerWeights *layer,
     e = oc_gemv_weight(&layer->mla_q_b, q_len, q_lora, c_q, q_vec);
     if (e != OC_OK) return e;
 
-    /* 3. KV low-rank projection: kv_a_mqa -> split into c_kv + k_pe. */
+    /* KV low-rank projection: kv_a_mqa -> split into c_kv + k_pe. */
     float *kv_pe = m->workspace.intermediate_c;  /* [kv_out] */
     memset(kv_pe, 0, kv_out * sizeof(float));
     e = oc_gemv_weight(&layer->mla_kv_a_mqa, kv_out, h, normed, kv_pe);
@@ -539,7 +498,6 @@ static OcError forward_mla_layer(OcInferenceModel *m, OcLayerWeights *layer,
         }
     }
 
-    /* 4. Apply RoPE to k_pe. */
     float *k_pe_rope = m->workspace.flash_q;  /* [kv_pe_dim] */
     if (kv_pe_dim > 0 && k_pe_rope) {
         float rope_amp = -1.0f;
@@ -560,7 +518,7 @@ static OcError forward_mla_layer(OcInferenceModel *m, OcLayerWeights *layer,
         }
     }
 
-    /* 5. Compute K and V per head from c_kv. */
+    /* K and V per head from c_kv. */
     size_t total_k = (size_t)n_heads * kv_head_dim;
     size_t total_v = (size_t)n_heads * v_head_dim;
     float *k_store = m->workspace.k_vec;     /* [total_k] */
@@ -589,13 +547,7 @@ static OcError forward_mla_layer(OcInferenceModel *m, OcLayerWeights *layer,
          * kv_b_proj [n_heads*(nope+v), kv_lora] by taking rows
          * [h*256+128, h*256+256) for each head, so head h's block is
          * `v_head_dim` contiguous rows of `kv_lora` columns — head-major,
-         * which is precisely what oc_gemv_weight_head expects.
-         *
-         * This used to hand-roll the GEMV with a [kv_lora, v_dim, n_heads]
-         * index AND read through oc_weight_storage_f32_data(), which returns
-         * NULL for OC_WEIGHT_MMAP_QUANTIZED. Since BF16 is a quantized type
-         * here, that made V identically zero for every real model, not just
-         * quantized ones — attention returned nothing but its own bias. */
+         * which is precisely what oc_gemv_weight_head expects. */
         size_t v_off = (size_t)hd * v_head_dim;
         if (!oc_weight_storage_is_empty(&layer->mla_v_b) && v_store) {
             e = oc_gemv_weight_head(&layer->mla_v_b, v_head_dim, kv_lora,
@@ -603,7 +555,6 @@ static OcError forward_mla_layer(OcInferenceModel *m, OcLayerWeights *layer,
             if (e != OC_OK) return e;
         }
 
-        /* Apply RoPE to Q's pe portion. */
         size_t q_off = (size_t)hd * kv_head_dim;
         if (q_pe_dim > 0 && q_off + k_nope_dim + q_pe_dim <= q_len) {
             float *q_pe = q_vec + q_off + k_nope_dim;
@@ -626,7 +577,7 @@ static OcError forward_mla_layer(OcInferenceModel *m, OcLayerWeights *layer,
         }
     }
 
-    /* 6. KV cache: store padded V (v_head_dim -> kv_head_dim). */
+    /* KV cache: store padded V (v_head_dim -> kv_head_dim). */
     int32_t kv_idx = -1;
     if (li < m->kv_layer_map_len)
         kv_idx = m->kv_layer_map[li];
@@ -647,7 +598,6 @@ static OcError forward_mla_layer(OcInferenceModel *m, OcLayerWeights *layer,
         if (e != OC_OK) return e;
     }
 
-    /* 7. Attention: per-head scaled dot-product. */
     memset(attn_out, 0, (size_t)n_heads * v_head_dim * sizeof(float));
     if (kv_idx >= 0 && k_store && v_padded) {
         uint32_t seq_len = oc_kv_cache_n_tokens(&m->kv_cache);
@@ -677,7 +627,6 @@ static OcError forward_mla_layer(OcInferenceModel *m, OcLayerWeights *layer,
             size_t v_off_out = (size_t)hd * v_head_dim;
             float *out_head = attn_out + v_off_out;
 
-            /* Compute attention scores. */
             float *scores = m->workspace.kv_keys_copy;  /* reuse scratch */
             if (scores && seq_len <= m->workspace.kv_copy_size) {
                 float max_s = -INFINITY;
@@ -723,7 +672,6 @@ static OcError forward_mla_layer(OcInferenceModel *m, OcLayerWeights *layer,
         }
     }
 
-    /* 8. Attn output projection + residual. */
     if (!oc_weight_storage_is_empty(&layer->attn_output)) {
         size_t attn_in_len = oc_weight_storage_output_dim(&layer->attn_output, h);
         float *proj = m->workspace.hidden_b;
@@ -754,30 +702,28 @@ static OcError forward_shortconv_layer(OcInferenceModel *m, OcLayerWeights *laye
     size_t d = oc_weight_storage_output_dim(&layer->shortconv_in_proj, h) / 3;
     if (d == 0) d = h;
 
-    /* 1. RMSNorm. */
     float *normed = m->workspace.hidden_b;
     if (layer->attn_norm)
         oc_rms_norm_f32(x, layer->attn_norm, normed, h, eps);
     else
         memcpy(normed, x, h * sizeof(float));
 
-    /* 2. in_proj: [h] -> [3*d]. */
+    /* in_proj: [h] -> [3*d]. */
     float *bcx = m->workspace.shortconv_bcx;  /* [3*d] */
     memset(bcx, 0, 3 * d * sizeof(float));
     OcError e = oc_gemv_weight(&layer->shortconv_in_proj, 3 * d, h, normed, bcx);
     if (e != OC_OK) return e;
 
-    /* 3. Bx = B * x (B = bcx[0..d], C = bcx[d..2d], x_in = bcx[2d..3d]). */
+    /* Bx = B * x (B = bcx[0..d], C = bcx[d..2d], x_in = bcx[2d..3d]). */
     float *bx = m->workspace.shortconv_bx;  /* [d] */
     for (size_t i = 0; i < d; i++)
         bx[i] = bcx[i] * bcx[2 * d + i];
 
-    /* 4. Causal depthwise conv1d. Weights [d, l_cache] (channel-major, taps per channel).
+    /* Causal depthwise conv1d. Weights [d, l_cache] (channel-major, taps per channel).
      * Last tap = current token. Use SSM conv ring buffer for past frames. */
     float *conv_out = m->workspace.conv_out;  /* [d] */
     bool have_conv = layer->shortconv_conv && layer->n_shortconv_conv == l_cache * d;
     if (have_conv) {
-        /* Use SSM engine conv ring buffer for past frames if available. */
         OcSsmConvRing *ring = NULL;
         if (m->ssm_engine.conv_buffers && li < m->ssm_engine.n_layers &&
             m->ssm_engine.conv_buffers[li].dim == d) {
@@ -785,7 +731,6 @@ static OcError forward_shortconv_layer(OcInferenceModel *m, OcLayerWeights *laye
         }
         for (size_t c = 0; c < d; c++) {
             float sum = layer->shortconv_conv[c * l_cache + (l_cache - 1)] * bx[c];
-            /* Add past frames from conv ring buffer. */
             if (ring) {
                 for (size_t t = 1; t < l_cache && t <= ring->len; t++) {
                     const float *past;
@@ -805,17 +750,16 @@ static OcError forward_shortconv_layer(OcInferenceModel *m, OcLayerWeights *laye
         memcpy(conv_out, bx, d * sizeof(float));
     }
 
-    /* 5. y = C * conv_out. */
+    /* y = C * conv_out. */
     for (size_t i = 0; i < d; i++)
         conv_out[i] *= bcx[d + i];
 
-    /* 6. out_proj: [d] -> [h]. */
+    /* out_proj: [d] -> [h]. */
     float *attn_out = m->workspace.hidden_a;  /* [h] */
     memset(attn_out, 0, h * sizeof(float));
     e = oc_gemv_weight(&layer->shortconv_out_proj, h, d, conv_out, attn_out);
     if (e != OC_OK) return e;
 
-    /* 7. Residual add. */
     for (size_t i = 0; i < h; i++)
         x[i] += attn_out[i];
 
@@ -836,26 +780,24 @@ static OcError forward_mamba_layer(OcInferenceModel *m, OcLayerWeights *layer,
     /* Mamba: norm -> qkv_proj -> conv1d -> silu -> split(x_ssm, z_gate)
      * -> group_norm(x_ssm) -> selective_scan -> gate -> out_proj -> residual. */
 
-    /* 1. RMSNorm. */
     float *normed = m->workspace.hidden_a;
     if (layer->attn_norm)
         oc_rms_norm_f32(x, layer->attn_norm, normed, h, eps);
     else
         memcpy(normed, x, h * sizeof(float));
 
-    /* 2. QKV projection: [h] -> [qkv_out_len]. */
+    /* QKV projection: [h] -> [qkv_out_len]. */
     size_t qkv_out_len = oc_weight_storage_output_dim(&layer->attn_qkv, h);
     float *x_proj = m->workspace.q_full;
     memset(x_proj, 0, qkv_out_len * sizeof(float));
     OcError e = oc_gemv_weight(&layer->attn_qkv, qkv_out_len, h, normed, x_proj);
     if (e != OC_OK) return e;
 
-    /* 3. Causal conv1d (kernel=4). Use SSM conv ring buffer for past frames. */
+    /* Causal conv1d (kernel=4). Use SSM conv ring buffer for past frames. */
     size_t conv_kernel = 4;
     float *conv_out = m->workspace.conv_out;
     memset(conv_out, 0, qkv_out_len * sizeof(float));
     if (layer->ssm_conv1d && layer->n_ssm_conv1d == conv_kernel * qkv_out_len) {
-        /* Use SSM engine conv ring buffer for past frames. */
         OcSsmConvRing *ring = NULL;
         if (m->ssm_engine.conv_buffers && li < m->ssm_engine.n_layers &&
             m->ssm_engine.conv_buffers[li].dim == qkv_out_len) {
@@ -864,7 +806,6 @@ static OcError forward_mamba_layer(OcInferenceModel *m, OcLayerWeights *layer,
         /* Tap-major [kernel, channels]; newest uses last tap. */
         for (size_t c = 0; c < qkv_out_len; c++) {
             float sum = layer->ssm_conv1d[(conv_kernel - 1) * qkv_out_len + c] * x_proj[c];
-            /* Add past frames from conv ring buffer. */
             if (ring) {
                 for (size_t t = 1; t < conv_kernel && t <= ring->len; t++) {
                     const float *past;
@@ -884,18 +825,17 @@ static OcError forward_mamba_layer(OcInferenceModel *m, OcLayerWeights *layer,
         memcpy(conv_out, x_proj, qkv_out_len * sizeof(float));
     }
 
-    /* 4. SiLU activation. */
     for (size_t i = 0; i < qkv_out_len; i++) {
         float v = conv_out[i];
         conv_out[i] = v * (1.0f / (1.0f + expf(-v)));
     }
 
-    /* 5. Split into x_ssm and z_gate. */
+    /* Split into x_ssm and z_gate. */
     size_t half = qkv_out_len / 2;
     float *x_ssm = conv_out;          /* [half] */
     float *z_gate = conv_out + half;  /* [half] */
 
-    /* 6. Group RMSNorm on x_ssm. */
+    /* Group RMSNorm on x_ssm. */
     if (layer->ssm_norm && layer->n_ssm_norm > 0 && half > 0 &&
         (half % layer->n_ssm_norm) == 0) {
         size_t group_size = layer->n_ssm_norm;
@@ -909,7 +849,7 @@ static OcError forward_mamba_layer(OcInferenceModel *m, OcLayerWeights *layer,
         }
     }
 
-    /* 7. Selective scan SSM. */
+    /* Selective scan SSM. */
     size_t state_dim = layer->n_ssm_a;
     float *mamba_out = m->workspace.intermediate_b;  /* [half] */
     memset(mamba_out, 0, half * sizeof(float));
@@ -964,13 +904,12 @@ static OcError forward_mamba_layer(OcInferenceModel *m, OcLayerWeights *layer,
         }
     }
 
-    /* 8. Apply gate: y *= silu(z_gate). */
+    /* y *= silu(z_gate). */
     for (size_t i = 0; i < half; i++) {
         float z = z_gate[i];
         mamba_out[i] *= z * (1.0f / (1.0f + expf(-z)));
     }
 
-    /* 9. Output projection + residual. */
     if (!oc_weight_storage_is_empty(&layer->ssm_out)) {
         size_t out_len = oc_weight_storage_output_dim(&layer->ssm_out, half);
         float *projected = m->workspace.hidden_b;  /* [h] */
@@ -1004,7 +943,6 @@ OcError oc_inf_model_forward_token(OcInferenceModel *m, uint32_t token, size_t p
     uint32_t rope_len = oc_inference_config_effective_rope_dim(cfg);
     float eps = cfg->rms_norm_eps;
 
-    /* 1. Embed token into workspace.x. */
     oc_inf_model_embed_token(m, token);
 
     float *normed = m->workspace.hidden_a;
@@ -1016,7 +954,6 @@ OcError oc_inf_model_forward_token(OcInferenceModel *m, uint32_t token, size_t p
     float *ffn_up = m->workspace.intermediate_b;
     float *ffn_down = m->workspace.hidden_b;
 
-    /* 2. Process each layer. */
     for (size_t li = 0; li < m->n_layers && li < cfg->layer_count; li++) {
         OcLayerWeights *layer = &m->layers[li];
         float rope_theta = oc_inference_config_layer_rope_theta(cfg, (uint32_t)li);
@@ -1052,7 +989,6 @@ OcError oc_inf_model_forward_token(OcInferenceModel *m, uint32_t token, size_t p
 
         /* --- Standard attention block --- */
         if (oc_layer_weights_has_attention(layer)) {
-            /* Attn RMSNorm. */
             if (layer->attn_norm)
                 oc_rms_norm_f32(m->workspace.x, layer->attn_norm, normed, h, eps);
             else
@@ -1122,7 +1058,6 @@ OcError oc_inf_model_forward_token(OcInferenceModel *m, uint32_t token, size_t p
                                                      rope_theta);
             }
 
-            /* KV cache append. */
             int32_t kv_idx = -1;
             if (li < m->kv_layer_map_len)
                 kv_idx = m->kv_layer_map[li];
@@ -1153,9 +1088,8 @@ OcError oc_inf_model_forward_token(OcInferenceModel *m, uint32_t token, size_t p
                 }
 
                 if (key_cache && val_cache) {
-                    /* GQA: each Q head attends against kv_head_dim slices.
-                     * For simplicity, use SDPA per Q head with its matching
-                     * KV head (repeating KV heads for GQA). */
+                    /* GQA: SDPA per Q head against its matching KV head
+                     * (each KV head serves n_rep Q heads). */
                     uint32_t n_rep = n_heads / (kvh > 0 ? kvh : 1);
                     for (uint32_t hd = 0; hd < n_heads; hd++) {
                         uint32_t kv_hd = hd / n_rep;
@@ -1184,7 +1118,6 @@ OcError oc_inf_model_forward_token(OcInferenceModel *m, uint32_t token, size_t p
                     memcpy(proj, attn_out, h * sizeof(float));
                 }
 
-                /* Residual add. */
                 for (size_t i = 0; i < h; i++)
                     m->workspace.x[i] += proj[i];
             }
@@ -1254,7 +1187,6 @@ OcError oc_inf_model_forward_token(OcInferenceModel *m, uint32_t token, size_t p
                 }
             }
 
-            /* Residual add. */
             for (size_t i = 0; i < h; i++)
                 m->workspace.x[i] += ffn_down[i];
         }
@@ -1310,7 +1242,6 @@ static OcError mtp_forward_one(OcInferenceModel *m,
     if (out_hidden_len < h) return OC_ERR_INVALID_ARG;
     if (out_logits_len < vocab) return OC_ERR_INVALID_ARG;
 
-    /* 1. Token embedding lookup. */
     float *token_emb = m->workspace.hidden_b;  /* [h] */
     if (!token_emb) return OC_ERR_MODEL;
     memset(token_emb, 0, h * sizeof(float));
@@ -1323,7 +1254,7 @@ static OcError mtp_forward_one(OcInferenceModel *m,
     if (tok_idx >= vocab && vocab > 0) tok_idx = vocab - 1;
     oc_weight_storage_lookup_embedding(emb_storage, h, vocab, tok_idx, token_emb);
 
-    /* 2. Embed norm + hidden norm. */
+    /* Embed norm + hidden norm. */
     float *embed_normed = m->workspace.intermediate_a;  /* [h] */
     float *hidden_normed = m->workspace.intermediate_b;  /* [h] */
     if (!embed_normed || !hidden_normed) return OC_ERR_MODEL;
@@ -1339,7 +1270,7 @@ static OcError mtp_forward_one(OcInferenceModel *m,
         memcpy(hidden_normed, prev_hidden, h * sizeof(float));
     }
 
-    /* 3. Concat [embed_normed, hidden_normed] -> eh_proj -> fused [h]. */
+    /* Concat [embed_normed, hidden_normed] -> eh_proj -> fused [h]. */
     float *concat = m->workspace.shortconv_bcx;  /* [2*h] */
     if (!concat) return OC_ERR_MODEL;
     memcpy(concat, embed_normed, h * sizeof(float));
@@ -1350,7 +1281,7 @@ static OcError mtp_forward_one(OcInferenceModel *m,
     OcError e = oc_gemv_weight(&mtp->eh_proj, h, h * 2, concat, fused);
     if (e != OC_OK) return e;
 
-    /* 4. Run MTP attention + FFN layer in-place on workspace.x. */
+    /* Run MTP attention + FFN layer in-place on workspace.x. */
     const OcLayerWeights *layer = &mtp->layer;
     uint32_t n_heads = m->config.num_attention_heads;
     uint32_t kvh = m->config.num_key_value_heads;
@@ -1359,7 +1290,6 @@ static OcError mtp_forward_one(OcInferenceModel *m,
     uint32_t rope_len = oc_inference_config_effective_rope_dim(&m->config);
     float rope_theta = m->config.rope_theta;
 
-    /* Attn norm. */
     float *normed = m->workspace.hidden_a;
     if (layer->attn_norm)
         oc_rms_norm_f32(fused, layer->attn_norm, normed, h, eps);
@@ -1405,26 +1335,18 @@ static OcError mtp_forward_one(OcInferenceModel *m,
                                              rope_len, (int64_t)pos, rope_theta);
     }
 
-    /* Attention: use SDPA against the model's KV cache at the MTP layer slot.
-     * For simplicity, we use a separate MTP KV cache appended to the main cache.
-     * The MTP block has its own KV context (pos 0..max_tokens-1). */
+    /* The MTP block has its own KV context (pos 0..max_tokens-1), kept in
+     * workspace.kv_keys_copy / kv_values_copy. */
     memset(attn_out, 0, q_len * sizeof(float));
 
-    /* Simple attention: attend against what we have so far.
-     * For the first draft token (pos=0), seq_len=1, attend to self. */
     uint32_t seq_len = (uint32_t)pos + 1;
-    /* Use workspace scratch as a mini KV cache for MTP. */
-    /* For pos=0, K/V are just the current token's K/V. */
-    /* For pos>0, we would need to store previous K/V. Use workspace.kv_keys_copy. */
     size_t kv_total = (size_t)kv_len * seq_len;
     float *mtp_keys = m->workspace.kv_keys_copy;
     float *mtp_vals = m->workspace.kv_values_copy;
     if (mtp_keys && mtp_vals && kv_total <= m->workspace.kv_copy_size) {
-        /* Store current K/V at position pos. */
         memcpy(mtp_keys + pos * kv_len, k_vec, kv_len * sizeof(float));
         memcpy(mtp_vals + pos * kv_len, v_vec, kv_len * sizeof(float));
 
-        /* SDPA per Q head. */
         uint32_t n_rep = n_heads / (kvh > 0 ? kvh : 1);
         for (uint32_t hd = 0; hd < n_heads; hd++) {
             uint32_t kv_hd = hd / n_rep;
@@ -1477,7 +1399,7 @@ static OcError mtp_forward_one(OcInferenceModel *m,
             fused[i] += ffn_out[i];
     }
 
-    /* 5. Final norm + lm_head. */
+    /* Final norm + lm_head. */
     const float *norm_w = mtp->shared_head_norm ? mtp->shared_head_norm : m->norm_weight;
     const OcWeightStorage *head_w = &mtp->shared_head_head;
     if (oc_weight_storage_is_empty(head_w))
@@ -1514,7 +1436,6 @@ OcError oc_inf_model_draft_mtp_tokens(OcInferenceModel *m,
     size_t h = m->config.hidden_size;
     size_t vocab = m->config.vocab_size;
 
-    /* Buffers for current step. */
     float *cur_hidden = malloc(h * sizeof(float));
     if (!cur_hidden) return OC_ERR_OOM;
     memcpy(cur_hidden, start_hidden, h * sizeof(float));
@@ -1522,7 +1443,6 @@ OcError oc_inf_model_draft_mtp_tokens(OcInferenceModel *m,
     uint32_t cur_token = start_token;
     size_t n_generated = 0;
 
-    /* Allocate hidden buffer for step output. */
     float *step_hidden = malloc(h * sizeof(float));
     if (!step_hidden) { free(cur_hidden); return OC_ERR_OOM; }
 
@@ -1551,7 +1471,6 @@ OcError oc_inf_model_draft_mtp_tokens(OcInferenceModel *m,
         out_tokens[n_generated++] = best;
         cur_token = best;
 
-        /* Swap hidden buffers. */
         float *tmp = cur_hidden;
         cur_hidden = step_hidden;
         step_hidden = tmp;
@@ -1835,14 +1754,8 @@ bool oc_inf_model_layers_supported_for_batched(const OcInferenceModel *m)
         bool is_mamba = !oc_weight_storage_is_empty(&layer->attn_qkv) &&
                         oc_weight_storage_is_empty(&layer->attn_q);
         if (is_mamba) return false;
-
-        /* MoE layers. */
         if (oc_layer_weights_has_moe(layer)) return false;
-
-        /* ShortConv layers. */
         if (!oc_weight_storage_is_empty(&layer->shortconv_in_proj)) return false;
-
-        /* MLA layers. */
         if (oc_layer_weights_has_mla(layer)) return false;
 
         /* Must have standard attention. */
@@ -1881,7 +1794,6 @@ OcError oc_inf_model_forward_tokens(OcInferenceModel *m,
     size_t i_size = cfg->intermediate_size;
     size_t batch = n_tokens;
 
-    /* Allocate batch buffers. */
     float *x_batch = malloc(batch * h * sizeof(float));
     float *normed_batch = malloc(batch * h * sizeof(float));
     if (!x_batch || !normed_batch) {
@@ -1889,7 +1801,7 @@ OcError oc_inf_model_forward_tokens(OcInferenceModel *m,
         return OC_ERR_OOM;
     }
 
-    /* 1. Embedding lookup for each position. */
+    /* Embedding lookup for each position. */
     for (size_t i = 0; i < batch; i++) {
         uint32_t tok = tokens[i];
         if (tok >= cfg->vocab_size && cfg->vocab_size > 0)
@@ -1903,11 +1815,9 @@ OcError oc_inf_model_forward_tokens(OcInferenceModel *m,
         }
     }
 
-    /* Determine dimensions from first layer. */
     uint32_t q_len = n_heads * head_dim;
     uint32_t kv_len = kvh * kv_head_dim;
 
-    /* Allocate per-layer scratch. */
     float *q_batch = malloc(batch * q_len * sizeof(float));
     float *k_batch = malloc(batch * kv_len * sizeof(float));
     float *v_batch = malloc(batch * kv_len * sizeof(float));
@@ -1924,7 +1834,6 @@ OcError oc_inf_model_forward_tokens(OcInferenceModel *m,
         return OC_ERR_OOM;
     }
 
-    /* 2. Process each layer. */
     for (size_t li = 0; li < m->n_layers && li < cfg->layer_count; li++) {
         OcLayerWeights *layer = &m->layers[li];
         float rope_theta = oc_inference_config_layer_rope_theta(cfg, (uint32_t)li);
@@ -2011,7 +1920,6 @@ OcError oc_inf_model_forward_tokens(OcInferenceModel *m,
                                                      rope_len, (int64_t)pos, rope_theta);
             }
 
-            /* KV cache append. */
             int32_t kv_idx = -1;
             if (li < m->kv_layer_map_len)
                 kv_idx = m->kv_layer_map[li];
@@ -2214,7 +2122,6 @@ OcError oc_inf_model_forward_batch(OcInferenceModel *m,
     uint32_t q_len = n_heads * head_dim;
     uint32_t kv_len = kvh * kv_head_dim;
 
-    /* Allocate batch buffers. */
     float *x_batch = malloc(batch * h * sizeof(float));
     float *normed_batch = malloc(batch * h * sizeof(float));
     float *q_batch = malloc(batch * q_len * sizeof(float));
@@ -2233,7 +2140,7 @@ OcError oc_inf_model_forward_batch(OcInferenceModel *m,
         return OC_ERR_OOM;
     }
 
-    /* 1. Embedding lookup for each sequence. */
+    /* Embedding lookup for each sequence. */
     for (size_t i = 0; i < batch; i++) {
         uint32_t tok = tokens[i];
         if (tok >= cfg->vocab_size && cfg->vocab_size > 0)
@@ -2247,7 +2154,6 @@ OcError oc_inf_model_forward_batch(OcInferenceModel *m,
         }
     }
 
-    /* 2. Process each layer. */
     for (size_t li = 0; li < m->n_layers && li < cfg->layer_count; li++) {
         OcLayerWeights *layer = &m->layers[li];
         float rope_theta = oc_inference_config_layer_rope_theta(cfg, (uint32_t)li);
@@ -2307,45 +2213,6 @@ OcError oc_inf_model_forward_batch(OcInferenceModel *m,
             /* KV write to SeqKv. */
             if (kv_idx >= 0 && kv_len > 0) {
                 oc_seq_kv_put(&kvs[i], (size_t)kv_idx, kvs[i].len, k, v);
-            }
-        }
-
-        /* Per-sequence attention against each sequence's own KV. */
-        memset(attn_batch, 0, batch * q_len * sizeof(float));
-        if (kv_idx >= 0 && kv_len > 0) {
-            for (size_t i = 0; i < batch; i++) {
-                size_t seq_len = kvs[i].len + 1;  /* current token now written */
-                float *q = q_batch + i * q_len;
-                float *attn_out = attn_batch + i * q_len;
-
-                const float *key_cache = NULL;
-                const float *val_cache = NULL;
-                oc_seq_kv_get(&kvs[i], (size_t)kv_idx, 0, &key_cache, &val_cache);
-
-                if (key_cache && val_cache) {
-                    uint32_t eff_seq = (uint32_t)seq_len;
-                    const float *eff_k = key_cache;
-                    const float *eff_v = val_cache;
-
-                    if (layer_window > 0 && seq_len > layer_window) {
-                        size_t skip = (seq_len - layer_window) * kv_len;
-                        eff_k = key_cache + skip;
-                        eff_v = val_cache + skip;
-                        eff_seq = layer_window;
-                    }
-
-                    uint32_t n_rep = n_heads / (kvh > 0 ? kvh : 1);
-                    for (uint32_t hd = 0; hd < n_heads; hd++) {
-                        uint32_t kv_hd = hd / n_rep;
-                        const float *q_head = q + hd * head_dim;
-                        const float *k_head = eff_k + kv_hd * kv_head_dim;
-                        const float *v_head = eff_v + kv_hd * kv_head_dim;
-                        float *out_head = attn_out + hd * head_dim;
-                        oc_scaled_dot_product_attention_f32(
-                            q_head, k_head, v_head, eff_seq,
-                            kv_head_dim, out_head);
-                    }
-                }
             }
         }
 
@@ -2460,7 +2327,7 @@ OcError oc_inf_model_forward_batch(OcInferenceModel *m,
         }
     }
 
-    /* Copy last seq's hidden to workspace.x for compatibility. */
+    /* Copy last seq's hidden to workspace.x. */
     memcpy(m->workspace.x, x_batch + (batch - 1) * h, h * sizeof(float));
 
     free(x_batch); free(normed_batch); free(q_batch); free(k_batch);

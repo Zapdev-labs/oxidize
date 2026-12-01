@@ -7,8 +7,7 @@
  *   - apply_swiglu_inplace_f32 (SwiGLU: silu(x)*y)
  *
  * Bit-exactness with the Rust reference is the hard invariant (VAL-FWD-001..
- * 004). These are the scalar reference paths; SIMD-accelerated variants are
- * layered on later by the quant-simd-dispatch feature.
+ * 004).
  */
 #ifndef OXIDIZE_ACTIVATION_H
 #define OXIDIZE_ACTIVATION_H
@@ -29,8 +28,7 @@ void oc_rms_norm_f32(const float *x, const float *weight, float *out,
 
 /* SwiGLU in-place: gate[i] = silu(gate[i]) * up[i], where silu(x)=x*sigmoid(x).
  * `gate` is modified in place; `up` is read-only. Length `n`. Mirrors Rust
- * `apply_swiglu_inplace_f32`. Uses the Schraudolph-tolerant exp from <math.h>
- * (exact sigmoid; no fast-approx here — parity-first). */
+ * `apply_swiglu_inplace_f32`. */
 void oc_swiglu_inplace_f32(float *gate, const float *up, size_t n);
 
 /* GeGLU in-place: gate[i] = gelu(gate[i]) * up[i].
@@ -76,8 +74,7 @@ void oc_apply_rope_norm_f32(const float *in, float *out, size_t head_dim,
  * interpolated by 1/yarn_factor, a per-dimension ramp between the correction
  * dims blends interpolated and extrapolated angles, and cos/sin are scaled by
  * mscale = 1 + 0.1*ln(yarn_factor). The scaling applies at EVERY position, not
- * only past orig_ctx -- an earlier version of this comment claimed a
- * position-gated formula that the code has never implemented.
+ * only past orig_ctx.
  * Falls back to plain RoPE when yarn_factor <= 1 or yarn_orig_ctx == 0. */
 /* As oc_apply_rope_yarn_f32, but with an explicit cos/sin amplitude.
  * `attn_factor` < 0 selects the standard YaRN mscale (1 + 0.1*ln(factor));

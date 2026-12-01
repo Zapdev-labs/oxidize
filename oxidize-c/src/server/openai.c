@@ -2,13 +2,13 @@
  * openai.c — OpenAI-compatible HTTP route handlers.
  *
  * Implements GET /v1/models, POST /v1/completions, POST /v1/chat/completions
- * on top of the server-http-core. JSON parsing is minimal (substring search
- * for the fields we need) — robust for the OpenAI request shape, no JSON dep.
+ * on top of http.c. JSON parsing is minimal (substring search for the fields
+ * we need) — robust for the OpenAI request shape, no JSON dep.
  *
  * Generation drives oc_llama_forward + oc_sample. Each request gets a fresh
- * OcLlamaSession (correct, not optimal — concurrent-request pooling is a
- * later feature). When no model is loaded, /v1/models returns a placeholder
- * and completions return 503.
+ * OcLlamaSession; a matching system-prompt prefix is copied from a
+ * process-wide cached session (restore_system_prefix). When no model is
+ * loaded, /v1/models returns a placeholder and completions return 503.
  */
 #define _POSIX_C_SOURCE 200809L   /* strdup */
 #include "oxidize/openai.h"
@@ -124,8 +124,8 @@ static OcChatTemplate chat_template_for_state(const OcOpenaiState *st)
  *
  * Finds "key":"value" or "key":number in a JSON body. Returns a pointer to
  * the start of the value (NUL-terminated via a local copy) or NULL. For
- * strings, handles escaped quotes minimally (no \\uXXXX). For numbers,
- * returns a pointer to the digits.
+ * strings, decodes the standard escapes; \\uXXXX becomes UTF-8 without
+ * surrogate pairing. For numbers, returns a pointer to the digits.
  */
 
 static const char *find_json_string_field(const char *json, const char *key,
@@ -227,10 +227,8 @@ static double find_json_double_field(const char *json, const char *key, double d
     return strtod(p, NULL);
 }
 
-/* Extract the content of the LAST "assistant"/"user"/"system" message's
- * "content" field. For chat completions we render the full message array
- * as plain text (a real chat-template renderer is wired by the tokenizer
- * feature — for now we concatenate contents). */
+/* Find the next top-level {...} object in a JSON array, starting at
+ * *cursor. Returns false at the closing ']' or end of input. */
 static bool next_message_object(const char **cursor, const char **start,
                                 const char **end)
 {
@@ -527,7 +525,6 @@ char *oc_openai_error_json(const char *message, const char *type)
 
 /* ─── Generation core ──────────────────────────────────────────────────── */
 
-/* Run generation for `prompt` and return a malloc'd completion string. */
 static bool restore_system_prefix(OcOpenaiState *st, OcLlamaSession *sess,
                                   const uint32_t *tokens, size_t n_tokens)
 {
@@ -567,6 +564,7 @@ static bool restore_system_prefix(OcOpenaiState *st, OcLlamaSession *sess,
     return restored;
 }
 
+/* Run generation for `prompt` and return a malloc'd completion string. */
 static char *generate_completion_unlocked(OcOpenaiState *st,
                                           const char *prompt,
                                           size_t system_prefix_chars,
@@ -778,11 +776,6 @@ bool oc_openai_stream_authorize(const OcHttpRequest *req, int *out_status,
 static void handle_completion(OcOpenaiState *st, const OcHttpRequest *req,
                               int *out_status, const char **out_body)
 {
-    if (!st) {
-        *out_body = oc_openai_error_json("no model loaded", "server_error");
-        *out_status = 503;
-        return;
-    }
     char prompt[8192] = {0};
     if (find_json_string_field(req->body, "prompt", prompt, sizeof(prompt)) == NULL) {
         *out_body = oc_openai_error_json("missing 'prompt' field", "invalid_request_error");
@@ -849,11 +842,6 @@ static void handle_completion(OcOpenaiState *st, const OcHttpRequest *req,
 static void handle_chat_completion(OcOpenaiState *st, const OcHttpRequest *req,
                                    int *out_status, const char **out_body)
 {
-    if (!st) {
-        *out_body = oc_openai_error_json("no model loaded", "server_error");
-        *out_status = 503;
-        return;
-    }
     bool stream = oc_http_json_bool_field(req->body, "stream", false);
     char *prompt = calloc(OC_OPENAI_MAX_PROMPT_BYTES, 1);
     if (prompt == NULL) {
@@ -1219,7 +1207,6 @@ void oc_openai_handler(const OcHttpRequest *req,
          strcmp(req->path, "/v1/chat/completions") == 0))
         *out_content_type = "text/event-stream";
 
-    /* Compute body length if a body was set. */
     if (*out_body != NULL) {
         *out_body_len = strlen(*out_body);
     }
@@ -1236,8 +1223,7 @@ void oc_openai_handler(const OcHttpRequest *req,
             .status           = *out_status,
             .duration_ms      = ms,
             /* Token accounting is owned by the generation path; the handler
-             * does not see a count, so this stays 0 until generate_completion
-             * reports one. */
+             * does not see a count, so this is 0. */
             .tokens_generated = 0,
         };
         oc_middleware_process_response(st->mw, &rctx, &resp);

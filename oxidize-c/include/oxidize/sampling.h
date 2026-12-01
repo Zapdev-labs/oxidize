@@ -7,8 +7,7 @@
  * recent_tokens).
  *
  * Scope of the `cpu-llama-sampling` feature: the standard samplers plus
- * Mirostat v2. min-p is deferred (sampler framework is extensible via
- * OcSamplerConfig).
+ * Mirostat v2, min-p, locally typical, and tail-free sampling.
  */
 #ifndef OXIDIZE_SAMPLING_H
 #define OXIDIZE_SAMPLING_H

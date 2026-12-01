@@ -210,7 +210,7 @@ static void dflash2_gemv_par_fn(size_t begin, size_t end, size_t tid, void *ud)
 void oc_dflash2_gemv(const float *w, size_t rows, size_t cols,
                      const float *x, float *out)
 {
-    /* Legacy F32-pointer entry (kept for the public API). */
+    /* Public F32-pointer entry. */
     OcDFlash2Weight tmp = { (float *)(uintptr_t)w, NULL, rows, cols, 0,
                             NULL, NULL };
     OcDFlash2GemvCtx c = { &tmp, x, out };
@@ -244,8 +244,6 @@ typedef struct OcDFlash2GemmCtx {
     size_t out_row_stride; /* == w->rows */
     size_t n;
 } OcDFlash2GemmCtx;
-
-/* out[i, :] = W @ x[i, :] for n input rows; weights streamed per worker. */
 
 /* Batch size cap for the fused BF16 block-GEMM kernel: one W row is
  * loaded/widened once and FMAd against up to 8 x rows (8 accumulator
@@ -715,7 +713,6 @@ static OcError load_w(const OcSafetensorsFile *f, const char *name,
     size_t elems;
     if (!df2_size_mul(rows, cols, &elems)) return OC_ERR_FORMAT;
 
-    /* Locate the tensor once; reuse the header walk for both paths. */
     const OcSafetensorsTensor *t = NULL;
     for (size_t i = 0; i < f->n_tensors; i++) {
         if (strcmp(f->tensors[i].name, name) == 0) {
@@ -980,9 +977,8 @@ OcError oc_dflash2_model_load(OcDFlash2Model *m, const char *st_path,
     memset(m, 0, sizeof(*m));
     oc_dflash2_config_init(&m->cfg);
     if (config_json_path) {
-        /* An explicitly supplied config must actually read. A missing or
-         * unreadable file silently fell back to the GLM defaults before,
-         * which would misinterpret every tensor below. */
+        /* An explicitly supplied config must be readable: falling back to
+         * the GLM defaults would misinterpret every tensor below. */
         FILE *fh = fopen(config_json_path, "rb");
         if (!fh) {
             fprintf(stderr, "dflash2: cannot open config %s\n",
@@ -1552,9 +1548,8 @@ static int dflash2_block_scratch_alloc(DFlash2BlockScratch *s,
 /* Shared block forward: the layered attention + conv + MLP pass from
  * noise embeddings to final-normed hidden rows, including the per-layer
  * KV ring append. Used by BOTH oc_dflash2_propose and
- * oc_dflash2_forward_debug so the two entry points cannot drift (the
- * review flagged eps handling and OOM behavior diverging between the
- * previously duplicated loops).
+ * oc_dflash2_forward_debug so the two entry points cannot drift on eps
+ * handling or OOM behavior.
  *
  * eps arrives as float — every RMSNorm here (layer, per-head q/k, final)
  * must see the configured fractional epsilon, never a truncated one.
@@ -2218,8 +2213,7 @@ OcError oc_dflash2_forward_debug(OcDFlash2Model *m,
         r->undo_n = 0;
     }
     /* Same shared layer loop as propose: identical eps handling and OOM
-     * behavior by construction (the review flagged the duplicated loops
-     * already diverging on eps). */
+     * behavior by construction. */
     df2_pt_on = 0; /* no phase timing on the debug path */
     OcError e = dflash2_forward_block(m, noise_emb, block, &s, out_hidden);
     /* Restore visible ring state and the caller's rollback journal on both

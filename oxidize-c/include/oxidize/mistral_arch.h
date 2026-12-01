@@ -12,8 +12,8 @@
  * Port of oxidize-core/src/model/inference.rs::ModelArchitecture::Mistral
  * forward path to the C11 port. The forward function is a stub that
  * allocates a logits buffer sized by the model config, fills it with zeros,
- * and returns OC_OK. Real weight loading + token generation is wired up
- * later via oc_model_arch_from_str + the GGUF loader.
+ * and returns OC_OK. Real weight loading and token generation go through
+ * oc_model_arch_from_str and the GGUF loader.
  *
  * Weight tensor canonical names (after HF → oxidize mapping, same as
  * Llama):
@@ -83,7 +83,7 @@ typedef struct OcMistralModel {
     float           *tok_emb;    /* [vocab_size, hidden_dim]            */
     float           *output_norm; /* [hidden_dim]                       */
     float           *output;     /* [vocab_size, hidden_dim]            */
-    /* Session-scoped KV cache (per-layer, replaces static globals). */
+    /* Session-scoped KV cache, one buffer per layer. */
     float           **kv_cache_k; /* [n_layers][cap * kv_len] */
     float           **kv_cache_v; /* [n_layers][cap * kv_len] */
     size_t           kv_cache_cap;

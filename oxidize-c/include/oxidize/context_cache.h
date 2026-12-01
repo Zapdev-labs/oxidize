@@ -136,10 +136,9 @@ OcError oc_context_cache_store(OcContextCache *cc, const char *session_id,
  * LRU. If `model_hash != 0` and the stored entry's model hash differs, the
  * load is treated as a miss.
  *
- * Returns OC_OK on success, OC_ERR_NOT_FOUND-equivalent (returns OC_OK with
- * `*found = false`) — actually returns OC_OK only when found; otherwise
- * returns OC_ERR_INVALID_ARG on bad args and leaves `*found` false. The
- * `found` out-parameter is the canonical miss signal. */
+ * Returns OC_ERR_INVALID_ARG on bad args and OC_ERR_OOM if the copy fails;
+ * otherwise OC_OK for both hits and misses. `*found` (may be NULL) is the
+ * canonical miss signal and is false on every non-hit return. */
 OcError oc_context_cache_load(OcContextCache *cc, const char *session_id,
                               uint64_t model_hash, OcContextCacheEntry *out,
                               bool *found);

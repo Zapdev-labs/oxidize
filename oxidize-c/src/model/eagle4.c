@@ -1623,7 +1623,7 @@ static OcError write_safetensors(const char *path, FILE *ext, const E4Blob *blob
 {
     FILE *fp;
     char *json;
-    size_t json_cap = 256u * (nblobs + 2u) + 64u;
+    size_t json_cap;
     size_t used = 0;
     size_t i;
     size_t data_bytes = 0;
@@ -1634,20 +1634,6 @@ static OcError write_safetensors(const char *path, FILE *ext, const E4Blob *blob
     size_t n = nblobs;
     if (n > 96) return OC_ERR_INVALID_ARG;
     if (!ext && (!path || oc_eagle4_path_is_gguf(path))) return OC_ERR_INVALID_ARG;
-    json = (char *)malloc(json_cap);
-    if (!json) return OC_ERR_OOM;
-    used = 0;
-    json[used++] = '{';
-    if (with_cfg) {
-        int wr = snprintf(json + used, json_cap - used,
-                          "\"eagle4.config\":{\"dtype\":\"F32\",\"shape\":[%d],\"data_offsets\":[0,0]}",
-                          E4_CFG_N);
-        if (wr < 0 || (size_t)wr >= json_cap - used) {
-            free(json);
-            return OC_ERR_OOM;
-        }
-        used += (size_t)wr;
-    }
     for (i = 0; i < n; i++) {
         size_t pad = (8u - (data_bytes & 7u)) & 7u;
         data_bytes += pad;
@@ -1655,22 +1641,6 @@ static OcError write_safetensors(const char *path, FILE *ext, const E4Blob *blob
         data_bytes += blobs[i].nbytes;
         offsets_e[i] = (uint64_t)data_bytes;
     }
-    /* Rebuild JSON with real offsets. */
-    used = 0;
-    json[used++] = '{';
-    if (with_cfg) {
-        size_t cfg_bytes = (size_t)E4_CFG_N * sizeof(float);
-        size_t pad;
-        uint64_t b, e;
-        int wr;
-        /* config is placed after the blobs; recompute below once total known. */
-        (void)cfg_bytes;
-        (void)pad;
-        (void)b;
-        (void)e;
-        (void)wr;
-    }
-    free(json);
 
     {
         size_t cfg_off_b = 0, cfg_off_e = 0;
@@ -1961,7 +1931,6 @@ OcError oc_eagle4_load_safetensors(OcEagle4Draft *m, const char *path)
         if (strcmp(t->name, "eagle4.d2t") == 0) {
             size_t n = rows;
             uint32_t *dst;
-            size_t k;
             if ((strcmp(t->dtype, "U32") != 0 && strcmp(t->dtype, "I32") != 0) ||
                 t->n_dims != 1 || !oc_st_tensor_bytes_ok(t, sizeof(uint32_t))) {
                 oc_eagle4_model_free(m);
@@ -1977,7 +1946,6 @@ OcError oc_eagle4_load_safetensors(OcEagle4Draft *m, const char *path)
             memcpy(dst, data, n * sizeof(uint32_t));
             m->d2t = dst;
             m->n_d2t = n;
-            (void)k;
             continue;
         }
         if (strcmp(t->name, "eagle4.fc") == 0) w = &m->fc;
@@ -2343,7 +2311,7 @@ OcError oc_eagle4_train_step(OcEagle4Draft *m, const float *features, size_t n_f
     h = head_hidden(m);
     {
         size_t rows = m->lm_head.rows < m->config.vocab_size ? m->lm_head.rows : m->config.vocab_size;
-        if (!m->d2t && m->lm_head.cols == m->config.hidden_size) {
+        if (m->lm_head.cols == m->config.hidden_size) {
             sgd_outer(m->lm_head.data, rows, m->config.hidden_size, dlogit, h, lr);
             gemv_add_t(m->lm_head.data, rows, m->config.hidden_size, dlogit, dh);
         }

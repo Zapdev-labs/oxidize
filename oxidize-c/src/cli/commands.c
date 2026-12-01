@@ -217,7 +217,7 @@ static OcError cli_load_llama(const OcCliContext *ctx, OcLlamaModel *model)
 void oc_cli_apply_ctx(const OcCliContext *ctx, struct OcLlamaModel *model)
 {
     if (ctx == NULL || model == NULL) return;
-    OcLlamaModel *m = (OcLlamaModel *)model;
+    OcLlamaModel *m = model;
     const uint32_t advertised = m->cfg.n_ctx;
     if (advertised == 0) return;
 
@@ -266,7 +266,6 @@ static const char *default_cache_dir(void)
     return buf;
 }
 
-/* Check if a path is a directory. */
 static bool is_directory(const char *path)
 {
     struct stat st;
@@ -1023,7 +1022,6 @@ OcError oc_cli_run_merge(OcCliContext *ctx)
         return OC_ERR_INVALID_ARG;
     }
 
-    /* Parse merge strategy. */
     OcMergeStrategy strategy = OC_MERGE_LINEAR;
     if (ctx->merge_strategy) {
         if (ieq(ctx->merge_strategy, "linear"))       strategy = OC_MERGE_LINEAR;
@@ -1037,9 +1035,8 @@ OcError oc_cli_run_merge(OcCliContext *ctx)
         }
     }
 
-    /* For now, we support a single input via --input (the CLI parser
-     * accumulates multiple --input flags into input_path; a future
-     * enhancement will support multiple inputs via repeated flags). */
+    /* Only one input is supported: a repeated --input replaces the
+     * earlier one in input_path. */
     OcMergeInput inputs[1];
     inputs[0].path = ctx->input_path;
     inputs[0].weight = 1.0f;
@@ -1291,7 +1288,6 @@ OcError oc_cli_run_download(OcCliContext *ctx)
 
     const char *cache = ctx->cache_dir ? ctx->cache_dir : default_cache_dir();
 
-    /* Build HF config. */
     OcHfConfig hcfg;
     oc_hf_config_init(&hcfg, cache);
     snprintf(hcfg.repo_id, sizeof(hcfg.repo_id), "%s", ctx->hf_repo);
@@ -1324,7 +1320,6 @@ OcError oc_cli_run_download(OcCliContext *ctx)
             return e;
         }
 
-        /* Get the local cache path. */
         char local_path[1024];
         oc_hf_cache_path(&hcfg, ctx->hf_repo, ctx->hf_file,
                          local_path, sizeof(local_path));
@@ -1767,8 +1762,7 @@ OcError oc_cli_run_serve(OcCliContext *ctx)
 
     /* Middleware stack. Metrics + audit are always on so /metrics has
      * something to serve; auth and rate limiting turn on only when the
-     * corresponding flag is given, so the default local-dev invocation is
-     * unchanged. */
+     * corresponding flag is given. */
     OcMiddleware mw;
     uint32_t mw_enabled = OC_MW_METRICS | OC_MW_AUDIT;
     if (ctx->api_key != NULL)        mw_enabled |= OC_MW_AUTH;
@@ -1879,16 +1873,11 @@ OcError oc_cli_run_serve_realtime(OcCliContext *ctx)
         return e;
     }
 
-    /* The realtime server uses the HTTP server to upgrade WebSocket
-     * connections. We start the HTTP server with the realtime handler.
-     * The actual WebSocket upgrade + realtime session handling is wired
-     * via the realtime module. For now, we start the HTTP server and
-     * accept connections at /v1/realtime. */
+    /* This starts the plain OpenAI HTTP handler. Nothing routes
+     * /v1/realtime to the realtime module, so WebSocket upgrades are not
+     * served. */
     OcHttpServer srv;
     memset(&srv, 0, sizeof(srv));
-    /* We reuse the OpenAI handler as the base; WebSocket upgrade for
-     * realtime is handled within the handler when path == /v1/realtime.
-     * A future enhancement will add a dedicated realtime HTTP handler. */
     OcOpenaiState st;
     memset(&st, 0, sizeof(st));
     st.model = model;
@@ -2018,9 +2007,7 @@ OcError oc_cli_run_dflash2(OcCliContext *ctx)
                  "config.json");
     } else {
         /* Bare filename (no directory): the sidecar config lives in the
-         * current working directory. Without this, cfg_path stayed
-         * pointing at the checkpoint and the loader parsed SafeTensors
-         * bytes as config.json. */
+         * current working directory. */
         snprintf(cfg_path, sizeof(cfg_path), "config.json");
     }
 
@@ -2182,9 +2169,8 @@ OcError oc_cli_run_dflash2(OcCliContext *ctx)
         return e;
     }
 
-    /* Deterministic noise BEFORE any timing: the backbone loop below ran
-     * on uninitialized malloc memory before this point, so backbone_ms
-     * measured indeterminate inputs and was not reproducible. */
+    /* Deterministic noise BEFORE any timing, so backbone_ms measures
+     * reproducible inputs. */
     for (size_t i = 0; i < block * H; i++)
         noise[i] = (float)(int32_t)(dflash2_lcg(&seed) >> 8) / 16777216.0f;
 
@@ -2198,10 +2184,8 @@ OcError oc_cli_run_dflash2(OcCliContext *ctx)
         for (uint32_t it = 0; it < iters; it++) {
             double s0 = dflash2_now_sec();
             if (oc_dflash2_forward_debug(&model, noise, block, bb_hidden)
-                    != OC_OK) {
-                s0 = 0.0; /* exclude failed calls from the average */
+                    != OC_OK)
                 break;
-            }
             bb_total += dflash2_now_sec() - s0;
         }
     }
@@ -2245,8 +2229,6 @@ OcError oc_cli_run_dflash2(OcCliContext *ctx)
          * ring window slides. */
         model.next_noise_pos += (int64_t)(block - 1);
     }
-    double prefill_fuse_ms = 0.0; /* reported as 0; fusion is amortized */
-    (void)prefill_fuse_ms;
     free(ctx_prefill); free(ctx_new);
     if (e != OC_OK) {
         cli_error("propose failed (%s)", oc_error_msg(e));

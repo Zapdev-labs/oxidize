@@ -7,9 +7,9 @@
  *   - Reductions (sum, max, argmax, norm)
  *   - Copy/transpose/concat
  *   - Softmax (online + naive)
- *   - Layer norm / RMS norm (f32 + quantized)
+ *   - Layer norm / RMS norm
  *   - Rotary position embedding (RoPE) variants
- *   - GEMM (f32 × f32, quantized × f32)
+ *   - GEMM (f32 × f32)
  *
  * All operations work on flat f32 buffers (row-major) unless otherwise
  * noted. No tensor descriptor struct — just raw pointers + dims, keeping
@@ -71,10 +71,8 @@ void oc_tensor_iscale_f32(float *a, float scale, size_t n);
 
 /* ─── Reductions ────────────────────────────────────────────────────────── */
 
-/* Sum of n elements. */
 float oc_tensor_sum_f32(const float *a, size_t n);
 
-/* Max of n elements. */
 float oc_tensor_max_f32(const float *a, size_t n);
 
 /* Argmax: index of max element. Returns 0 for n=0. */
@@ -91,7 +89,6 @@ float oc_tensor_variance_f32(const float *a, size_t n);
 
 /* ─── Copy / transpose / concat ─────────────────────────────────────────── */
 
-/* Copy n elements. */
 void oc_tensor_copy_f32(const float *src, float *dst, size_t n);
 
 /* Transpose a 2D matrix [rows × cols] → [cols × rows]. */
@@ -185,10 +182,8 @@ void oc_tensor_attention_mha_f32(const float *Q, const float *K,
 
 /* ─── Utility ───────────────────────────────────────────────────────────── */
 
-/* Fill with constant. */
 void oc_tensor_fill_f32(float *a, float val, size_t n);
 
-/* Fill with zeros. */
 void oc_tensor_zero_f32(float *a, size_t n);
 
 /* Fill with random uniform [0, 1). Uses a simple LCG (no libm dependency). */

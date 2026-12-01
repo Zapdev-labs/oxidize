@@ -4,7 +4,7 @@
  * Provides detection and initialization for CPU, CUDA, Vulkan, Metal, and
  * WebGPU backends. In the dependency-free C11 port, only the CPU backend
  * is available; GPU backends report unavailable (unless OC_CUDA is defined,
- * in which case the existing oc_cuda_available() is consulted).
+ * in which case oc_cuda_available() is consulted).
  */
 #include "oxidize/backend.h"
 #include "oxidize/cuda.h"
@@ -36,11 +36,6 @@ static void fill_info(OcBackendInfo *info, OcBackendType type)
     if (n >= OC_BACKEND_MAX_NAME) n = OC_BACKEND_MAX_NAME - 1;
     memcpy(info->name, nm, n);
     info->name[n] = '\0';
-    info->available = false;
-    info->device_count = 0;
-    info->vram_bytes = 0;
-    info->compute_capability_major = 0;
-    info->compute_capability_minor = 0;
 }
 
 /* ─── Detection ─────────────────────────────────────────────────────── */
@@ -118,22 +113,15 @@ OcError oc_backend_init(OcBackend *backend, OcBackendType type)
 
     if (!backend->info.available) return OC_ERR_BACKEND;
 
-    /* CPU needs no allocation; user_data stays NULL. GPU backends would
-     * allocate their context here (e.g., OcCudaContext). */
+    /* No backend allocates a context here; user_data stays NULL. */
     backend->initialized = true;
-    backend->user_data = NULL;
     return OC_OK;
 }
 
 void oc_backend_free(OcBackend *backend)
 {
     if (!backend) return;
-    /* GPU backends would free user_data here. The C11 CPU backend keeps
-     * user_data NULL, so nothing to free. */
-    if (backend->user_data) {
-        /* Future: dispatch on backend->type to free context. For now, no
-         * GPU backend allocates user_data in oc_backend_init(). */
-    }
+    /* oc_backend_init() never sets user_data, so there is nothing to free. */
     memset(backend, 0, sizeof(*backend));
 }
 
@@ -174,7 +162,6 @@ size_t oc_backend_info_print(const OcBackendInfo *info, char *out,
         if (out && out_size > 0) out[0] = '\0';
         return 0;
     }
-    /* Compute the formatted length without writing. */
     char tmp[256];
     int n = snprintf(tmp, sizeof(tmp),
                      "backend=%s available=%s device_count=%u vram=%llu "

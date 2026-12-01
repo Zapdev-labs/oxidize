@@ -2,8 +2,8 @@
  * safetensors_to_gguf.c — SafeTensors to GGUF conversion implementation.
  *
  * Parses SafeTensors header JSON, maps tensor names from HuggingFace
- * convention to GGUF convention, and writes a GGUF v3 file with the
- * tensors re-quantized to the target type (default F32).
+ * convention to GGUF convention, and writes a GGUF v3 file. Tensors are
+ * written as F32; the target type is recorded only in general.file_type.
  */
 #define _POSIX_C_SOURCE 200809L
 #include "oxidize/safetensors_to_gguf.h"
@@ -54,9 +54,6 @@ OcError oc_safetensors_parse_header(const char *path,
     }
     json[header_len] = '\0';
 
-    /* Get the data offset (where tensor data starts). */
-    /* The data section starts at 8 + header_len. */
-
     *out_json = json;
     *out_len = header_len;
     fclose(f);
@@ -68,7 +65,7 @@ OcError oc_safetensors_parse_header(const char *path,
 /* Simple substring match helpers. */
 static bool contains(const char *s, const char *sub)
 {
-    return s && sub && strstr(s, sub) != NULL;
+    return strstr(s, sub) != NULL;
 }
 
 const char *oc_detect_arch_from_tensors(const char *const *names, size_t n)
@@ -97,7 +94,7 @@ const char *oc_detect_arch_from_tensors(const char *const *names, size_t n)
 const char *oc_map_tensor_name(const char *st_name, const char *arch)
 {
     if (!st_name) return NULL;
-    (void)arch; /* arch can affect mapping in some cases */
+    (void)arch; /* one mapping covers every supported arch */
 
     /* Common HuggingFace → GGUF name mappings.
      * These work for Llama/Mistral/Qwen architectures. */
@@ -493,6 +490,5 @@ OcError oc_safetensors_to_gguf(const OcConvertConfig *cfg)
         fprintf(stderr, "  conversion complete: %zu tensors written\n", n_tensors);
     }
 
-    (void)target_ggml_type;
     return OC_OK;
 }

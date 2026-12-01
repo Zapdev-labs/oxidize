@@ -48,7 +48,6 @@ OcError oc_diff_scheduler_init(OcDiffScheduler *sched, const OcDiffConfig *cfg)
     if (!sched->alphas_cumprod) return OC_ERR_OOM;
     sched->n_alphas = n;
 
-    /* Compute alphas_cumprod. */
     float prev = 1.0f;
     for (uint32_t i = 0; i < n; i++) {
         float beta;
@@ -74,9 +73,6 @@ OcError oc_diff_scheduler_init(OcDiffScheduler *sched, const OcDiffConfig *cfg)
         sched->alphas_cumprod[i] = prev;
     }
 
-    sched->sigmas = NULL;
-    sched->n_sigmas = 0;
-    sched->current_step = 0;
     sched->initialized = true;
     return OC_OK;
 }
@@ -92,7 +88,6 @@ OcError oc_diff_scheduler_set_timesteps(OcDiffScheduler *sched, uint32_t steps)
     sched->n_sigmas = steps;
     sched->current_step = 0;
 
-    /* Compute sigma schedule. */
     for (uint32_t i = 0; i < steps; i++) {
         uint32_t train_step = (uint32_t)((float)(steps - 1 - i) / (float)(steps - 1) *
                               (float)(sched->n_alphas - 1));
@@ -170,9 +165,7 @@ OcError oc_diff_state_init(OcDiffState *state, uint32_t latent_dim,
     size_t n_latents = (size_t)state->latent_dim * (size_t)state->batch_size;
     state->latents = calloc(n_latents, sizeof(float));
     if (!state->latents) return OC_ERR_OOM;
-    state->current_sigma = 0.0f;
 
-    /* Initialize with random noise. */
     uint32_t rng = seed;
     for (size_t i = 0; i < n_latents; i++)
         state->latents[i] = gaussian_rand(&rng);

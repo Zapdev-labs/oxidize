@@ -19,11 +19,10 @@
  * responsible for resetting/rewinding the session between sequences and for
  * sampling from `logits_out`.
  *
- * These implementations are correct but simplified (scalar reference
- * paths, single-pass online softmax attention). They reuse the workspace
- * buffers already allocated in `OcLlamaSession` by `oc_llama_session_init`,
- * so they are drop-in replacements for `oc_llama_forward` for the
- * architectures they cover.
+ * These are scalar reference paths with single-pass online softmax
+ * attention. They reuse the workspace buffers already allocated in
+ * `OcLlamaSession` by `oc_llama_session_init`, so they are drop-in
+ * replacements for `oc_llama_forward` for the architectures they cover.
  */
 #ifndef OXIDIZE_ARCH_FORWARD_H
 #define OXIDIZE_ARCH_FORWARD_H

@@ -22,7 +22,6 @@
 static float *dequant_tensor(const OcGgufMmappedFile *mf,
                              const OcGgufTensorInfo *ti)
 {
-    if (!ti) return NULL;
     size_t n = 1;
     for (uint32_t d = 0; d < ti->n_dims; d++) n *= ti->dims[d];
     float *out = malloc(n * sizeof(float));
@@ -160,7 +159,6 @@ OcError oc_merge_linear(const OcMergeInput *inputs, size_t n_inputs,
     if (!inputs || n_inputs < 2 || !output_path)
         return OC_ERR_INVALID_ARG;
 
-    /* Open all input files. */
     OcGgufMmappedFile *mfs = calloc(n_inputs, sizeof(OcGgufMmappedFile));
     if (!mfs) return OC_ERR_OOM;
 
@@ -176,13 +174,11 @@ OcError oc_merge_linear(const OcMergeInput *inputs, size_t n_inputs,
     /* Use first file as template for metadata + tensor table. */
     const OcGgufFile *tmpl = &mfs[0].unified;
 
-    /* Compute total weight. */
     double total_weight = 0.0;
     for (size_t i = 0; i < n_inputs; i++)
         total_weight += (double)inputs[i].weight;
     if (total_weight <= 0.0) total_weight = 1.0;
 
-    /* Open output. */
     OcGgufWriter w;
     OcError we = open_writer_copy_meta(tmpl, output_path, &w);
     if (we != OC_OK) {
@@ -191,13 +187,11 @@ OcError oc_merge_linear(const OcMergeInput *inputs, size_t n_inputs,
         return we;
     }
 
-    /* Merge each tensor. */
     for (uint64_t t = 0; t < tmpl->tensor_count && we == OC_OK; t++) {
         const OcGgufTensorInfo *ti = &tmpl->tensors[t];
         size_t n = 1;
         for (uint32_t d = 0; d < ti->n_dims; d++) n *= ti->dims[d];
 
-        /* Dequantize all inputs for this tensor. */
         float **bufs = calloc(n_inputs, sizeof(float *));
         bool ok = bufs != NULL;
         for (size_t i = 0; ok && i < n_inputs; i++) {
@@ -265,7 +259,6 @@ OcError oc_merge_slerp(const char *path_a, const char *path_b,
     e = open_writer_copy_meta(fa, output_path, &w);
     if (e != OC_OK) { oc_gguf_map_free(&mfa); oc_gguf_map_free(&mfb); return e; }
 
-    /* Merge each tensor via SLERP. */
     for (uint64_t ti_idx = 0; ti_idx < fa->tensor_count && e == OC_OK; ti_idx++) {
         const OcGgufTensorInfo *ta = &fa->tensors[ti_idx];
         const OcGgufTensorInfo *tb = oc_gguf_map_tensor_get(&mfb, ta->name);
@@ -278,8 +271,8 @@ OcError oc_merge_slerp(const char *path_a, const char *path_b,
         float *vb = dequant_tensor(&mfb, tb);
         if (!va || !vb) { free(va); free(vb); e = OC_ERR_FORMAT; break; }
 
-        /* SLERP: result = va + vb * sin(t * theta) / sin(theta) - va * sin((1-t) * theta) / sin(theta)
-         * Simplified: for small angles, use linear interpolation as fallback. */
+        /* SLERP: w_a = sin((1-t)θ)/sin(θ), w_b = sin(tθ)/sin(θ); linear
+         * interpolation when θ or either value is near zero. */
         float *merged = malloc(n * sizeof(float));
         if (merged) {
             for (size_t j = 0; j < n; j++) {
@@ -368,12 +361,12 @@ OcError oc_merge_ties(const OcMergeInput *inputs, size_t n_inputs,
             bufs[i] = src ? dequant_tensor(&mfs[i], src) : calloc(n, sizeof(float));
         }
 
-        /* Step 1: Trim - compute magnitude threshold and zero out small values. */
+        /* Trim: compute magnitude threshold and zero out small values. */
         if (density < 1.0f) {
             for (size_t i = 0; i < n_inputs; i++) {
                 if (!bufs[i]) continue;
-                /* Simple: zero the bottom (1-density) fraction by magnitude. */
-                /* For efficiency, use mean magnitude as threshold. */
+                /* Approximates dropping the bottom (1-density) fraction with
+                 * a threshold of mean|w| * (1-density). */
                 float sum_abs = 0.0f;
                 for (size_t j = 0; j < n; j++) sum_abs += fabsf(bufs[i][j]);
                 float threshold = sum_abs / (float)n * (1.0f - density);
@@ -383,7 +376,7 @@ OcError oc_merge_ties(const OcMergeInput *inputs, size_t n_inputs,
             }
         }
 
-        /* Step 2+3: Elect sign and combine. */
+        /* Elect sign and combine. */
         float *merged = calloc(n, sizeof(float));
         if (merged) {
             for (size_t j = 0; j < n; j++) {

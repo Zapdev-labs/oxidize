@@ -542,15 +542,10 @@ static void *worker_main(void *arg)
                 free(big);
             }
         }
-        /* Free the handler-returned body. Handlers malloc their JSON
-         * responses (see oc_openai_handler); the server core owns freeing
-         * them after the response is written. String literals (used by
-         * some test handlers) are also safe to pass to free() per C11
-         * because free(NULL) is a no-op and we never return a literal
-         * when body_len > 0 in production code — but to be safe we only
-         * free when the handler indicated a non-empty malloc'd body.
-         * NOTE: handlers that return string literals with body_len > 0
-         * MUST instead return a malloc'd copy (oc_openai_handler does). */
+        /* The server owns the handler-returned body and frees it after the
+         * response is written. Only a non-empty body (body_len > 0) is
+         * freed, so an empty body may be a string literal; a non-empty body
+         * MUST be malloc'd (oc_openai_handler does this). */
         if (body != NULL && body_len > 0) {
             free((void *)body);
         }
@@ -630,7 +625,7 @@ static OcError http_server_start(const char *host, uint16_t port,
         close(fd);
         return OC_ERR_OOM;
     }
-    static OcWorkerCtx ctx;   /* single server per process for now */
+    static OcWorkerCtx ctx;   /* single server per process */
     ctx.srv = out;
     for (size_t i = 0; i < n_threads; i++) {
         if (pthread_create(&out->threads[i], NULL, worker_main, &ctx) != 0) {

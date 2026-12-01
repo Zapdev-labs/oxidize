@@ -32,8 +32,8 @@
  *   `<|im_start|>{role}\n{content}<|im_end|>\n` per message, plus an
  *   optional trailing `<|im_start|>assistant\n`.
  *
- * Pre-tokenized path (`tokenizer.ggml.pre` selects a splitter, currently
- * "k2-horizon"): mirrors llama.cpp `llm_tokenizer_bpe_session::tokenize`
+ * Pre-tokenized path (`tokenizer.ggml.pre` selects a splitter): mirrors
+ * llama.cpp `llm_tokenizer_bpe_session::tokenize`
  * exactly — special pieces are partitioned out longest-first, each raw
  * fragment is split into words by the pre-tokenizer (src/format/pretokenize.c),
  * and BPE merges run per word with a (rank, position) priority queue plus a
@@ -41,13 +41,13 @@
  *
  * The Qwen pre-tokenization regex
  *   `(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|...`
- * is NOT applied here because the Rust reference does not apply it either.
+ * is NOT applied on the whole-segment path (no recognized
+ * `tokenizer.ggml.pre`) because the Rust reference does not apply it either.
  * Running BPE merges over the full byte sequence produces identical ids
  * because the Qwen merge table (trained with regex pre-tokenization)
  * contains no merges that cross natural pre-token boundaries. Skipping
  * the regex avoids a PCRE2 link dependency and any risk of a regex bug
- * breaking bit-exact parity with Rust. (See skill deviation note in the
- * handoff.)
+ * breaking bit-exact parity with Rust.
  */
 
 #define _POSIX_C_SOURCE 200809L  /* strdup, strndup */
@@ -267,9 +267,8 @@ static bool u64map_grow(OcU64Map *m, size_t new_cap)
 static OcError u64map_put(OcU64Map *m, uint64_t key, uint32_t value)
 {
     if (key == OC_U64_EMPTY) {
-        /* 0xFFFFFFFFFFFFFFFF is reserved as the empty sentinel; remap it
-         * to a safe placeholder (this never happens in practice because
-         * token ids are u32 and packed pairs never reach UINT64_MAX). */
+        /* 0xFFFFFFFFFFFFFFFF is reserved as the empty sentinel. A packed
+         * pair reaches it only when both ids are UINT32_MAX. */
         return OC_ERR_INVALID_ARG;
     }
     if ((m->count + 1) * 10 >= m->cap * 7) {
@@ -350,8 +349,8 @@ struct OcBpeTokenizer {
      * length so overlapping markers match greedily (mirrors Rust). */
     struct OcBpeSpecialPiece *special_pieces;
     size_t    n_special_pieces;
-    /* Pre-tokenizer from `tokenizer.ggml.pre`. OC_PRETOK_NONE keeps the
-     * legacy whole-segment merge path (Qwen) bit-for-bit unchanged. */
+    /* Pre-tokenizer from `tokenizer.ggml.pre`. OC_PRETOK_NONE selects the
+     * legacy whole-segment merge path (Qwen). */
     OcPretokType pretok;
     bool ignore_merges;
     /* Pre-tokenized path only: vocab id of each byte's GPT-2 character. */
@@ -479,7 +478,7 @@ OcError oc_bpe_train(const char *const *corpus, size_t n_corpus,
     #define INTERN_CHAR(str, len) do {                              \
         void *vp;                                                   \
         if (oc_hashtable_get(bpe->vocab, (str), &vp)) {            \
-            *(uint32_t *)&(id) = (uint32_t)(uintptr_t)vp;           \
+            (id) = (uint32_t)(uintptr_t)vp;                         \
         } else {                                                    \
             (id) = (uint32_t)oc_vector_len(&id_to_token);          \
             char *dup = oc_arena_dup_n(arena, (str), (len));      \
@@ -535,11 +534,8 @@ OcError oc_bpe_train(const char *const *corpus, size_t n_corpus,
         if (e != OC_OK) goto fail;
         if (!found) break;
         /* Build the merged token string: id_to_token[left] + id_to_token[right]. */
-        const char *ls = bpe->id_to_token ? bpe->id_to_token[left] : NULL;
-        const char *rs = bpe->id_to_token ? bpe->id_to_token[right] : NULL;
-        /* Fallback to the id_to_token vector if the array isn't set yet. */
-        if (!ls) ls = *(char *const *)oc_vector_get(&id_to_token, left);
-        if (!rs) rs = *(char *const *)oc_vector_get(&id_to_token, right);
+        const char *ls = *(char *const *)oc_vector_get(&id_to_token, left);
+        const char *rs = *(char *const *)oc_vector_get(&id_to_token, right);
         size_t ll = strlen(ls);
         size_t lr = strlen(rs);
         char *merged = oc_arena_alloc(arena, ll + lr + 1, 1);
@@ -551,14 +547,8 @@ OcError oc_bpe_train(const char *const *corpus, size_t n_corpus,
         /* If the merged token is already in the vocab, skip (mirrors Rust). */
         void *existing;
         if (oc_hashtable_get(bpe->vocab, merged, &existing)) {
-            /* Still apply the merge to the sequences so counts are correct
-             * for subsequent rounds. Rust `continue`s here but has already
-             * applied the merge in the previous iteration's loop. Actually
-             * Rust does NOT apply the merge when the merged token already
-             * exists — it just skips to the next rank. Match that. */
-            /* Wait — re-reading Rust: when `vocab.contains_key(&merged)`,
-             * it `continue`s WITHOUT applying the merge. So the pair stays
-             * unmerged in the sequences. Match that exactly. */
+            /* Rust `continue`s without applying the merge, so the pair
+             * stays unmerged in the sequences. */
             continue;
         }
 
@@ -708,14 +698,14 @@ static size_t apply_merge(const uint32_t *seq, size_t n,
 static OcError bpe_encode_segment(const OcBpeTokenizer *bpe, const char *text,
                                   uint32_t **out_ids, size_t *out_count)
 {
-    /* Step 1: build the initial id sequence. */
+    /* Build the initial id sequence. */
     size_t text_len = strlen(text);
 
     /* Upper bound on the id sequence length: one id per byte (byte-fallback)
      * or one id per codepoint (char mode). Use text_len as the bound. */
     size_t cap = text_len + 1;
     uint32_t *seq = (uint32_t *)malloc(cap * sizeof(uint32_t));
-    if (!seq && cap > 0) return OC_ERR_OOM;
+    if (!seq) return OC_ERR_OOM;
     size_t n = 0;
 
     if (bpe->use_byte_fallback) {
@@ -759,7 +749,7 @@ static OcError bpe_encode_segment(const OcBpeTokenizer *bpe, const char *text,
         }
     }
 
-    /* Step 2: BPE merge loop. */
+    /* BPE merge loop. */
     while (n >= 2) {
         uint32_t left, right, merged_id;
         if (!find_best_merge(bpe, seq, n, &left, &right, &merged_id)) {
@@ -1240,7 +1230,7 @@ OcError oc_bpe_encode(const OcBpeTokenizer *bpe, const char *text,
         }
         /* Encode the text before the special piece. */
         if (best_pos > 0) {
-            /* Temporarily NUL-terminate at best_pos. We copy to avoid
+            /* Copy the prefix so it can be NUL-terminated without
              * modifying the caller's string. */
             char *prefix = (char *)malloc(best_pos + 1);
             if (!prefix) { oc_vector_free(&result); return OC_ERR_OOM; }
@@ -1257,7 +1247,6 @@ OcError oc_bpe_encode(const OcBpeTokenizer *bpe, const char *text,
             free(seg_ids);
             if (e != OC_OK) { oc_vector_free(&result); return e; }
         }
-        /* Emit the special piece id. */
         e = oc_vector_push(&result, &best_id);
         if (e != OC_OK) { oc_vector_free(&result); return e; }
         rest += best_pos + best_len;
@@ -1296,7 +1285,6 @@ OcError oc_bpe_decode_raw(const OcBpeTokenizer *bpe, const uint32_t *ids,
         total += strlen(bpe->id_to_token[id]);
     }
 
-    /* Allocate the concatenated string. */
     char *concat = (char *)malloc(total + 1);
     if (!concat) return OC_ERR_OOM;
     size_t off = 0;
@@ -1858,9 +1846,8 @@ OcError oc_tokenizer_encode(const OcTokenizer *t, const char *text,
     if (e != OC_OK) return e;
 
     /* Enforce OC_TOK_DISALLOW_SPECIAL for the non-BPE kinds: drop any
-     * special-token id that surfaced from ordinary vocab lookups.
-     * ponytail: dropped rather than re-segmented as ordinary pieces; add
-     * per-kind byte-fallback segmentation if fidelity matters. */
+     * special-token id that surfaced from ordinary vocab lookups. These ids
+     * are dropped, not re-segmented as ordinary pieces. */
     if (policy == OC_TOK_DISALLOW_SPECIAL && t->kind != OC_TOK_KIND_BPE
         && *out_ids) {
         uint32_t *ids = *out_ids;
@@ -1874,7 +1861,7 @@ OcError oc_tokenizer_encode(const OcTokenizer *t, const char *text,
     }
 
     /* Prepend BOS if requested and the tokenizer has one (VAL-TOK-007). */
-    if (prepend_bos && out_ids) {
+    if (prepend_bos) {
         size_t n = *out_count;
         uint32_t *with_bos = (uint32_t *)malloc((n + 1) * sizeof(uint32_t));
         if (!with_bos) {

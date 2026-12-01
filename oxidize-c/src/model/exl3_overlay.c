@@ -362,12 +362,12 @@ static bool native_known_tensor(OcLlamaModel *m, const char *name)
  *   - dequantizes the small native (F16/BF16) tensors to owned f32,
  *   - folds the zero-centred norms (+1) exactly as the GGUF converter does,
  *   - fuses mtp.fc_embedding/fc_hidden into a single F32 eh_proj,
- *   - leaves the PLE n-gram table unbound for now: the checkpoint packs it
- *     in a custom exl3_ngram_trellis format that is not decodable here yet,
- *     so ple_enabled is turned off with a warning.
+ *   - leaves the PLE n-gram table unbound: the checkpoint packs it in a
+ *     custom exl3_ngram_trellis format this loader cannot decode, so
+ *     ple_enabled is turned off with a warning.
  *
- * The vision tower and the QSA indexer tensors are allowed but skipped: the
- * dense attention path is exact for every context length. */
+ * The vision tower is skipped. QSA indexer tensors are refused: dense
+ * attention is only exact below indexer_top_k. */
 
 typedef struct {
     size_t file, idx;       /* into the overlay's files / tensors arrays */
@@ -754,7 +754,7 @@ static OcError q4e_load_mtp(OcLlamaModel *m, OcExl3Overlay *o, Q4eIndex *ni,
                      "mtp.layers.0.%s.block_inject_weight",
                      hc_sides[side]) >= (int)sizeof(key))
             do { oc_log_error("Q4EFMT %s:%d", __func__, __LINE__); return OC_ERR_FORMAT; } while (0);
-        /* Same contract as the layer path above: a malformed
+        /* Same contract as the layer path: a malformed
          * block_inject must not silently zero the inject projection. */
         if ((e = q4e_view(ni, o, key, c->hc_mult, hc_dim, inject)))
             return e;
@@ -873,7 +873,6 @@ static OcError q4e_load_native_body(OcLlamaModel *m, OcExl3Overlay *o,
 
     /* V-head permutation for the linear-attention layers. Owned by the
      * overlay so every error path below frees it. */
-    /* q4e_v_perm registers its buffer with q4e_owned on success. */
     uint32_t *vperm = q4e_v_perm(o, c->ssm_group_count, c->ssm_value_heads);
     if (!vperm) return OC_ERR_OOM;
     /* The trellis row/block perms below treat one V head as exactly one
@@ -1180,12 +1179,11 @@ static OcError q4e_load_native_body(OcLlamaModel *m, OcExl3Overlay *o,
         }
     }
 
-    /* MTP draft head. */
     e = q4e_load_mtp(m, o, &ni, n_kv);
     if (e != OC_OK) return e;
 
     /* PLE stays unbound: the checkpoint packs the n-gram table in the
-     * custom exl3_ngram_trellis format, which is not decodable here yet. */
+     * custom exl3_ngram_trellis format, which this loader cannot decode. */
     if (c->ple_enabled) {
         c->ple_enabled = false;
         oc_log(OC_LOG_WARN, "qwen4exp: the PLE n-gram table ships in the "

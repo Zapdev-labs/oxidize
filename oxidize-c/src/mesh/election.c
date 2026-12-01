@@ -132,7 +132,7 @@ OcError oc_election_request_vote(OcElectionState *state,
 
     /* Deterministic tie-break: a candidate with higher priority wins.
      * On equal priority, the candidate with the larger id wins. A candidate
-     * never beats itself (shouldn't happen, but guard anyway). */
+     * never beats itself. */
     if (candidate_id == state->self_id) {
         /* Can't vote for self via RPC — self-vote happens at candidacy. */
         return OC_OK;
@@ -159,7 +159,7 @@ OcError oc_election_receive_vote(OcElectionState *state,
                                 bool granted)
 {
     if (!state) return OC_ERR_INVALID_ARG;
-    (void)voter_id; /* tracked only via the count for this simplified port */
+    (void)voter_id; /* votes are counted, not deduplicated per voter */
 
     /* Ignore responses from older terms. */
     if (term < state->current_term) {
@@ -207,9 +207,7 @@ OcError oc_election_heartbeat(OcElectionState *state,
     state->role           = OC_ELECTION_FOLLOWER;
     state->leader_id      = leader_id;
     state->voted_for     = 0; /* reset for the new term */
-    /* last_heartbeat_ms is stamped by the caller via oc_election_tick; but
-     * the contract says we refresh it here too so a heartbeat alone is
-     * sufficient to reset the timer. The caller is expected to also tick. */
+    /* last_heartbeat_ms is not refreshed: this call takes no timestamp. */
     state->n_votes_received = 0;
     return OC_OK;
 }

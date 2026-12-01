@@ -2,8 +2,6 @@
  * tensor_ops.c — High-level tensor operations implementation.
  *
  * All operations use plain C loops with no external dependencies.
- * SIMD-optimized versions can be added later via function pointers
- * or compile-time dispatch (matching the simd.h pattern).
  */
 #define _POSIX_C_SOURCE 200809L
 #include "oxidize/tensor_ops.h"
@@ -369,10 +367,8 @@ void oc_tensor_attention_head_f32(const float *Q, const float *K,
         scores[i] = dot * scale;
     }
 
-    /* Softmax. */
     oc_tensor_softmax_f32(scores, scores, seq_len);
 
-    /* Weighted sum of V. */
     for (size_t d = 0; d < d_head; d++) {
         float sum = 0.0f;
         for (size_t i = 0; i < seq_len; i++)

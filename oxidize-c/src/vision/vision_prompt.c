@@ -9,7 +9,6 @@
 
 static void copy_str(char *dst, size_t cap, const char *src)
 {
-    if (!dst || cap == 0 || !src) { if (dst && cap > 0) dst[0] = '\0'; return; }
     size_t n = strlen(src);
     if (n >= cap) n = cap - 1;
     memcpy(dst, src, n);
@@ -143,11 +142,9 @@ OcError oc_vision_prompt_render_tokens(const OcVisionPrompt *vp,
     size_t i = 0;
     while (vp->text[i] && *out_n < max_tokens) {
         if (vp->text[i] == ' ' || vp->text[i] == '\t') {
-            /* Space token. */
             out_tokens[(*out_n)++] = 0;  /* space = token 0 in most vocabularies */
             i++;
         } else if (vp->text[i] == '\n') {
-            /* Newline token. */
             out_tokens[(*out_n)++] = 13;  /* newline = common token ID */
             i++;
         } else {

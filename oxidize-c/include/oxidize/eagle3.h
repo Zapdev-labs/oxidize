@@ -78,7 +78,6 @@ typedef struct OcEagle3Weight {
     size_t cols;
 } OcEagle3Weight;
 
-/* Eagle3 attention layer. */
 typedef struct OcEagle3Attention {
     OcEagle3Weight q_proj;
     OcEagle3Weight k_proj;
@@ -97,7 +96,6 @@ typedef struct OcEagle3DecoderLayer {
     OcEagle3Weight mlp_down;
 } OcEagle3DecoderLayer;
 
-/* Simple KV cache for Eagle3. */
 typedef struct OcEagle3KvCache {
     float *keys;            /* [seq_len * kv_len] */
     float *values;          /* same */
@@ -105,7 +103,6 @@ typedef struct OcEagle3KvCache {
     size_t capacity;        /* max tokens */
 } OcEagle3KvCache;
 
-/* Full Eagle3 draft model. */
 typedef struct OcEagle3DraftModel {
     OcEagle3Config config;
     OcEagle3Weight fc;              /* feature fusion: [hidden, extract_layers * target_hidden] */
@@ -156,7 +153,6 @@ void oc_eagle3_reset_cache(OcEagle3DraftModel *m);
 /* Reserve KV cache capacity for n_tokens. */
 OcError oc_eagle3_reserve_cache_tokens(OcEagle3DraftModel *m, size_t n_tokens);
 
-/* Free the draft model. */
 void oc_eagle3_model_free(OcEagle3DraftModel *m);
 
 #ifdef __cplusplus

@@ -55,7 +55,6 @@ static void seq_free(OcSeqInfo *s, OcKvPageManager *page_mgr)
 
 static OcSeqInfo *seq_new(const OcSeqRequest *req, uint64_t tick)
 {
-    if (!req) return NULL;
     OcSeqInfo *s = malloc(sizeof(*s));
     if (!s) return NULL;
     memset(s, 0, sizeof(*s));
@@ -210,7 +209,6 @@ OcError oc_seq_sched_schedule(OcSeqScheduler *s, OcSeqBatch *out_batch)
 
         /* Check capacity: can we fit the prompt? */
         if (!oc_seq_sched_can_fit(s, seq->request.n_prompt)) {
-            /* Under memory pressure: swap out running sequences if possible. */
             continue;
         }
 
@@ -302,7 +300,6 @@ OcError oc_seq_sched_append_token(OcSeqScheduler *s, uint64_t seq_id,
     if (s->page_mgr) {
         uint32_t page_size = s->page_mgr->config.page_size;
         if (seq->last_pos % page_size == 0) {
-            /* Need a new page for the next token. */
             if (seq->n_pages < OC_SEQ_SCHED_MAX_PAGES_PER_SEQ) {
                 uint32_t pid = 0;
                 if (oc_kv_page_alloc(s->page_mgr, seq->request.id,

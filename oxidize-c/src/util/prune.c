@@ -70,7 +70,6 @@ const char *oc_prune_strategy_name(OcPruneStrategy s)
 static float *dequant_tensor(const OcGgufMmappedFile *mf,
                              const OcGgufTensorInfo *ti, size_t *out_n)
 {
-    if (!ti || !out_n) return NULL;
     size_t n = 1;
     for (uint32_t d = 0; d < ti->n_dims; d++) n *= ti->dims[d];
     *out_n = n;
@@ -96,13 +95,10 @@ static float *dequant_tensor(const OcGgufMmappedFile *mf,
 /* Find the magnitude threshold for pruning the bottom `sparsity` fraction. */
 static float find_threshold(const float *data, size_t n, float sparsity)
 {
-    /* Collect all absolute values, sort, find the threshold at the
-     * `sparsity` quantile. For efficiency we use a partial sort. */
     if (n == 0 || sparsity <= 0.0f) return 0.0f;
     if (sparsity >= 1.0f) return INFINITY;
 
-    /* Simple approach: compute the mean of |W| and use sparsity * mean as threshold.
-     * This is an approximation; a proper implementation would sort. */
+    /* Approximates the `sparsity` quantile as sparsity * mean|W| (no sort). */
     double sum_abs = 0.0;
     for (size_t i = 0; i < n; i++) sum_abs += fabs(data[i]);
     float mean_abs = (float)(sum_abs / (double)n);
@@ -121,7 +117,7 @@ static void prune_magnitude_inplace(float *data, size_t n, float sparsity)
 /* Wanda pruning: zero weights where |W| * ||X||_2 is below threshold.
  * `l2_norms` has `n_norms` entries (the layer's input dimension); weights are
  * laid out row-major so column index = i % n_norms.
- * If activation_stats is NULL, falls back to magnitude pruning. */
+ * If l2_norms is NULL, falls back to magnitude pruning. */
 static void prune_wanda_inplace(float *data, size_t n, float sparsity,
                                  const float *l2_norms, size_t n_norms)
 {
@@ -138,7 +134,6 @@ static void prune_wanda_inplace(float *data, size_t n, float sparsity,
         importance[i] = fabsf(data[i]) * l2_norms[i % n_norms];
     }
 
-    /* Find threshold for importance. */
     float threshold = find_threshold(importance, n, sparsity);
     free(importance);
 
@@ -165,7 +160,6 @@ OcError oc_prune_magnitude(const char *input_path, const char *output_path,
     e = open_writer_copy_meta(gf, output_path, &w);
     if (e != OC_OK) { oc_gguf_map_free(&mf); return e; }
 
-    /* Prune each tensor. */
     for (uint64_t i = 0; i < gf->tensor_count; i++) {
         const OcGgufTensorInfo *ti = &gf->tensors[i];
         size_t n = 0;

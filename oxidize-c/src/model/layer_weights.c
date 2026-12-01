@@ -8,7 +8,6 @@ void oc_layer_weights_init(OcLayerWeights *lw)
 {
     if (!lw) return;
     memset(lw, 0, sizeof(*lw));
-    /* Initialize WeightStorage fields. */
     oc_weight_storage_init(&lw->attn_q);
     oc_weight_storage_init(&lw->attn_k);
     oc_weight_storage_init(&lw->attn_v);
@@ -35,7 +34,6 @@ void oc_layer_weights_init(OcLayerWeights *lw)
 void oc_layer_weights_free(OcLayerWeights *lw)
 {
     if (!lw) return;
-    /* Free owned float arrays. */
     free(lw->attn_norm);
     free(lw->ffn_norm);
     free(lw->post_attention_norm);
@@ -58,7 +56,6 @@ void oc_layer_weights_free(OcLayerWeights *lw)
     free(lw->mla_q_a_norm);
     free(lw->mla_kv_a_norm);
 
-    /* Free WeightStorage (frees owned data). */
     oc_weight_storage_free(&lw->attn_q);
     oc_weight_storage_free(&lw->attn_k);
     oc_weight_storage_free(&lw->attn_v);

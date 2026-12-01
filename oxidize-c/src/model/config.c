@@ -28,12 +28,6 @@ static float cfg_f32(const OcGgufFile *f, const char *key, float def)
     return oc_gguf_metadata_get_f32(f, key, &v) ? v : def;
 }
 
-static double cfg_f64(const OcGgufFile *f, const char *key, double def)
-{
-    double v;
-    return oc_gguf_metadata_get_f64(f, key, &v) ? v : def;
-}
-
 static const char *cfg_str(const OcGgufFile *f, const char *key, const char *def)
 {
     const char *v = NULL;
@@ -81,7 +75,6 @@ OcError oc_model_config_from_gguf(const OcGgufFile *gguf, OcModelConfig *cfg)
     OcError e = oc_model_config_init(cfg);
     if (e != OC_OK) return e;
 
-    /* Read architecture; fall back to "llama" if absent. */
     const char *arch = cfg_str(gguf, "general.architecture", NULL);
     if (arch == NULL) {
         /* No architecture key at all — treat as malformed. */
@@ -95,7 +88,7 @@ OcError oc_model_config_from_gguf(const OcGgufFile *gguf, OcModelConfig *cfg)
 
     char key[160];
 
-    /* Vocab size: prefer general.vocab_size, fall back to arch.vocab_size. */
+    /* Vocab size: prefer <arch>.vocab_size, fall back to general.vocab_size. */
     snprintf(key, sizeof(key), "%svocab_size", prefix);
     cfg->vocab_size = cfg_u32(gguf, key, 0);
     if (cfg->vocab_size == 0) {
@@ -188,7 +181,6 @@ OcError oc_model_config_from_gguf(const OcGgufFile *gguf, OcModelConfig *cfg)
         }
     }
 
-    (void)cfg_f64; /* reserved for future double-precision keys */
     return OC_OK;
 }
 
@@ -202,7 +194,7 @@ OcError oc_model_config_validate(const OcModelConfig *cfg)
     if (cfg->n_kv_heads == 0) return OC_ERR_INVALID_ARG;
     if (cfg->n_kv_heads > cfg->n_heads) return OC_ERR_INVALID_ARG;
     if (cfg->head_dim == 0) {
-        /* Derive head_dim if unset. */
+        /* head_dim is derived as hidden_dim / n_heads. */
         if (cfg->hidden_dim % cfg->n_heads != 0) return OC_ERR_INVALID_ARG;
     }
     if (cfg->n_expert > 0) {
@@ -278,8 +270,7 @@ uint64_t oc_model_config_n_params(const OcModelConfig *cfg)
      *            k_proj (hidden -> n_kv_heads*head_dim),
      *            v_proj (hidden -> n_kv_heads*head_dim),
      *            o_proj (n_heads*head_dim -> hidden).
-     * Each with bias counted separately below (set to 0 — biases uncommon in
-     * modern LLMs). */
+     * Biases are not counted (uncommon in modern LLMs). */
     uint64_t q_out = (uint64_t)cfg->n_heads * head_dim;
     uint64_t kv_out = (uint64_t)cfg->n_kv_heads * head_dim;
     uint64_t attn = hidden * q_out + hidden * kv_out + hidden * kv_out +

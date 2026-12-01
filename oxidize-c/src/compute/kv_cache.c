@@ -55,7 +55,6 @@ OcError oc_kv_cache_init(OcKvCache *cache, const OcKvCacheConfig *cfg)
     memset(cache, 0, sizeof(*cache));
     cache->config   = *cfg;
     cache->capacity = cfg->max_seq_len;
-    cache->n_tokens = 0;
 
     size_t count = kv_total_count(cfg);
     cache->k_data = calloc(count, sizeof(float));
@@ -151,11 +150,8 @@ void oc_kv_cache_clear(OcKvCache *cache)
 OcError oc_kv_cache_truncate(OcKvCache *cache, uint32_t n)
 {
     if (!cache) return OC_ERR_INVALID_ARG;
-    /* n must be within capacity. */
     if (n > cache->capacity) return OC_ERR_INVALID_ARG;
-    /* If n >= n_tokens, it's a no-op (truncating to >= current is OK). */
     if (n >= cache->n_tokens) return OC_OK;
-    /* n < n_tokens: actually truncate. */
     cache->n_tokens = n;
     return OC_OK;
 }

@@ -58,7 +58,6 @@ OcError oc_detect_cpu(OcDetectInfo *info)
     while (*p == ' ') p++;
     strncpy(info->model_name, p, sizeof(info->model_name) - 1);
 
-    /* Detect Skylake-SP. */
     info->is_skylake_sp = (strstr(info->model_name, "Skylake") != NULL) ||
                           ((strstr(info->model_name, "Xeon") != NULL) &&
                            (strstr(info->model_name, "Gold") != NULL ||
@@ -82,7 +81,7 @@ OcError oc_detect_numa(OcDetectInfo *info)
     if (!info) return OC_ERR_INVALID_ARG;
 
     /* Read /sys/devices/system/node/ for NUMA info. */
-    info->n_numa_nodes = 1; /* default */
+    info->n_numa_nodes = 1;
     info->numa_node_cpus[0] = info->n_logical;
 
 #if defined(__linux__)

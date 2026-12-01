@@ -22,7 +22,6 @@ char *oc_strdup(const char *s)
 char *oc_strndup(const char *s, size_t n)
 {
     if (!s) return NULL;
-    /* Find actual length up to n. */
     size_t actual = strnlen(s, n);
     char *r = (char *)malloc(actual + 1);
     if (!r) return NULL;
@@ -103,10 +102,8 @@ const char *oc_split_once(const char *s, char delim, char **out_left)
 char *oc_trim(char *s)
 {
     if (!s) return NULL;
-    /* Trim leading. */
     while (*s && isspace((unsigned char)*s)) s++;
     if (*s == '\0') return s;
-    /* Trim trailing. */
     char *end = s + strlen(s) - 1;
     while (end > s && isspace((unsigned char)*end)) end--;
     *(end + 1) = '\0';

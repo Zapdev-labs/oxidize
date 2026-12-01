@@ -1,8 +1,8 @@
 /*
  * http.h — minimal dependency-free HTTP/1.1 server.
  *
- * Implements the `server-http-core` feature: a thread-pooled TCP server that
- * parses HTTP/1.1 requests and dispatches them to a caller-provided handler.
+ * A thread-pooled TCP server that parses HTTP/1.1 requests and dispatches
+ * them to a caller-provided handler.
  * Uses only libc + libpthread (no external HTTP library), matching the
  * project's dependency-free convention.
  *

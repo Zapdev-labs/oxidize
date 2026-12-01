@@ -58,7 +58,6 @@ OcError oc_offload_forward(OcOffloadPipeline *pipe, uint32_t token,
 /* Reset the pipeline position. */
 void oc_offload_reset(OcOffloadPipeline *pipe);
 
-/* Free the offload pipeline. */
 void oc_offload_free(OcOffloadPipeline *pipe);
 
 /* Check if CUDA is available for offloading. */
@@ -144,7 +143,6 @@ OcError oc_plan_multi_gpu_offload(const OcPlanTensorInfo *tensors,
                                    const OcMultiGpuConfig *config,
                                    OcMultiGpuOffloadPlan *out);
 
-/* Free a multi-GPU plan. */
 void oc_multi_gpu_plan_free(OcMultiGpuOffloadPlan *plan);
 
 /* Check if a layer offload plan has GPU tensors. */

@@ -15,8 +15,6 @@
  * symbols still link (the dispatcher never selects them off-x86). */
 #if defined(__x86_64__) || defined(__i386__)
 
-
-
 #include <immintrin.h>
 
 __attribute__((target("avx512bw,avx512dq,avx512vl,avx512vnni")))
@@ -30,16 +28,16 @@ static inline int32_t hsum_i32_8_avx512(__m256i v)
     return _mm_cvtsi128_si32(s);
 }
 
-/* Vectorized replacement for the per-(block, activation) scalar loop that
- * folds the activation's 16 block sums against the row's per-group scales.
+/* Folds the activation's 16 block sums against the row's per-group scales
+ * for one (block, activation) pair.
  *
- * That loop was the real cost of these kernels: 16 scalar iterations of
- * load / sign-extend / multiply / add against just FOUR vpdpbusd of actual
- * work per block, so the epilogue outweighed the dot by an order of
- * magnitude. vpmaddwd does the same reduction in one instruction — and
- * because the whole term is exact int32 arithmetic, reassociating it cannot
- * change the result, so the float accumulation below stays bit-identical to
- * the scalar reference.
+ * As a scalar loop this would be the real cost of these kernels: 16
+ * iterations of load / sign-extend / multiply / add against just FOUR
+ * vpdpbusd of actual work per block, so the epilogue would outweigh the dot
+ * by an order of magnitude. vpmaddwd does the same reduction in one
+ * instruction — and because the whole term is exact int32 arithmetic,
+ * reassociating it cannot change the result, so the float accumulation
+ * below stays bit-identical to the scalar reference.
  *
  * `w16` holds the 16 per-group weights already widened to int16, laid out to
  * match the bsums: for the 16-group types (Q6_K, Q3_K, Q2_K) that is one
@@ -51,11 +49,6 @@ static inline int32_t fold_bsums(__m256i w16, const uint8_t *bsums)
     const __m256i bs = _mm256_loadu_si256((const __m256i *)bsums);
     return hsum_i32_8_avx512(_mm256_madd_epi16(w16, bs));
 }
-
-
-
-
-
 
 /* ─── Helper: horizontal sum of __m512i (16 int32 lanes) ──────────────── */
 
@@ -98,26 +91,6 @@ __attribute__((target("avx512bw,avx512dq,avx512vl,avx512vnni")))
 float oc_oxk_dot_q8_0_q8_0_avx512_vnni(const uint8_t *row, size_t blocks,
                                         const uint8_t *q8)
 {
-    int32_t isum = 0;
-    (void)isum; /* VNNI dot products computed in second loop for scaling. */
-    for (size_t b = 0; b < blocks; b++) {
-        const uint8_t *wb = row + b * OC_OXK_BLOCK_Q8_0_SIZE;
-        const uint8_t *qb = q8  + b * OC_OXK_BLOCK_Q8_0_SIZE;
-
-        /* Load f16 scales. */
-        float dw = oc_oxk_f16_le_to_f32(wb);
-        float dq = oc_oxk_f16_le_to_f32(qb);
-
-        /* VNNI dot product of 32 signed int8 values. */
-        int32_t dot = vnni_dot_s8x32((const int8_t *)(wb + 2),
-                                     (const int8_t *)(qb + 2));
-        isum += dot;
-
-        /* Scale: f32 multiply matches scalar path. */
-        (void)dw; (void)dq;
-    }
-
-    /* Compute weighted sum. */
     float result = 0.0f;
     for (size_t b = 0; b < blocks; b++) {
         const uint8_t *wb = row + b * OC_OXK_BLOCK_Q8_0_SIZE;
@@ -149,7 +122,7 @@ float oc_oxk_dot_q4_1_q8_0_avx512_bw(const uint8_t *row, size_t blocks,
     return oc_oxk_dot_q4_1_q8_0_scalar(row, blocks, q8);
 }
 
-/* ─── Matvec variants (forward to scalar for now) ─────────────────────── */
+/* ─── Matvec variants (forward to scalar) ─────────────────────────────── */
 
 __attribute__((target("avx512bw,avx512dq,avx512vl,avx512vnni")))
 void oc_oxk_matvec_q8_0_f32_avx512_vnni(const uint8_t *w, size_t n_rows,
@@ -360,10 +333,11 @@ void oc_oxk_dot_q6_k_prepped_multi_avx512(const void *prep, size_t blocks,
 /* Single-activation VNNI form of the bodies above.
  *
  * Decode has exactly one activation per matmul, so it never reaches the
- * 4-wide loop and used to drop to the scalar prepared dot — 256 scalar
- * multiply-adds per block against four vpdpbusd. Sharing the same prepared
- * layout means decode and prefill still agree bit-for-bit on the integer
- * terms; only the float accumulation order (identical here) matters. */
+ * 4-wide loop; without this form it would fall back to the scalar prepared
+ * dot — 256 scalar multiply-adds per block against four vpdpbusd. Sharing
+ * the same prepared layout means decode and prefill agree bit-for-bit on the
+ * integer terms; only the float accumulation order (identical here)
+ * matters. */
 __attribute__((target("avx512bw,avx512dq,avx512vl,avx512vnni")))
 static inline float dot_q3q6_prepped_one(const void *prep, size_t blocks,
                                          const uint8_t *act, int32_t offset)

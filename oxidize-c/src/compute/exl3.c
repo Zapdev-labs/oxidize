@@ -245,7 +245,7 @@ static void blocks_prepped(const OcExl3Matrix *m, const float *x, size_t batch,
     float *acc = acc_ext ? acc_ext
                          : oc_parallel_scratch(tid, batch * 128 * sizeof(float));
     if (acc == NULL) {
-        /* Scratch failure: keep the old stack-buffered chunking. */
+        /* Scratch failure: fall back to stack-buffered chunking. */
         for (size_t block = begin; block < end; ++block) {
             float acc4[ROWS][128] = {{0}}, tile[256];
             for (size_t base = 0; base < batch; base += ROWS) {
@@ -327,9 +327,8 @@ static void product(size_t begin, size_t end, size_t tid, void *arg)
 {
     Job *j = arg;
     /* Whole batch in one sweep: packed tiles are decoded exactly once each
-     * and reused across every batch row, instead of once per ROWS-row chunk.
-     * Per-output accumulation order (kt ascending, then k, then n) is
-     * unchanged, so results stay bit-identical to the serial reference. */
+     * and reused across every batch row. Per-output accumulation order (kt
+     * ascending, then k, then n) matches the serial reference bit for bit. */
     blocks_prepped(j->m, j->x, j->rows, j->out, j->stride, j->row0,
                    begin, end, j->table, tid, NULL);
 }

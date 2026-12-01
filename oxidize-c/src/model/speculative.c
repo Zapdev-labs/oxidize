@@ -194,7 +194,6 @@ OcError oc_speculative_generate(
     uint64_t seed = cfg->seed ? cfg->seed : 0x9E3779B97F4A7C15ULL;
 
     /* Logits scratch: [K+1] arrays of vocab_size for target, [K] for draft.
-     * We use a flat allocation and set up pointer arrays.
      * target_ptrs[0] is the "seed" logits (from prefill or previous step's
      * last replay). target_ptrs[1..K] are from forwarding draft tokens.
      * draft_ptrs[0..K-1] are from draft generation. */
@@ -360,7 +359,6 @@ OcError oc_speculative_generate(
                 if (*out_len >= out_cap ||
                     (cfg->max_new_tokens > 0 && *out_len >= cfg->max_new_tokens))
                     goto cleanup;
-                /* Forward through both models. */
                 status = oc_llama_forward(target_sess, fb, target_ptrs[0]);
                 if (status != OC_OK) goto cleanup;
                 status = oc_llama_forward(draft_sess, fb, draft_ptrs[0]);

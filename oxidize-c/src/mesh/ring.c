@@ -12,7 +12,6 @@ OcError oc_ring_init(OcRing *ring, uint64_t self_id)
     memset(ring, 0, sizeof(*ring));
     ring->self_idx = 0;
     ring->ring_id = self_id;
-    /* Add self as first node. */
     ring->nodes[0].id = self_id;
     ring->nodes[0].active = true;
     ring->n_nodes = 1;
@@ -24,7 +23,6 @@ OcError oc_ring_add_node(OcRing *ring, uint64_t id, const char *addr, uint16_t p
     if (!ring || !addr) return OC_ERR_INVALID_ARG;
     if (ring->n_nodes >= OC_RING_MAX_NODES) return OC_ERR_OOM;
 
-    /* Check for duplicate. */
     for (uint32_t i = 0; i < ring->n_nodes; i++) {
         if (ring->nodes[i].id == id) return OC_OK;
     }
@@ -46,13 +44,10 @@ OcError oc_ring_remove_node(OcRing *ring, uint64_t id)
     if (!ring) return OC_ERR_INVALID_ARG;
     for (uint32_t i = 0; i < ring->n_nodes; i++) {
         if (ring->nodes[i].id == id) {
-            /* Don't remove self. */
             if (i == ring->self_idx) return OC_ERR_INVALID_ARG;
-            /* Shift remaining nodes. */
             for (uint32_t j = i; j < ring->n_nodes - 1; j++)
                 ring->nodes[j] = ring->nodes[j + 1];
             ring->n_nodes--;
-            /* Adjust self_idx if needed. */
             if (i < ring->self_idx) ring->self_idx--;
             return OC_OK;
         }
@@ -109,7 +104,7 @@ OcError oc_ring_stats(const OcRing *ring, OcRingStats *out_stats)
 
 OcError oc_ring_barrier(OcRing *ring)
 {
-    /* In a real implementation, this would sync across all nodes via TCP. */
+    /* Local no-op: the ring has no transport to synchronize over. */
     if (!ring) return OC_ERR_INVALID_ARG;
     return OC_OK;
 }

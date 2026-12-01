@@ -84,7 +84,6 @@ void oc_rope_yarn_find_correction_range(int *lo, int *hi,
     }
     /* lo = floor(corr_dim(beta_fast)), hi = ceil(corr_dim(beta_slow)) */
     OcRopeScalingConfig tmp = *cfg;
-    tmp.beta_fast = cfg->beta_fast;  /* beta_fast=32 → low-freq dim */
     *lo = oc_rope_yarn_find_correction_dim(0, cfg);
     tmp.beta_fast = cfg->beta_slow;  /* beta_slow=1 → high-freq dim */
     *hi = oc_rope_yarn_find_correction_dim(0, &tmp);
@@ -156,32 +155,13 @@ float oc_rope_apply_yarn(float freq, uint32_t pos,
                          const OcRopeScalingConfig *cfg, uint32_t dim)
 {
     if (!cfg) return freq * (float)pos;
-    /* YaRN: blend between extrapolated (high-freq) and interpolated (low-freq)
-     * position scaling using a linear ramp. */
+    (void)dim;
     float freq_scale = 1.0f / cfg->scale_factor;
-    float mscale = oc_rope_yarn_mscale(cfg->scale_factor);
 
-    /* Compute correction range. */
-    int corr_lo, corr_hi;
-    /* cfg already carries beta_fast, so the low end needs no copy. */
-    corr_lo = oc_rope_yarn_find_correction_dim((int)dim, cfg);
-    OcRopeScalingConfig tmp_slow = *cfg;
-    tmp_slow.beta_fast = cfg->beta_slow;
-    corr_hi = oc_rope_yarn_find_correction_dim((int)dim, &tmp_slow);
-    if (corr_lo > corr_hi) { int t = corr_lo; corr_lo = corr_hi; corr_hi = t; }
-    if (corr_lo < 0) corr_lo = 0;
-    if (corr_hi > (int)dim - 1) corr_hi = (int)dim - 1;
-
-    (void)freq;  /* freq is handled by caller via dim index */
-
-    /* This function returns the effective angle for this freq at this pos.
-     * But the actual per-dimension logic is in oc_rope_apply. This helper
-     * returns the extrapolated angle (no interpolation) as a fallback. */
+    /* The per-dimension ramp and mscale live in oc_rope_apply; this helper
+     * returns the fully interpolated angle for this freq at this pos. */
     float theta_extrap = freq * (float)pos;
     float theta_interp = theta_extrap * freq_scale;
-    (void)mscale;
-    (void)corr_lo;
-    (void)corr_hi;
     return theta_interp;
 }
 

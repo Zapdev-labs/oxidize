@@ -15,10 +15,6 @@
 
 static void shard_set_name(OcShardInfo *info, const char *name)
 {
-    if (!name) {
-        info->tensor_name[0] = '\0';
-        return;
-    }
     size_t len = strlen(name);
     if (len >= OC_SHARD_NAME_LEN) len = OC_SHARD_NAME_LEN - 1;
     memcpy(info->tensor_name, name, len);

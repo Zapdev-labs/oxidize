@@ -197,7 +197,7 @@ uint32_t oc_mirostat_v2_sample(const float *logits, size_t vocab_size,
     float m = (mu != NULL) ? *mu : 10.0f;
     if (!(m > 0.0f)) m = 2.0f * tau;           /* init if caller passed 0    */
 
-    /* Step 1: softmax over the full vocabulary (max-subtraction, stable).
+    /* Softmax over the full vocabulary (max-subtraction, stable).
      * We need the per-token probability of the sampled token, so compute the
      * full normalized distribution. */
     float mx = logits[0];
@@ -264,7 +264,7 @@ uint32_t oc_mirostat_v2_sample(const float *logits, size_t vocab_size,
     uint32_t chosen = sample_categorical(idx, selected_probs, keep, &rng);
     if (rng_state != NULL) *rng_state = rng;
 
-    /* Step 3: observed surprise of the sampled token. */
+    /* Observed surprise of the sampled token. */
     float p_chosen = expf(logits[chosen] - mx) * inv;
     if (!(p_chosen > 0.0f)) p_chosen = 1e-38f;   /* avoid -inf on degenerate */
     float surprise = -log2f(p_chosen);
@@ -274,13 +274,12 @@ uint32_t oc_mirostat_v2_sample(const float *logits, size_t vocab_size,
     free(selected_probs);
     free(probs);
 
-    /* Step 4 & 5: update + clamp the running surprise estimate. */
+    /* Update + clamp the running surprise estimate. */
     m = m - eta * (surprise - tau);
     if (m < 0.0f) m = 0.0f;
     if (m > 2.0f * tau) m = 2.0f * tau;
     if (mu != NULL) *mu = m;
 
-    /* Step 6: return the sampled token. */
     return (uint32_t)chosen;
 }
 
@@ -398,11 +397,8 @@ uint32_t oc_sample(const float *logits_in, size_t vocab_size,
             result = oc_argmax(logits, vocab_size);
         }
     } else if (cfg->type == OC_SAMPLER_MIROSTAT_V2) {
-        /* Mirostat v2 is inherently stateful across calls (mu is the running
-         * surprise estimate). oc_sample is single-shot and takes a const
-         * config, so we run one step using cfg->mu as the starting estimate
-         * and discard the update. For stateful multi-step decoding, call
-         * oc_mirostat_v2_sample directly and persist mu between calls. */
+        /* Mirostat v2 is stateful across calls: mu is the running surprise
+         * estimate, and the update is written back to cfg->mu. */
         if (!(cfg->mu > 0.0f)) cfg->mu = 2.0f * cfg->tau;
         result = oc_mirostat_v2_sample(logits, vocab_size, cfg, &cfg->mu, &rng);
     } else if (cfg->type == OC_SAMPLER_MIN_P) {
@@ -468,10 +464,7 @@ uint32_t oc_sample(const float *logits_in, size_t vocab_size,
                 logits[i] = fabsf(surprise - (float)entropy);
             }
             /* Sort ascending by score (lowest deviation = most typical). */
-            /* Simple insertion sort for small vocab; use argsort for large. */
             for (size_t i = 0; i < vocab_size; i++) idx[i] = i;
-            /* Partial sort: find the cumulative probability threshold. */
-            /* Bubble sort (vocab is small enough in practice). */
             for (size_t i = 0; i < vocab_size - 1; i++) {
                 for (size_t j = i + 1; j < vocab_size; j++) {
                     if (logits[idx[j]] < logits[idx[i]]) {
@@ -711,7 +704,7 @@ typedef struct {
 
 static void beam_free(OcBeam *b)
 {
-    if (b->tokens) free(b->tokens);
+    free(b->tokens);
     b->tokens = NULL;
     b->n_tokens = 0;
 }
@@ -751,7 +744,7 @@ OcError oc_beam_search(float * const *logits_per_step, size_t n_steps,
     float *probs = malloc(vocab_size * sizeof(float));
     if (!probs) { free(beams); return OC_ERR_OOM; }
 
-    /* Maximum candidates: n_active_beams * vocab_size. */
+    /* Maximum candidates: beam_width * vocab_size. */
     size_t max_candidates = beam_width * vocab_size;
     OcBeam *candidates = malloc(max_candidates * sizeof(OcBeam));
     if (!candidates) { free(probs); free(beams); return OC_ERR_OOM; }
@@ -874,7 +867,7 @@ cleanup:
 void oc_beam_search_result_free(OcBeamSearchResult *result)
 {
     if (!result) return;
-    if (result->tokens) free(result->tokens);
+    free(result->tokens);
     result->tokens = NULL;
     result->n_tokens = 0;
     result->score = 0.0f;

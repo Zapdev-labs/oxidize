@@ -1,10 +1,9 @@
 /*
  * realtime.h — OpenAI Realtime API over WebSocket.
  *
- * Implements the `server-realtime` feature on top of server-websocket. A
- * realtime session is a bidirectional WebSocket connection that streams
- * model output as a sequence of typed events (text deltas, speech
- * markers, errors). Incoming client messages are JSON-encoded commands:
+ * A realtime session is a bidirectional WebSocket connection that streams
+ * model output as a sequence of typed events (text deltas, speech markers,
+ * errors). Incoming client messages are JSON-encoded commands:
  *   {"type":"input_text_delta","delta":"..."}
  *   {"type":"session.update","session":{"temperature":0.7,...}}
  *   {"type":"input_audio_buffer.append","audio":"base64..."}

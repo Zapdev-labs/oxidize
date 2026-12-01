@@ -102,7 +102,7 @@ OcError oc_web_worker_send_error(OcWebWorker *ww, uint64_t request_id,
 OcError oc_web_worker_cancel(OcWebWorker *ww, uint64_t request_id)
 {
     if (!ww) return OC_ERR_INVALID_ARG;
-    /* Mark as not busy - in a real implementation would cancel the operation. */
+    /* Clears the busy flag only: no in-flight operation is interrupted. */
     (void)request_id;
     ww->busy = false;
     return OC_OK;

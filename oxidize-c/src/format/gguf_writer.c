@@ -4,7 +4,7 @@
  * See gguf_writer.h for the public API and on-disk layout.
  *
  * All multi-byte integers are written in little-endian byte order, matching
- * the GGUF spec (and the host is assumed LE, consistent with the parser).
+ * the GGUF spec.
  *
  * Tensor data layout: all tensor info entries are written first (streamed
  * during add_tensor), then at finalize() the data section is aligned to a

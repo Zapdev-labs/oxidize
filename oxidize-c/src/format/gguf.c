@@ -19,7 +19,7 @@
  * Allocation strategy: a single OcArena owns every parser-lifetime allocation
  * (KV keys, string values, array buffers, tensor names). oc_gguf_free()
  * releases the arena in one shot. The metadata/tensors arrays themselves are
- * also arena-allocated for simplicity (single free, no per-entry tracking).
+ * also arena-allocated (single free, no per-entry tracking).
  */
 #include "oxidize/gguf.h"
 
@@ -55,7 +55,6 @@ static void reader_init(ByteReader *r, const uint8_t *bytes, size_t len)
     r->cursor = 0;
 }
 
-/* Returns the current cursor position. */
 static size_t reader_pos(const ByteReader *r) { return r->cursor; }
 
 /* Bounds-checked "read exactly n bytes". Returns a pointer into the buffer
@@ -206,8 +205,6 @@ static OcError read_array(ByteReader *r, OcArena *arena,
     if (len64 > r->len) return OC_ERR_FORMAT;   /* hard upper bound */
     size_t len = (size_t)len64;
 
-    /* Allocate the values array from the arena. Each entry is a
-     * OcGgufMetadataValue (fixed size). */
     OcGgufMetadataValue *values = (OcGgufMetadataValue *)oc_arena_alloc(
         arena, (len ? len : 1) * sizeof(OcGgufMetadataValue), 16);
     if (!values) return OC_ERR_OOM;
@@ -526,9 +523,6 @@ OcError oc_gguf_open(const char *path, OcGgufFile *out)
     e = oc_gguf_parse(buf, len, out);
     if (e != OC_OK) {
         free(buf);
-        /* Ensure no dangling arena. oc_gguf_parse failed before populating
-         * out->arena on its error paths (it frees the arena itself). */
-        memset(out, 0, sizeof(*out));
         return e;
     }
 
@@ -1012,11 +1006,9 @@ OcError oc_gguf_map_open_flags(const char *path, unsigned flags,
         }
 
         if (all_exist && total >= 2) {
-            /* Allocate shards array. */
             OcGgufShard *shards = (OcGgufShard *)calloc((size_t)total, sizeof(OcGgufShard));
             if (!shards) { free(base_path); return OC_ERR_OOM; }
 
-            /* Open each shard. */
             for (uint64_t i = 0; i < total; i++) {
                 char *shard_path = build_shard_path(dir, base, i + 1, total);
                 if (!shard_path) {
@@ -1049,13 +1041,11 @@ OcError oc_gguf_map_open_flags(const char *path, unsigned flags,
                 return OC_ERR_OOM;
             }
 
-            /* Total tensor count. */
             uint64_t total_tensors = 0;
             for (uint64_t i = 0; i < total; i++) {
                 total_tensors += shards[i].parsed.tensor_count;
             }
 
-            /* Allocate the merged tensor table in the unified arena. */
             OcGgufTensorInfo *merged = NULL;
             if (total_tensors > 0) {
                 merged = (OcGgufTensorInfo *)oc_arena_alloc(unified_arena,
@@ -1075,9 +1065,7 @@ OcError oc_gguf_map_open_flags(const char *path, unsigned flags,
              *
              * Invariant: if total_tensors == 0 then every shard's
              * tensor_count == 0, so the inner loop body never executes and
-             * `merged` (which would be NULL) is never dereferenced. The
-             * clang-analyzer can't prove this invariant, so we add an
-             * explicit assert to document it. */
+             * `merged` (which would be NULL) is never dereferenced. */
             uint64_t out_idx = 0;
             for (uint64_t s = 0; s < total; s++) {
                 OcGgufFile *src = &shards[s].parsed;
@@ -1085,7 +1073,6 @@ OcError oc_gguf_map_open_flags(const char *path, unsigned flags,
                     /* total_tensors > 0 here (invariant above), so merged != NULL. */
                     OcGgufTensorInfo *dst = &merged[out_idx++];
                     const OcGgufTensorInfo *src_t = &src->tensors[i];
-                    /* Deep-copy the name into the unified arena. */
                     dst->name = oc_arena_dup(unified_arena, src_t->name ? src_t->name : "");
                     if (!dst->name) goto oom_split;
                     dst->n_dims           = src_t->n_dims;
@@ -1144,8 +1131,8 @@ OcError oc_gguf_map_open_flags(const char *path, unsigned flags,
                         dv->v.str.len = sv->v.str.len;
                         break;
                     case OC_GGUF_MT_ARRAY: {
-                        /* Copy element values recursively (simple: just copy
-                         * the union; for STRING elements we deep-copy). */
+                        /* Copy each element's union by value; STRING
+                         * elements are deep-copied. */
                         size_t alen = sv->v.arr.len;
                         dv->v.arr.elem_type = sv->v.arr.elem_type;
                         dv->v.arr.len       = alen;

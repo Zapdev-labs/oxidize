@@ -7,7 +7,7 @@
  *
  * TLS note: HuggingFace's production API is HTTPS-only. This client
  * speaks plain HTTP/1.1 over TCP — point api_base at an HTTPS-terminating
- * proxy or local mirror for production use, or compile with a TLS shim.
+ * proxy or local mirror for production use.
  *
  * Rate limiting: oc_hf_download() holds a process-global mutex for the
  * duration of the transfer (max 1 concurrent download per process).
@@ -50,8 +50,6 @@ static pthread_mutex_t g_hf_dl_mutex = PTHREAD_MUTEX_INITIALIZER;
 
 static void oc_copy_str(char *dst, size_t cap, const char *src)
 {
-    if (!dst || cap == 0) return;
-    if (!src) { dst[0] = '\0'; return; }
     size_t n = strlen(src);
     if (n >= cap) n = cap - 1;
     memcpy(dst, src, n);
@@ -65,13 +63,9 @@ static int oc_ci(int c) { return tolower((unsigned char)c); }
 static bool oc_ci_ends_with_prefix(const char *line, size_t line_len,
                                    const char *prefix_lower);
 
-/* Local case-insensitive strcmp (avoids a hard dependency on util/string.c
- * when this TU is compiled standalone for the header-only test build). */
+/* Local case-insensitive strcmp. */
 static int hf_ci_strcmp(const char *a, const char *b)
 {
-    if (!a && !b) return 0;
-    if (!a) return -1;
-    if (!b) return 1;
     while (*a && *b) {
         int ca = oc_ci(*a), cb = oc_ci(*b);
         if (ca != cb) return ca - cb;
@@ -170,7 +164,6 @@ bool oc_hf_parse_quant_type(const char *filename, char *out, size_t cap)
      * followed by a digit. We walk backwards while the char is [A-Z0-9_]
      * (excluding '-' since that separates the tag from the model name). */
     char buf[OC_HF_MAX_QUANT_TYPE];
-    /* Walk from end of basename backward while alnum or '_'. */
     size_t i = len;
     while (i > 0) {
         char c = base[i - 1];
@@ -184,7 +177,6 @@ bool oc_hf_parse_quant_type(const char *filename, char *out, size_t cap)
      * plausible quant prefix. */
     size_t tok_len = len - i;
     if (tok_len == 0 || tok_len >= sizeof(buf)) {
-        /* Fall back: take the whole basename stripped of non-tag chars. */
         return false;
     }
     memcpy(buf, base + i, tok_len);
@@ -312,7 +304,6 @@ OcError oc_hf_cache_path(const OcHfConfig *cfg,
 static size_t oc_hf_extract_rfilenames(const char *json, size_t json_len,
                                        char **out, size_t max_out)
 {
-    if (!json || !out || max_out == 0) return 0;
     size_t found = 0;
     const char *needle = "\"rfilename\"";
     size_t nlen = strlen(needle);
@@ -348,7 +339,7 @@ static size_t oc_hf_extract_rfilenames(const char *json, size_t json_len,
         size_t vlen = (size_t)(vq - vstart);
         char *s = (char *)malloc(vlen + 1);
         if (!s) break;
-        /* Unescape minimally (only \" and \\). */
+        /* Unescape minimally (\", \\, \n, \t). */
         size_t w = 0;
         for (size_t i = 0; i < vlen; i++) {
             char c = vstart[i];
@@ -431,7 +422,6 @@ static OcError parse_url(const char *url,
 
 static OcError oc_hf_connect(const char *host, uint16_t port, OcHfConn *out)
 {
-    if (!host || !out) return OC_ERR_INVALID_ARG;
     out->fd = -1;
 
     /* Try numeric IP first (fast path). */
@@ -479,7 +469,6 @@ static OcError oc_hf_connect(const char *host, uint16_t port, OcHfConn *out)
     return OC_OK;
 }
 
-/* Send all bytes. */
 static OcError send_all(int fd, const void *buf, size_t n)
 {
     const char *p = (const char *)buf;
@@ -501,7 +490,6 @@ static OcError send_all(int fd, const void *buf, size_t n)
 static OcError recv_all(int fd, char **out_buf, size_t *out_len,
                         size_t max_bytes)
 {
-    if (!out_buf || !out_len) return OC_ERR_INVALID_ARG;
     *out_buf = NULL;
     *out_len = 0;
     size_t cap = OC_HF_RECV_BUF;
@@ -653,7 +641,6 @@ static OcError http_get_body(const char *url, const char *bearer_token,
                              uint64_t resume_from,
                              char **out_body, size_t *out_body_len)
 {
-    if (!url || !out_body || !out_body_len) return OC_ERR_INVALID_ARG;
     *out_body = NULL;
     *out_body_len = 0;
 
@@ -915,7 +902,6 @@ static OcError http_download_stream(const char *url, const char *bearer,
                                     OcSha256 *sha, uint64_t *out_total,
                                     OcHfProgressCb cb, void *user)
 {
-    if (!url || !out) return OC_ERR_INVALID_ARG;
     if (out_total) *out_total = 0;
 
     char host[256];
@@ -984,7 +970,6 @@ static OcError http_download_stream(const char *url, const char *bearer,
         const char *sp = strchr(hdr, ' ');
         if (sp) status = atoi(sp + 1);
     }
-    bool resumed = (status == 206);
     if (status != 200 && status != 206) {
         close(conn.fd);
         oc_log_warn("hf: HTTP %d for %s", status, url);
@@ -1066,7 +1051,6 @@ static OcError http_download_stream(const char *url, const char *bearer,
         }
     }
     close(conn.fd);
-    (void)resumed;
     return OC_OK;
 }
 

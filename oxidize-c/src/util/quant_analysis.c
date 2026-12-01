@@ -95,8 +95,6 @@ OcError oc_quant_analyze(const float *f32_data, const uint8_t *quant_data,
 
     /* Size comparison. */
     out->original_bytes = n * sizeof(float);
-    OcQuantBlockLayout bl = oc_quant_block_size(qtype);
-    (void)bl; /* block layout used for quantized_size computation */
     out->quantized_bytes = oc_quantized_size(qtype, n);
     if (out->quantized_bytes > 0)
         out->compression_ratio = (double)out->original_bytes / (double)out->quantized_bytes;
@@ -290,7 +288,6 @@ OcError oc_quant_recommend(uint64_t model_params, uint64_t available_ram,
     double q2_k_size_gb = (double)model_params * 2.5625 / 8.0 / 1e9;
     double ram_gb = (double)available_ram / 1e9;
 
-    /* KV cache overhead: ~0.5-2GB depending on context. */
     double kv_overhead = f16_size_gb * 0.1; /* ~10% of model size */
 
     switch (goal) {

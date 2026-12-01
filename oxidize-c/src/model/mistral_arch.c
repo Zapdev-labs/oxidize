@@ -46,7 +46,6 @@ OcError oc_mistral_model_init(OcMistralModel *model, const OcMistralConfig *cfg)
     model->layers = calloc(model->config.n_layers, sizeof(OcMistralLayer));
     if (!model->layers) return OC_ERR_OOM;
 
-    /* Allocate and zero the global tensors. */
     size_t tok_emb_size = (size_t)model->config.vocab_size *
                           (size_t)model->config.hidden_dim;
     model->tok_emb = calloc(tok_emb_size, sizeof(float));
@@ -97,7 +96,7 @@ OcError oc_mistral_forward(OcMistralModel *model, uint32_t token, float *logits)
     size_t vocab = cfg->vocab_size;
     float eps = 1e-5f;
 
-    /* 1. Token embedding lookup. */
+    /* Token embedding lookup. */
     float *hidden = malloc(h * sizeof(float));
     if (!hidden) return OC_ERR_OOM;
     size_t tok_idx = (size_t)token;
@@ -107,7 +106,7 @@ OcError oc_mistral_forward(OcMistralModel *model, uint32_t token, float *logits)
     else
         memset(hidden, 0, h * sizeof(float));
 
-    /* Session-scoped KV cache (stored on the model, not static globals). */
+    /* Session-scoped KV cache, stored on the model. */
     if (model->kv_cache_cap == 0) {
         model->kv_cache_cap = 256;
         size_t kv_bytes = model->kv_cache_cap * kv_len * sizeof(float);
@@ -130,7 +129,6 @@ OcError oc_mistral_forward(OcMistralModel *model, uint32_t token, float *logits)
         model->kv_seq_len = 0;
     }
 
-    /* Process each layer. */
     for (uint32_t li = 0; li < cfg->n_layers; li++) {
         OcMistralLayer *layer = &model->layers[li];
 
@@ -215,7 +213,6 @@ OcError oc_mistral_forward(OcMistralModel *model, uint32_t token, float *logits)
             if (cfg->sliding_window > 0 && model->kv_seq_len > cfg->sliding_window)
                 window_start = model->kv_seq_len - cfg->sliding_window;
 
-            /* Use flash attention with offset. */
             size_t attend_len = model->kv_seq_len - window_start;
             const float *k_ptr = model->kv_cache_k[li] + window_start * kv_len;
             const float *v_ptr = model->kv_cache_v[li] + window_start * kv_len;
