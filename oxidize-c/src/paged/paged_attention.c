@@ -747,6 +747,7 @@ void oc_paged_attention_head(
     const float *kv_cache,
     const OcBlockId *block_table,
     size_t n_blocks,
+    size_t n_pool_blocks,
     const float *q,
     uint32_t kv_head,
     uint32_t n_kv_heads,
@@ -806,8 +807,8 @@ void oc_paged_attention_head(
         sum_exp += weight;
 
         /* V pointer: V follows K in the same flat buffer.
-         * total_k = n_blocks * block_stride (size of all K data). */
-        size_t total_k = n_blocks * block_stride;
+         * total_k = n_pool_blocks * block_stride (size of all K data). */
+        size_t total_k = n_pool_blocks * block_stride;
         const float *v = kv_cache + total_k
                        + (size_t)phys * block_stride
                        + (size_t)slot * slot_stride

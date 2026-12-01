@@ -806,7 +806,7 @@ extern "C" bool oc_cuda_fast_supported(const OcCudaContext *ctx)
 
 extern "C" OcError oc_cuda_fast_wait(OcCudaContext *ctx)
 {
-    if (!ctx || !ctx->fast_stream) return OC_ERR_BACKEND;
+    if (!ctx || !ctx->fast_stream) return OC_ERR_INVALID_ARG;
     return cudaStreamSynchronize(fast_stream(ctx)) == cudaSuccess
          ? OC_OK : OC_ERR_BACKEND;
 }

@@ -83,6 +83,9 @@ void oc_openai_handler(const OcHttpRequest *req,
                        size_t *out_body_len,
                        void *user_data);
 
+/* Configure a zeroed `srv` for oc_openai_handler before
+ * oc_http_server_start_configured: the streaming authorizer, CORS headers,
+ * and the OpenAI Realtime WebSocket endpoint at /v1/realtime. */
 void oc_openai_attach_http(OcHttpServer *srv, OcOpenaiState *st);
 
 bool oc_openai_stream_authorize(const OcHttpRequest *req, int *out_status,

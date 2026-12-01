@@ -66,6 +66,40 @@ Test(tpl, render_llama2)
     cr_assert(strstr(out, "hello") != NULL);
 }
 
+Test(tpl, render_llama2_dropped_system_block)
+{
+    OcChatTemplate tpl;
+    oc_chat_tpl_init(&tpl, OC_TPL_LLAMA2);
+    OcChatMessage msgs[2];
+    size_t n = 0;
+    oc_chat_tpl_add_message(msgs, &n, OC_ROLE_SYSTEM, "you are helpful");
+    oc_chat_tpl_add_message(msgs, &n, OC_ROLE_USER, "hello");
+    /* The 41-byte system block does not fit in 32 bytes; the user turn does. */
+    char out[32];
+    cr_assert_eq(oc_chat_tpl_render(&tpl, msgs, n, out, sizeof(out)), OC_OK);
+    cr_assert_str_eq(out, "[INST] hello [/INST]");
+}
+
+/* An assistant turn between the system block and the user turn closes the
+ * system block's "[INST]" opening; the user turn opens its own [INST] and
+ * the assistant's "</s>" stays intact. */
+Test(tpl, render_llama2_system_assistant_user_keeps_eos)
+{
+    OcChatTemplate tpl;
+    oc_chat_tpl_init(&tpl, OC_TPL_LLAMA2);
+    OcChatMessage msgs[3];
+    size_t n = 0;
+    oc_chat_tpl_add_message(msgs, &n, OC_ROLE_SYSTEM, "S");
+    oc_chat_tpl_add_message(msgs, &n, OC_ROLE_ASSISTANT, "A");
+    oc_chat_tpl_add_message(msgs, &n, OC_ROLE_USER, "U");
+    char out[256];
+    cr_assert_eq(oc_chat_tpl_render(&tpl, msgs, n, out, sizeof(out)), OC_OK);
+    cr_assert_str_eq(out,
+                     "[INST] <<SYS>>\nS\n<</SYS>>\n\n"
+                     " A</s>"
+                     "[INST] U [/INST]");
+}
+
 Test(tpl, render_mistral)
 {
     OcChatTemplate tpl;

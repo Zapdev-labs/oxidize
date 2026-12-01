@@ -27,16 +27,13 @@ OcError oc_eagle_state_init(OcEagleState *state, const OcEagleConfig *cfg)
     if (cfg) state->config = *cfg;
     else oc_eagle_config_init(&state->config);
 
-    uint32_t max = state->config.max_draft_tokens;
-    if (max == 0) max = OC_EAGLE_MAX_DRAFT;
-
-    state->draft_tokens = malloc(max * sizeof(uint32_t));
-    state->draft_probs = malloc(max * sizeof(float));
+    /* dynamic_draft can raise max_draft_tokens up to OC_EAGLE_MAX_DRAFT,
+     * which is also the most oc_eagle_generate_draft ever writes. */
+    state->draft_tokens = malloc(OC_EAGLE_MAX_DRAFT * sizeof(uint32_t));
+    state->draft_probs = malloc(OC_EAGLE_MAX_DRAFT * sizeof(float));
     state->hidden_states = calloc(state->config.hidden_dim, sizeof(float));
     if (!state->draft_tokens || !state->draft_probs || !state->hidden_states) {
-        free(state->draft_tokens);
-        free(state->draft_probs);
-        free(state->hidden_states);
+        oc_eagle_state_free(state);
         return OC_ERR_OOM;
     }
     state->n_draft = 0;
@@ -91,19 +88,15 @@ OcError oc_eagle_get_draft_probs(const OcEagleState *state,
     return OC_OK;
 }
 
-/* Track acceptance statistics. */
-static uint32_t g_total_draft = 0;
-static uint32_t g_total_accepted = 0;
-
 OcError oc_eagle_update_acceptance(OcEagleState *state, uint32_t n_accepted)
 {
     if (!state) return OC_ERR_INVALID_ARG;
-    g_total_draft += state->n_draft;
-    g_total_accepted += n_accepted;
+    state->total_draft += state->n_draft;
+    state->total_accepted += n_accepted;
 
     /* Dynamic draft: adjust max_draft_tokens based on acceptance rate. */
-    if (state->config.dynamic_draft && g_total_draft > 20) {
-        float rate = (float)g_total_accepted / (float)g_total_draft;
+    if (state->config.dynamic_draft && state->total_draft > 20) {
+        float rate = (float)state->total_accepted / (float)state->total_draft;
         if (rate > 0.8f && state->config.max_draft_tokens < OC_EAGLE_MAX_DRAFT) {
             state->config.max_draft_tokens++;
         } else if (rate < 0.3f && state->config.max_draft_tokens > 1) {
@@ -120,9 +113,8 @@ uint32_t oc_eagle_n_draft(const OcEagleState *state)
 
 float oc_eagle_acceptance_rate(const OcEagleState *state)
 {
-    (void)state;
-    if (g_total_draft == 0) return 0.0f;
-    return (float)g_total_accepted / (float)g_total_draft;
+    if (!state || state->total_draft == 0) return 0.0f;
+    return (float)state->total_accepted / (float)state->total_draft;
 }
 
 void oc_eagle_state_free(OcEagleState *state)
@@ -290,6 +282,7 @@ OcError oc_eagle3_logits_from_hidden(const OcEagle3DraftModel *m,
 
     size_t h = m->config.hidden_size;
     if (hidden_len != h) return OC_ERR_INVALID_ARG;
+    if (logits_len < m->config.draft_vocab_size) return OC_ERR_INVALID_ARG;
 
     /* RMSNorm with output_norm. */
     float *normed = malloc(h * sizeof(float));
@@ -340,6 +333,8 @@ OcError oc_eagle3_forward_decoder(OcEagle3DraftModel *m,
     OcEagle3Config *cfg = &m->config;
     size_t h = cfg->hidden_size;
     if (hidden_len != h) return OC_ERR_INVALID_ARG;
+    if (out_logits && logits_len > 0 && logits_len < cfg->draft_vocab_size)
+        return OC_ERR_INVALID_ARG;
 
     size_t hd = oc_eagle3_config_head_dim(cfg);
     size_t n_heads = cfg->num_attention_heads;
@@ -497,8 +492,9 @@ OcError oc_eagle3_forward_decoder(OcEagle3DraftModel *m,
     memcpy(out_hidden, hidden, h * sizeof(float));
 
     /* Logits. */
+    OcError err = OC_OK;
     if (out_logits && logits_len > 0) {
-        oc_eagle3_logits_from_hidden(m, hidden, h, out_logits, logits_len);
+        err = oc_eagle3_logits_from_hidden(m, hidden, h, out_logits, logits_len);
     }
 
     free(embd); free(embd_norm); free(g_norm); free(concat);
@@ -506,7 +502,7 @@ OcError oc_eagle3_forward_decoder(OcEagle3DraftModel *m,
     free(hidden); free(normed_ffn);
     free(gate_out); free(up_out); free(act); free(mlp_out);
 
-    return OC_OK;
+    return err;
 }
 
 void oc_eagle3_reset_cache(OcEagle3DraftModel *m)
@@ -527,12 +523,10 @@ OcError oc_eagle3_reserve_cache_tokens(OcEagle3DraftModel *m, size_t n_tokens)
         OcEagle3KvCache *c = &m->kv_caches[i];
         if (n_tokens > c->capacity) {
             float *new_k = realloc(c->keys, n_tokens * kv_len * sizeof(float));
-            float *new_v = realloc(c->values, n_tokens * kv_len * sizeof(float));
-            if (!new_k || !new_v) {
-                free(new_k); free(new_v);
-                return OC_ERR_OOM;
-            }
+            if (!new_k) return OC_ERR_OOM;
             c->keys = new_k;
+            float *new_v = realloc(c->values, n_tokens * kv_len * sizeof(float));
+            if (!new_v) return OC_ERR_OOM;
             c->values = new_v;
             c->capacity = n_tokens;
         }

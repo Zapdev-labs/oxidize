@@ -76,6 +76,10 @@ void oc_apply_rope_norm_f32(const float *in, float *out, size_t head_dim,
  * mscale = 1 + 0.1*ln(yarn_factor). The scaling applies at EVERY position, not
  * only past orig_ctx.
  * Falls back to plain RoPE when yarn_factor <= 1 or yarn_orig_ctx == 0. */
+void oc_apply_rope_yarn_f32(const float *in, float *out, size_t head_dim,
+                             size_t rope_len, int64_t position, float theta,
+                             float yarn_factor, uint32_t yarn_orig_ctx);
+
 /* As oc_apply_rope_yarn_f32, but with an explicit cos/sin amplitude.
  * `attn_factor` < 0 selects the standard YaRN mscale (1 + 0.1*ln(factor));
  * deepseek_yarn models pass the value from oc_rope_deepseek_yarn_scales(),
@@ -84,10 +88,6 @@ void oc_apply_rope_yarn_scaled_f32(const float *in, float *out, size_t head_dim,
                                     size_t rope_len, int64_t position,
                                     float theta, float yarn_factor,
                                     uint32_t yarn_orig_ctx, float attn_factor);
-
-void oc_apply_rope_yarn_f32(const float *in, float *out, size_t head_dim,
-                             size_t rope_len, int64_t position, float theta,
-                             float yarn_factor, uint32_t yarn_orig_ctx);
 
 /* Softmax: out[i] = exp(x[i] - max) / sum(exp(x[j] - max)).
  * Numerically stable (subtracts max before exp). Uses f64 accumulator. */

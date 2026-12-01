@@ -35,6 +35,8 @@ typedef struct {
     uint32_t *draft_tokens;
     float *draft_probs;
     uint32_t n_draft;
+    uint32_t total_draft;     /* drafted tokens recorded by update_acceptance */
+    uint32_t total_accepted;
     bool initialized;
 } OcEagleState;
 

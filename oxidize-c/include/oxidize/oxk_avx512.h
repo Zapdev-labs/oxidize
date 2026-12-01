@@ -8,9 +8,9 @@
  * both matvecs declared here forward to the scalar reference.
  *
  * All functions are guarded by `__attribute__((target("avx512bw,avx512dq,
- * avx512vnni")))` so they compile on any CPU but only execute correctly on
- * Cascade Lake+ / Zen4+. Callers MUST check `oc_oxk_caps()->level >=
- * OC_OXK_AVX512 && oc_oxk_caps()->has_vnni` before invoking.
+ * avx512vl,avx512vnni")))` so they compile on any CPU but only execute
+ * correctly on Cascade Lake+ / Zen4+. Callers MUST check `oc_oxk_caps()->level
+ * >= OC_OXK_AVX512 && oc_oxk_caps()->has_vnni` before invoking.
  *
  * Bit-exactness invariants (VAL-OXK-007..011):
  *   - Q8_0×Q8_0 VNNI: VNNI computes int32 sum-of-products exactly; the only
@@ -111,13 +111,15 @@ OC_OXK_AVX512_TARGET
 float oc_oxk_dot_q6_k_q8_k_avx512vnni(const uint8_t *row, size_t blocks,
                                       const uint8_t *q8);
 
-OC_OXK_AVX512_TARGET
 /* Single-activation VNNI dots over the prepared rows — what decode uses,
  * where there is no activation tile to amortize a wider kernel over. */
+OC_OXK_AVX512_TARGET
 float oc_oxk_dot_q2_k_prepped_avx512(const void *prep, size_t blocks,
                                      const uint8_t *act);
+OC_OXK_AVX512_TARGET
 float oc_oxk_dot_q3_k_prepped_avx512(const void *prep, size_t blocks,
                                      const uint8_t *act);
+OC_OXK_AVX512_TARGET
 float oc_oxk_dot_q6_k_prepped_avx512(const void *prep, size_t blocks,
                                      const uint8_t *act);
 
@@ -125,10 +127,12 @@ float oc_oxk_dot_q6_k_prepped_avx512(const void *prep, size_t blocks,
  * Q6_K prepared layout (oc_oxk_q3_k_prep_row writes it); Q2_K consumes its
  * own (oc_oxk_q2_k_prep_row). Both fall back to the scalar prepped dot when
  * built without VNNI. */
+OC_OXK_AVX512_TARGET
 void oc_oxk_dot_q3_k_prepped_multi_avx512(const void *prep, size_t blocks,
                                           const uint8_t *acts,
                                           size_t act_stride, size_t n_act,
                                           float *out);
+OC_OXK_AVX512_TARGET
 void oc_oxk_dot_q2_k_prepped_multi_avx512(const void *prep, size_t blocks,
                                           const uint8_t *acts,
                                           size_t act_stride, size_t n_act,
@@ -138,6 +142,7 @@ void oc_oxk_dot_q2_k_prepped_multi_avx512(const void *prep, size_t blocks,
  * layout). Same structure as the Q4_K prepped multi kernel, with 16
  * signed 16-element scale groups per block and the -32 offset folded out
  * through the activation block sums. */
+OC_OXK_AVX512_TARGET
 void oc_oxk_dot_q6_k_prepped_multi_avx512(const void *prep, size_t blocks,
                                           const uint8_t *acts,
                                           size_t act_stride, size_t n_act,

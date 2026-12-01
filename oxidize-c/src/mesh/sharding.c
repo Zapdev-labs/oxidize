@@ -88,7 +88,7 @@ OcError oc_shard_assign(OcShardManager *mgr, const char *tensor_name,
     if (mgr->config.n_shards == 0) return OC_ERR_INVALID_ARG;
 
     uint32_t need = mgr->config.n_shards;
-    if (mgr->n_shards + need > OC_SHARD_MAX_TENSORS) return OC_ERR_OOM;
+    if (need > OC_SHARD_MAX_TENSORS - mgr->n_shards) return OC_ERR_OOM;
 
     uint32_t n_shards = mgr->config.n_shards;
     OcShardStrategy strat = mgr->config.strategy;

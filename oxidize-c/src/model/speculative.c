@@ -416,7 +416,13 @@ OcError oc_speculative_load_draft(const char *path,
         free(model);
         return OC_ERR_OOM;
     }
-    memset(sess, 0, sizeof(*sess));
+    e = oc_llama_session_init(model, sess);
+    if (e != OC_OK) {
+        free(sess);
+        oc_llama_free(model);
+        free(model);
+        return e;
+    }
 
     *out_model = model;
     *out_sess = sess;

@@ -332,16 +332,43 @@ static void arch_gptj_layer(OcLlamaSession *s, uint32_t layer)
     for (size_t i = 0; i < n_embd; i++) s->x[i] += s->normed[i];
 }
 
+/* NeoX MLP on s->normed: writes the branch output back to s->normed and
+ * adds it to the residual s->x. */
+static void arch_neox_mlp(OcLlamaSession *s, OcLlamaLayer *L)
+{
+    const OcLlamaConfig *c = &s->model->cfg;
+    size_t n_embd = c->n_embd;
+
+    /* Standard NeoX checkpoints have a single-projection GeLU MLP:
+     * dense_4h_to_h(GELU(dense_h_to_4h(x))). No gate tensor exists, so
+     * the GeLU path is the default; the gated SwiGLU variant is only
+     * taken when a real ffn_gate tensor was loaded. */
+    if (L->ffn_gate.data != NULL) {
+        arch_matvec(&L->ffn_gate, s->normed, s->ffn_gate, s->dequant_temp);
+        arch_matvec(&L->ffn_up,   s->normed, s->ffn_up,   s->dequant_temp);
+        oc_swiglu_inplace_f32(s->ffn_gate, s->ffn_up, c->n_ff);
+        arch_matvec(&L->ffn_down, s->ffn_gate, s->normed, s->dequant_temp);
+    } else {
+        arch_matvec(&L->ffn_up, s->normed, s->ffn_up, s->dequant_temp);
+        arch_gelu_inplace_f32(s->ffn_up, c->n_ff);
+        arch_matvec(&L->ffn_down, s->ffn_up, s->normed, s->dequant_temp);
+    }
+    for (size_t i = 0; i < n_embd; i++) s->x[i] += s->normed[i];
+}
+
 /* ─── GPT-NeoX layer forward ─────────────────────────────────────────────
  *
- * GPT-NeoX block (sequential variant):
+ * GPT-NeoX block:
  *   1. ln = LayerNorm(x, attn_norm = input_layernorm)
  *   2. QKV projections from ln
  *   3. RoPE on Q and K (split-halves NeoX layout)
  *   4. KV cache write
- *   5. attention → attn_out; x += o_proj(attn_out)
- *   6. ln2 = LayerNorm(x, ffn_norm = post_attention_layernorm)
- *   7. mlp_out = mlp_down(SwiGLU(mlp_gate(ln2), mlp_up(ln2))); x += mlp_out
+ *   5. attention → attn_out
+ *   6. use_parallel_residual (the HF default):
+ *        x = x + o_proj(attn_out) + mlp(LayerNorm(x, ffn_norm))
+ *      otherwise (sequential):
+ *        x += o_proj(attn_out); x += mlp(LayerNorm(x, ffn_norm))
+ *      ffn_norm is post_attention_layernorm in both.
  *
  * Weight mapping (canonical → NeoX HF):
  *   attn_q → layers.N.attention.query_key_value.q_proj.weight
@@ -392,27 +419,23 @@ static void arch_neox_layer(OcLlamaSession *s, uint32_t layer)
                             s->attn_out + h * hd);
     }
 
+    /* Parallel residual: the MLP reads the layer input, so the attention
+     * output waits in attn_out until the MLP residual has been added. */
+    if (c->use_parallel_residual) {
+        arch_layer_norm(s->x, L->ffn_norm, L->ffn_norm_bias, s->normed,
+                        n_embd, c->rms_norm_eps);
+        arch_neox_mlp(s, L);
+        arch_matvec(&L->attn_output, s->attn_out, s->normed, s->dequant_temp);
+        for (size_t i = 0; i < n_embd; i++) s->x[i] += s->normed[i];
+        return;
+    }
+
     arch_matvec(&L->attn_output, s->attn_out, s->normed, s->dequant_temp);
     for (size_t i = 0; i < n_embd; i++) s->x[i] += s->normed[i];
 
     arch_layer_norm(s->x, L->ffn_norm, L->ffn_norm_bias, s->normed,
                     n_embd, c->rms_norm_eps);
-
-    /* Standard NeoX checkpoints have a single-projection GeLU MLP:
-     * dense_4h_to_h(GELU(dense_h_to_4h(x))). No gate tensor exists, so
-     * the GeLU path is the default; the gated SwiGLU variant is only
-     * taken when a real ffn_gate tensor was loaded. */
-    if (L->ffn_gate.data != NULL) {
-        arch_matvec(&L->ffn_gate, s->normed, s->ffn_gate, s->dequant_temp);
-        arch_matvec(&L->ffn_up,   s->normed, s->ffn_up,   s->dequant_temp);
-        oc_swiglu_inplace_f32(s->ffn_gate, s->ffn_up, c->n_ff);
-        arch_matvec(&L->ffn_down, s->ffn_gate, s->normed, s->dequant_temp);
-    } else {
-        arch_matvec(&L->ffn_up, s->normed, s->ffn_up, s->dequant_temp);
-        arch_gelu_inplace_f32(s->ffn_up, c->n_ff);
-        arch_matvec(&L->ffn_down, s->ffn_up, s->normed, s->dequant_temp);
-    }
-    for (size_t i = 0; i < n_embd; i++) s->x[i] += s->normed[i];
+    arch_neox_mlp(s, L);
 }
 
 /* ─── Falcon layer forward ──────────────────────────────────────────────

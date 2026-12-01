@@ -152,13 +152,13 @@ OcError oc_discovery_get_peers(const OcDiscoveryState *state,
 }
 
 OcError oc_discovery_get_alive_peers(const OcDiscoveryState *state,
-                                    const OcPeerInfo **out, uint32_t *count)
+                                    OcPeerInfo *out, uint32_t cap,
+                                    uint32_t *count)
 {
     if (!state || !out || !count) return OC_ERR_INVALID_ARG;
-    *out = state->peers;
     *count = 0;
-    for (uint32_t i = 0; i < state->n_peers; i++)
-        if (state->peers[i].alive) (*count)++;
+    for (uint32_t i = 0; i < state->n_peers && *count < cap; i++)
+        if (state->peers[i].alive) out[(*count)++] = state->peers[i];
     return OC_OK;
 }
 

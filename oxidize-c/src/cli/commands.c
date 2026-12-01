@@ -693,7 +693,10 @@ void oc_cli_command_help_for(OcCliCommand cmd)
                "OPTIONS:\n"
                "  --repo NAME          HF repository (e.g. Qwen/Qwen2.5-7B)\n"
                "  --file NAME          Specific file in repo (default: auto-detect .gguf)\n"
-               "  --cache-dir PATH     Cache directory (default ~/.cache/oxidize/hf)\n");
+               "  --cache-dir PATH     Cache directory (default ~/.cache/oxidize/hf)\n\n"
+               "ENVIRONMENT:\n"
+               "  HF_ENDPOINT          Hub base URL; must be an http:// mirror or\n"
+               "                       TLS-terminating proxy (no built-in TLS)\n");
         break;
     case OC_CLI_CMD_TOKENIZE:
         printf("tokenize text and print token IDs\n\n"
@@ -1291,6 +1294,20 @@ OcError oc_cli_run_download(OcCliContext *ctx)
     OcHfConfig hcfg;
     oc_hf_config_init(&hcfg, cache);
     snprintf(hcfg.repo_id, sizeof(hcfg.repo_id), "%s", ctx->hf_repo);
+    /* huggingface_hub's convention. The client has no TLS, so this is how a
+     * user reaches the Hub at all: an http:// mirror or TLS-terminating
+     * proxy. */
+    const char *endpoint = getenv("HF_ENDPOINT");
+    if (endpoint && endpoint[0]) {
+        size_t len = strlen(endpoint);
+        while (len > 0 && endpoint[len - 1] == '/') len--;
+        if (len == 0 || len >= sizeof(hcfg.api_base)) {
+            cli_error("HF_ENDPOINT is not a usable base URL: %s", endpoint);
+            return OC_ERR_INVALID_ARG;
+        }
+        memcpy(hcfg.api_base, endpoint, len);
+        hcfg.api_base[len] = '\0';
+    }
     if (ctx->hf_file) {
         /* User specified a specific file — resolve and download it. */
         OcHfModel model;
@@ -1358,6 +1375,14 @@ OcError oc_cli_run_download(OcCliContext *ctx)
                     break;
                 }
             }
+        }
+
+        /* Listing leaves download_url empty; build it from the base. */
+        e = oc_hf_resolve(&hcfg, &models[pick]);
+        if (e != OC_OK) {
+            cli_error("cannot build a download URL for %s (%s)",
+                      models[pick].filename, oc_error_msg(e));
+            return e;
         }
 
         progress(ctx, "downloading: %s/%s → %s",
@@ -1873,9 +1898,6 @@ OcError oc_cli_run_serve_realtime(OcCliContext *ctx)
         return e;
     }
 
-    /* This starts the plain OpenAI HTTP handler. Nothing routes
-     * /v1/realtime to the realtime module, so WebSocket upgrades are not
-     * served. */
     OcHttpServer srv;
     memset(&srv, 0, sizeof(srv));
     OcOpenaiState st;
@@ -2180,8 +2202,9 @@ OcError oc_cli_run_dflash2(OcCliContext *ctx)
      * distinguishable. */
     float *bb_hidden = malloc(block * H * sizeof(float));
     double bb_total = 0.0;
+    uint32_t bb_done = 0;
     if (bb_hidden) {
-        for (uint32_t it = 0; it < iters; it++) {
+        for (; bb_done < iters; bb_done++) {
             double s0 = dflash2_now_sec();
             if (oc_dflash2_forward_debug(&model, noise, block, bb_hidden)
                     != OC_OK)
@@ -2189,7 +2212,7 @@ OcError oc_cli_run_dflash2(OcCliContext *ctx)
             bb_total += dflash2_now_sec() - s0;
         }
     }
-    double bb_avg = iters ? bb_total / (double)iters : 0.0;
+    double bb_avg = bb_done ? bb_total / (double)bb_done : 0.0;
 
     cli_info("running %u propose steps (block %zu, %zu drafts/step, %zu threads, %zu ctx rows)",
              iters + warmup, block, block - 1, oc_parallel_n_threads(), ctx_rows);
@@ -2579,9 +2602,13 @@ OcError oc_cli_run_inkling(OcCliContext *ctx)
     if (ctx->prompt_file) {
         FILE *pf = fopen(ctx->prompt_file, "rb");
         if (!pf) { cli_error("cannot read %s", ctx->prompt_file); e = OC_ERR_IO; goto done; }
-        fseek(pf, 0, SEEK_END);
-        long sz = ftell(pf);
-        fseek(pf, 0, SEEK_SET);
+        long sz = fseek(pf, 0, SEEK_END) == 0 ? ftell(pf) : -1;
+        if (sz < 0 || fseek(pf, 0, SEEK_SET) != 0) {
+            cli_error("cannot read %s", ctx->prompt_file);
+            fclose(pf);
+            e = OC_ERR_IO;
+            goto done;
+        }
         file_text = malloc((size_t)sz + 1);
         if (!file_text || fread(file_text, 1, (size_t)sz, pf) != (size_t)sz) { fclose(pf); e = OC_ERR_IO; goto done; }
         fclose(pf);

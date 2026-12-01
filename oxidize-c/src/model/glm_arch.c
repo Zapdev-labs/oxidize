@@ -182,21 +182,48 @@ static OcError glm_validate_session(OcLlamaSession *sess)
     return OC_OK;
 }
 
-static OcError glm_validate_layers(OcLlamaModel *m)
+/* Each layer needs only the tensors its kind runs: HunYuan layers carry
+ * either GQA (attn_q/k/v) or MLA projections, and either a dense or a
+ * routed-expert FFN, never both. GLM layers are always GQA + dense. */
+static OcError glm_validate_layers(OcLlamaModel *m, bool hunyuan)
 {
     if (m->layers == NULL) return OC_ERR_MODEL;
     if (m->tok_embeddings.data == NULL) return OC_ERR_MODEL;
     if (m->final_norm == NULL) return OC_ERR_MODEL;
-    for (uint32_t l = 0; l < m->cfg.n_layer; l++) {
+    const OcLlamaConfig *c = &m->cfg;
+    for (uint32_t l = 0; l < c->n_layer; l++) {
         OcLlamaLayer *L = &m->layers[l];
-        if (L->attn_norm == NULL) return OC_ERR_MODEL;
-        if (L->attn_q.data == NULL) return OC_ERR_MODEL;
-        if (L->attn_k.data == NULL) return OC_ERR_MODEL;
-        if (L->attn_v.data == NULL) return OC_ERR_MODEL;
+        const bool mla = hunyuan && c->uses_mla;
+        const bool moe = hunyuan && c->num_experts > 0
+                      && l >= c->moe_layer_start;
+        if (L->attn_norm == NULL || L->ffn_norm == NULL) return OC_ERR_MODEL;
         if (L->attn_output.data == NULL) return OC_ERR_MODEL;
-        if (L->ffn_gate.data == NULL) return OC_ERR_MODEL;
-        if (L->ffn_up.data == NULL) return OC_ERR_MODEL;
-        if (L->ffn_down.data == NULL) return OC_ERR_MODEL;
+        if (mla) {
+            if (L->mla_q_a.data == NULL || L->mla_q_b.data == NULL
+                || L->mla_kv_a_mqa.data == NULL || L->mla_k_b.data == NULL
+                || L->mla_v_b.data == NULL) {
+                return OC_ERR_MODEL;
+            }
+        } else if (L->attn_q.data == NULL || L->attn_k.data == NULL
+                   || L->attn_v.data == NULL) {
+            return OC_ERR_MODEL;
+        }
+        if (moe) {
+            if (L->ffn_gate_inp.data == NULL || L->ffn_gate_exps.data == NULL
+                || L->ffn_up_exps.data == NULL
+                || L->ffn_down_exps.data == NULL) {
+                return OC_ERR_MODEL;
+            }
+            /* The shared expert is optional, but all-or-nothing. */
+            if (L->ffn_gate_shexp.data != NULL
+                && (L->ffn_up_shexp.data == NULL
+                    || L->ffn_down_shexp.data == NULL)) {
+                return OC_ERR_MODEL;
+            }
+        } else if (L->ffn_gate.data == NULL || L->ffn_up.data == NULL
+                   || L->ffn_down.data == NULL) {
+            return OC_ERR_MODEL;
+        }
     }
     return OC_OK;
 }
@@ -600,7 +627,7 @@ OcError oc_hunyuan_config_parse(const OcGgufFile *f, const char *arch_str,
  * GLM block (sequential, matching HF transformers GLMBlock):
  *   1. RMSNorm(x, attn_norm) → normed
  *   2. Q/K/V projections from normed
- *   3. (GLM-4) qk_norm: RMSNorm on Q and K (per-head or full vector)
+ *   3. (GLM-4) qk_norm: per-head RMSNorm on Q and K
  *   4. RoPE on Q (per head) and K (per kv head)
  *      - Interleaved (GPT-J) for ChatGLM-6B
  *      - Split-halves (NeoX) for GLM-4
@@ -610,9 +637,9 @@ OcError oc_hunyuan_config_parse(const OcGgufFile *f, const char *arch_str,
  *   8. SwiGLU FFN: gate=silu(W_gate·normed); intermediate=gate*W_up·normed;
  *      out=W_down·intermediate; x += out
  *
- * The qk_norm weights (length n_embd or head_dim) are read from the
- * mla_q_a_norm (q_norm) and mla_kv_a_norm (k_norm) slots of OcLlamaLayer;
- * each step is skipped when its slot is NULL.
+ * The qk_norm weights are the layer's attn_q_norm / attn_k_norm (length
+ * head_dim, shared by every head); each step is skipped when its weight is
+ * NULL. HunYuan applies the same norms after RoPE instead of before.
  */
 static void glm_apply_qk_norm(const OcLlamaSession *s, OcLlamaLayer *L,
                               float *q, float *k)
@@ -620,35 +647,22 @@ static void glm_apply_qk_norm(const OcLlamaSession *s, OcLlamaLayer *L,
     const OcLlamaConfig *c = &s->model->cfg;
     size_t hd = c->head_dim;
 
-    /* q_norm: one weight vector per head (length head_dim) or a single
-     * shared vector (length n_embd). We use the mla_q_a_norm slot which
-     * the loader populates with the q_norm weight (length head_dim or
-     * n_embd). Apply per-head when length == head_dim, else globally. */
-    if (L->mla_q_a_norm != NULL) {
-        if (c->n_head * hd == c->n_embd) {
-            /* head_dim * n_head == n_embd: apply as a single n_embd pass. */
-            oc_rms_norm_f32(q, L->mla_q_a_norm, q, c->n_embd, c->rms_norm_eps);
-        } else {
-            for (uint32_t h = 0; h < c->n_head; h++) {
-                oc_rms_norm_f32(q + h * hd, L->mla_q_a_norm,
-                                q + h * hd, hd, c->rms_norm_eps);
-            }
+    if (L->attn_q_norm != NULL) {
+        for (uint32_t h = 0; h < c->n_head; h++) {
+            oc_rms_norm_f32(q + h * hd, L->attn_q_norm,
+                            q + h * hd, hd, c->rms_norm_eps);
         }
     }
-    if (L->mla_kv_a_norm != NULL) {
-        if (c->n_head_kv * hd == c->n_embd) {
-            oc_rms_norm_f32(k, L->mla_kv_a_norm, k, c->n_embd,
-                            c->rms_norm_eps);
-        } else {
-            for (uint32_t h = 0; h < c->n_head_kv; h++) {
-                oc_rms_norm_f32(k + h * hd, L->mla_kv_a_norm,
-                                k + h * hd, hd, c->rms_norm_eps);
-            }
+    if (L->attn_k_norm != NULL) {
+        for (uint32_t h = 0; h < c->n_head_kv; h++) {
+            oc_rms_norm_f32(k + h * hd, L->attn_k_norm,
+                            k + h * hd, hd, c->rms_norm_eps);
         }
     }
 }
 
-static void glm_layer(OcLlamaSession *s, uint32_t layer)
+static void glm_layer(OcLlamaSession *s, uint32_t layer,
+                      bool qk_norm_after_rope)
 {
     const OcLlamaConfig *c = &s->model->cfg;
     OcLlamaLayer *L = &s->model->layers[layer];
@@ -664,8 +678,7 @@ static void glm_layer(OcLlamaSession *s, uint32_t layer)
     glm_matvec(&L->attn_k, s->normed, s->k, s->dequant_temp);
     glm_matvec(&L->attn_v, s->normed, s->v, s->dequant_temp);
 
-    /* qk_norm (GLM-4) from the mla_q_a_norm / mla_kv_a_norm slots. */
-    if (c->uses_mla == false) {
+    if (c->uses_mla == false && !qk_norm_after_rope) {
         glm_apply_qk_norm(s, L, s->q, s->k);
     }
 
@@ -676,6 +689,9 @@ static void glm_layer(OcLlamaSession *s, uint32_t layer)
     for (uint32_t h = 0; h < c->n_head_kv; h++) {
         oc_apply_rope_f32(s->k + h * hd, s->k + h * hd, hd, c->rope_dim,
                           s->pos, c->rope_theta);
+    }
+    if (c->uses_mla == false && qk_norm_after_rope) {
+        glm_apply_qk_norm(s, L, s->q, s->k);
     }
 
     size_t kv_off = ((size_t)layer * c->n_ctx + (size_t)s->pos)
@@ -707,13 +723,13 @@ OcError oc_arch_forward_glm(OcLlamaSession *sess, uint32_t token,
 {
     OcError e = glm_validate_session(sess);
     if (e != OC_OK) return e;
-    e = glm_validate_layers(sess->model);
+    e = glm_validate_layers(sess->model, false);
     if (e != OC_OK) return e;
 
     glm_embed_token(sess, token);
 
     for (uint32_t l = 0; l < sess->model->cfg.n_layer; l++) {
-        glm_layer(sess, l);
+        glm_layer(sess, l, false);
     }
 
     e = glm_final_norm_and_logits(sess, logits_out);
@@ -859,11 +875,14 @@ static void hunyuan_shared_expert_forward(OcLlamaSession *s, OcLlamaLayer *L,
 static void hunyuan_dense_layer(OcLlamaSession *s, uint32_t layer)
 {
     /* Dense layers are structurally identical to GLM-4 layers (RMSNorm +
-     * GQA + RoPE + SwiGLU). Reuse glm_layer. */
-    glm_layer(s, layer);
+     * GQA + RoPE + SwiGLU) except that HunYuan's qk_norm follows RoPE.
+     * Reuse glm_layer. */
+    glm_layer(s, layer, true);
 }
 
 /* ─── Hunyuan MoE layer forward ────────────────────────────────────────── */
+
+static void hunyuan_moe_ffn(OcLlamaSession *s, OcLlamaLayer *L);
 
 static void hunyuan_moe_layer(OcLlamaSession *s, uint32_t layer)
 {
@@ -871,10 +890,6 @@ static void hunyuan_moe_layer(OcLlamaSession *s, uint32_t layer)
     OcLlamaLayer *L = &s->model->layers[layer];
     size_t hd = c->head_dim;
     size_t n_embd = c->n_embd;
-    uint32_t n_experts = c->num_experts;
-    uint32_t top_k = c->num_experts_per_tok;
-    uint32_t exp_i_size = c->expert_intermediate_size;
-    if (exp_i_size == 0) exp_i_size = c->n_ff;
 
     /* Pre-attention RMSNorm + attention (same as GLM-4 dense). */
     oc_rms_norm_f32(s->x, L->attn_norm, s->normed, n_embd, c->rms_norm_eps);
@@ -891,6 +906,7 @@ static void hunyuan_moe_layer(OcLlamaSession *s, uint32_t layer)
         oc_apply_rope_f32(s->k + h * hd, s->k + h * hd, hd, c->rope_dim,
                           s->pos, c->rope_theta);
     }
+    glm_apply_qk_norm(s, L, s->q, s->k);
 
     size_t kv_off = ((size_t)layer * c->n_ctx + (size_t)s->pos)
                   * s->kv_row_floats;
@@ -907,6 +923,20 @@ static void hunyuan_moe_layer(OcLlamaSession *s, uint32_t layer)
 
     oc_rms_norm_f32(s->x, L->ffn_norm, s->normed, n_embd, c->rms_norm_eps);
 
+    hunyuan_moe_ffn(s, L);
+}
+
+/* MoE FFN on the ffn-normed s->normed: routed experts plus the shared
+ * expert, added to the residual s->x. */
+static void hunyuan_moe_ffn(OcLlamaSession *s, OcLlamaLayer *L)
+{
+    const OcLlamaConfig *c = &s->model->cfg;
+    size_t n_embd = c->n_embd;
+    uint32_t n_experts = c->num_experts;
+    uint32_t top_k = c->num_experts_per_tok;
+    uint32_t exp_i_size = c->expert_intermediate_size;
+    if (exp_i_size == 0) exp_i_size = c->n_ff;
+
     /* MoE routing. */
     memset(s->expert_out, 0, n_embd * sizeof(float));
 
@@ -921,20 +951,24 @@ static void hunyuan_moe_layer(OcLlamaSession *s, uint32_t layer)
         hunyuan_topk_experts(s->router_logits, n_experts, top_k, sel_idx,
                              sel_w);
 
-        /* Sum weighted expert outputs. */
+        /* Sum weighted expert outputs. Each expert's output goes to
+         * shexp_out (n_embd), which is free until the shared expert runs:
+         * expert_gate is the down projection's input and is only
+         * expert_intermediate_size long. */
         for (uint32_t j = 0; j < top_k; j++) {
             hunyuan_expert_forward(s, L, sel_idx[j], exp_i_size, s->normed,
-                                    s->expert_gate /* reused as per-expert out */);
+                                    s->shexp_out);
             for (size_t i = 0; i < n_embd; i++) {
-                s->expert_out[i] += sel_w[j] * s->expert_gate[i];
+                s->expert_out[i] += sel_w[j] * s->shexp_out[i];
             }
         }
     }
 
     /* Shared expert (weight 1.0). */
     if (L->ffn_gate_shexp.data != NULL) {
-        uint32_t shexp_size = c->expert_intermediate_size;
-        if (shexp_size == 0) shexp_size = c->n_ff;
+        /* The shared expert's width is its own tensor's, which need not
+         * match the routed experts' (llama.cpp n_ff_shexp). */
+        uint32_t shexp_size = (uint32_t)L->ffn_gate_shexp.rows;
         hunyuan_shared_expert_forward(s, L, shexp_size, s->normed,
                                         s->shexp_out);
         for (size_t i = 0; i < n_embd; i++) {
@@ -980,6 +1014,11 @@ static void hunyuan_mla_attention(OcLlamaSession *s, uint32_t layer)
                         s->mla_kv_compressed, kv_lora, c->rms_norm_eps);
     }
 
+    /* kv_pe is the tail of the compressed c_kv; it is cached roped. */
+    float *kv_pe = s->mla_kv_compressed + kv_lora;
+    oc_apply_rope_f32(kv_pe, kv_pe, kv_pe_dim, kv_pe_dim, s->pos,
+                      c->rope_theta);
+
     /* Store compressed KV in the MLA cache slot (reusing mla_c_kv as a
      * per-position store). For the scalar reference, we decompress on the
      * fly during attention. The compressed representation is
@@ -988,17 +1027,11 @@ static void hunyuan_mla_attention(OcLlamaSession *s, uint32_t layer)
     size_t mla_row_floats = kv_lora + kv_pe_dim;
     size_t kv_off = ((size_t)layer * c->n_ctx + (size_t)s->pos)
                   * mla_row_floats;
-    /* The kv_k buffer is sized for n_head_kv * hd; MLA uses less, so it
-     * fits. We store the compressed c_kv here. */
+    /* An MLA session sizes each kv_k row to exactly this latent. */
     memcpy(s->kv_k + kv_off, s->mla_kv_compressed,
            mla_row_floats * sizeof(float));
 
-    /* k_b_proj → k_nope [n_head * kv_nope_dim];
-     * v_b_proj → v [n_head * v_head_dim]. */
-    glm_matvec(&L->mla_k_b, s->mla_kv_compressed, s->k, s->dequant_temp);
-    glm_matvec(&L->mla_v_b, s->mla_kv_compressed, s->v, s->dequant_temp);
-
-    /* Apply RoPE to q's rope portion and to kv_pe.
+    /* Apply RoPE to q's rope portion (kv_pe was already roped before caching).
      * q layout: [n_head * (q_nope_dim + q_rope_dim)].
      * The rope portion is the last q_rope_dim of each head. */
     size_t q_nope = c->mla_kv_nope_head_dim;  /* q nope per head */
@@ -1008,9 +1041,6 @@ static void hunyuan_mla_attention(OcLlamaSession *s, uint32_t layer)
         oc_apply_rope_f32(q_h + q_nope, q_h + q_nope, q_rope, q_rope,
                           s->pos, c->rope_theta);
     }
-    /* kv_pe is the tail of the compressed c_kv. */
-    float *kv_pe = s->mla_kv_compressed + kv_lora;
-    oc_apply_rope_f32(kv_pe, kv_pe, q_rope, q_rope, s->pos, c->rope_theta);
 
     /* Attention: per head, build full k = [k_nope | kv_pe] and attend.
      * For the scalar reference, we decompress per position from the
@@ -1020,7 +1050,7 @@ static void hunyuan_mla_attention(OcLlamaSession *s, uint32_t layer)
 
     for (uint32_t h = 0; h < c->n_head; h++) {
         float *q_h = s->mla_q_full + h * (q_nope + q_rope);
-        float *out_h = s->attn_out + h * (q_nope + q_rope);
+        float *out_h = s->attn_out + h * c->mla_v_head_dim;
 
         float run_max = -INFINITY;
         float run_sum = 0.0f;
@@ -1036,27 +1066,20 @@ static void hunyuan_mla_attention(OcLlamaSession *s, uint32_t layer)
 
             /* k_b_proj on c_kv_nope gives [n_head * kv_nope_dim].
              * We only need the h-th head's slice. For the scalar reference,
-             * we compute the full projection into a temp buffer and extract
-             * the head's portion. This is O(n_head * kv_nope * kv_lora) per
-             * position. */
-            float *k_nope_full = s->dequant_temp;  /* [n_head * kv_nope] */
-            /* For the current position (t == s->pos), we already computed
-             * k_b_proj above; reuse it instead of recomputing. */
-            const float *k_h;
-            const float *v_h;
-            if (t == (int64_t)s->pos) {
-                k_h = s->k + h * q_nope;
-                v_h = s->v + h * c->mla_v_head_dim;
-            } else {
-                /* Past position: decompress by re-running k_b/v_b projections. */
-                glm_matvec(&L->mla_k_b, c_kv_nope_t, k_nope_full,
-                           s->dequant_temp);
-                k_h = k_nope_full + h * q_nope;
-                float *v_full = k_nope_full;  /* reuse buffer (k no longer needed) */
-                glm_matvec(&L->mla_v_b, c_kv_nope_t, v_full,
-                           s->dequant_temp);
-                v_h = v_full + h * c->mla_v_head_dim;
-            }
+             * we compute the full projections and extract the head's
+             * portion. This is O(n_head * kv_nope * kv_lora) per position.
+             * The projections (n_head * kv_nope and n_head * v_head_dim)
+             * are wider than s->k / s->v, which hold one latent row. Each
+             * needs its own buffer, apart from the dequant scratch. The MLA
+             * latent scratch (n_head * kv_lora each) holds them, since the
+             * per-head nope and v widths never exceed kv_lora in MLA
+             * models. */
+            float *k_full = s->mla_q_absorbed;
+            float *v_full = s->mla_ctx_latent;
+            glm_matvec(&L->mla_k_b, c_kv_nope_t, k_full, s->dequant_temp);
+            glm_matvec(&L->mla_v_b, c_kv_nope_t, v_full, s->dequant_temp);
+            const float *k_h = k_full + h * q_nope;
+            const float *v_h = v_full + h * c->mla_v_head_dim;
 
             /* Compute attention score: dot(q, [k_nope | kv_pe]).
              * q = [q_nope | q_rope], k = [k_nope | kv_pe_t]. */
@@ -1092,7 +1115,7 @@ OcError oc_arch_forward_hunyuan(OcLlamaSession *sess, uint32_t token,
 {
     OcError e = glm_validate_session(sess);
     if (e != OC_OK) return e;
-    e = glm_validate_layers(sess->model);
+    e = glm_validate_layers(sess->model, true);
     if (e != OC_OK) return e;
 
     glm_embed_token(sess, token);
@@ -1113,20 +1136,21 @@ OcError oc_arch_forward_hunyuan(OcLlamaSession *sess, uint32_t token,
                        sess->dequant_temp);
             for (size_t i = 0; i < n_embd; i++) sess->x[i] += sess->normed[i];
 
-            /* Every MLA layer runs the dense FFN, including layers at or
-             * after moe_layer_start: the routed MoE FFN is not wired up for
-             * MLA. */
             oc_rms_norm_f32(sess->x, L->ffn_norm, sess->normed, n_embd,
                             c->rms_norm_eps);
-            glm_matvec(&L->ffn_gate, sess->normed, sess->ffn_gate,
-                       sess->dequant_temp);
-            glm_matvec(&L->ffn_up, sess->normed, sess->ffn_up,
-                       sess->dequant_temp);
-            oc_swiglu_inplace_f32(sess->ffn_gate, sess->ffn_up, c->n_ff);
-            glm_matvec(&L->ffn_down, sess->ffn_gate, sess->normed,
-                       sess->dequant_temp);
-            for (size_t i = 0; i < n_embd; i++) {
-                sess->x[i] += sess->normed[i];
+            if (c->num_experts > 0 && l >= c->moe_layer_start) {
+                hunyuan_moe_ffn(sess, L);
+            } else {
+                glm_matvec(&L->ffn_gate, sess->normed, sess->ffn_gate,
+                           sess->dequant_temp);
+                glm_matvec(&L->ffn_up, sess->normed, sess->ffn_up,
+                           sess->dequant_temp);
+                oc_swiglu_inplace_f32(sess->ffn_gate, sess->ffn_up, c->n_ff);
+                glm_matvec(&L->ffn_down, sess->ffn_gate, sess->normed,
+                           sess->dequant_temp);
+                for (size_t i = 0; i < n_embd; i++) {
+                    sess->x[i] += sess->normed[i];
+                }
             }
         } else if (c->num_experts > 0 && l >= c->moe_layer_start) {
             hunyuan_moe_layer(sess, l);

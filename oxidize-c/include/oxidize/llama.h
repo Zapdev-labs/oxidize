@@ -74,6 +74,9 @@ typedef struct OcLlamaConfig {
     /* GPT-2/Falcon specific flags. */
     bool     uses_gpt2;                /* true = GPT-2 architecture            */
     bool     uses_par_attn;           /* true = parallel QKV (GPT-2/J/NeoX)   */
+    /* GPT-NeoX residual layout (gptneox.use_parallel_residual). true:
+     * x + attn(ln1(x)) + mlp(ln2(x)); false: the MLP reads x + attn. */
+    bool     use_parallel_residual;
     /* Sliding window attention (Gemma2/Phi). Layers alternate between
      * global (full) and sliding-window attention. `sliding_window` is the
      * window size in tokens (0 = no sliding window). */

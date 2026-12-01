@@ -276,6 +276,9 @@ OcError oc_dflash_forward_token(OcDFlashDraftModel *m,
     OcDFlashModelConfig *cfg = &m->config;
     size_t h = cfg->hidden_size;
     if (hidden_len != h) return OC_ERR_INVALID_ARG;
+    if (target_hidden && target_hidden_len > 0 && m->fc.data &&
+        (m->fc.rows != h || m->fc.cols != target_hidden_len))
+        return OC_ERR_INVALID_ARG;
 
     size_t hd = oc_dflash_config_head_dim(cfg);
     size_t n_heads = cfg->num_attention_heads;
@@ -448,6 +451,7 @@ OcError oc_dflash_logits(const OcDFlashDraftModel *m,
 
     size_t h = m->config.hidden_size;
     if (hidden_len != h) return OC_ERR_INVALID_ARG;
+    if (logits_len < m->config.vocab_size) return OC_ERR_INVALID_ARG;
 
     /* RMSNorm + lm_head. */
     float *normed = malloc(h * sizeof(float));

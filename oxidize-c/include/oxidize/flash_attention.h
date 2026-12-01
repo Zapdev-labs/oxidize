@@ -58,6 +58,9 @@ OcError oc_flash_attention_head(const float *q,
  *   head_dim - dimension per head
  *   out     - output [n_heads, head_dim]
  *   temp    - scratch buffer [head_dim]
+ *
+ * Returns OC_ERR_INVALID_ARG on a NULL buffer, or when n_heads_kv is 0 or
+ * does not divide n_heads.
  */
 OcError oc_flash_attention_multi_head(const float *q,
                                       const float *k_cache,

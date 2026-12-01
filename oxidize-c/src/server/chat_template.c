@@ -125,9 +125,10 @@ OcError oc_chat_tpl_render(const OcChatTemplate *tpl,
         bool has_system = false;
         for (size_t i = 0; i < n_msgs; i++) {
             if (messages[i].role == OC_ROLE_SYSTEM) {
-                buf_appendf(out, cap, &off,
-                    "[INST] <<SYS>>\n%s\n<</SYS>>\n\n", messages[i].content);
-                has_system = true;
+                /* Only a written block leaves the "\n\n" the user turn strips. */
+                if (buf_appendf(out, cap, &off,
+                        "[INST] <<SYS>>\n%s\n<</SYS>>\n\n", messages[i].content))
+                    has_system = true;
                 continue;
             }
             if (messages[i].role == OC_ROLE_USER) {
@@ -145,6 +146,7 @@ OcError oc_chat_tpl_render(const OcChatTemplate *tpl,
             if (messages[i].role == OC_ROLE_ASSISTANT) {
                 buf_appendf(out, cap, &off, " %s%s",
                            messages[i].content, tpl->eos_token);
+                has_system = false;
             }
         }
         break;

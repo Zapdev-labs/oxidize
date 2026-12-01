@@ -81,6 +81,8 @@ OcError oc_flash_attention_multi_head(const float *q,
                                       float *temp)
 {
     if (!q || !k_cache || !v_cache || !out) return OC_ERR_INVALID_ARG;
+    if (n_heads_kv == 0 || (n_heads % n_heads_kv) != 0)
+        return OC_ERR_INVALID_ARG;
     size_t group_size = n_heads / n_heads_kv;
     size_t kv_row_floats = n_heads_kv * head_dim;
 

@@ -51,6 +51,7 @@ OcError oc_quant_analyze(const float *f32_data, const uint8_t *quant_data,
     /* Compute metrics. */
     double sum_sq_err = 0.0;
     double sum_abs_err = 0.0;
+    double sum_abs_orig = 0.0;
     double max_abs = 0.0;
     double sum_orig_sq = 0.0;
     double sum_dequant_sq = 0.0;
@@ -62,6 +63,7 @@ OcError oc_quant_analyze(const float *f32_data, const uint8_t *quant_data,
         sum_sq_err += diff * diff;
         sum_abs_err += abs_diff;
         if (abs_diff > max_abs) max_abs = abs_diff;
+        sum_abs_orig += fabs((double)f32_data[i]);
         sum_orig_sq += (double)f32_data[i] * f32_data[i];
         sum_dequant_sq += (double)dequant[i] * dequant[i];
         sum_dot += (double)f32_data[i] * dequant[i];
@@ -87,7 +89,7 @@ OcError oc_quant_analyze(const float *f32_data, const uint8_t *quant_data,
         out->signal_noise_ratio = 999.0;
 
     /* Relative error. */
-    double mean_abs_orig = sum_abs_err / (double)n;
+    double mean_abs_orig = sum_abs_orig / (double)n;
     if (mean_abs_orig > 0)
         out->relative_error = out->mean_abs_error / mean_abs_orig;
     else

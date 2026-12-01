@@ -4,10 +4,12 @@
  * Provides detection and initialization for CPU, CUDA, Vulkan, Metal, and
  * WebGPU backends. In the dependency-free C11 port, only the CPU backend
  * is available; GPU backends report unavailable (unless OC_CUDA is defined,
- * in which case oc_cuda_available() is consulted).
+ * in which case oc_cuda_available() is consulted, or OC_VULKAN is defined,
+ * in which case Vulkan is available when oc_vk_init() opens a device).
  */
 #include "oxidize/backend.h"
 #include "oxidize/cuda.h"
+#include "oxidize/vk.h"
 
 #include <stdio.h>
 #include <string.h>
@@ -64,10 +66,16 @@ OcError oc_backend_detect(OcBackendType type, OcBackendInfo *out)
         out->available = false;
 #endif
         break;
-    case OC_BACKEND_VULKAN:
-        /* Vulkan not linked in the dependency-free C11 port. */
-        out->available = false;
+    case OC_BACKEND_VULKAN: {
+        /* oc_vk_init always fails in builds without OC_VULKAN. */
+        OcVk *vk = NULL;
+        if (oc_vk_init(&vk) == OC_OK) {
+            out->available = true;
+            out->device_count = 1;
+        }
+        oc_vk_free(vk);
         break;
+    }
     case OC_BACKEND_METAL:
         /* Metal is macOS-only; the C11 port does not link Metal frameworks. */
         out->available = false;

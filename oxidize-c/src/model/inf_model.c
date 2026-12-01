@@ -6,6 +6,7 @@
 #include <math.h>
 
 #include "oxidize/activation.h"
+#include "oxidize/flash_attention.h"
 #include "oxidize/weight_ops.h"
 #include "oxidize/rope_scaling.h"
 
@@ -243,6 +244,16 @@ OcError oc_inf_model_set_eagle3_capture_layers(OcInferenceModel *m,
         return OC_OK;
     }
 
+    size_t *capture = malloc(n * sizeof(size_t));
+    /* Per-capture-layer hidden buffers are allocated on first capture. */
+    float **hiddens = calloc(n, sizeof(float *));
+    if (!capture || !hiddens) {
+        free(capture);
+        free(hiddens);
+        return OC_ERR_OOM;
+    }
+    memcpy(capture, layers, n * sizeof(size_t));
+
     free(m->eagle3_capture_layers);
     if (m->eagle3_layer_hiddens) {
         for (size_t i = 0; i < m->eagle3_n_hiddens; i++)
@@ -250,16 +261,10 @@ OcError oc_inf_model_set_eagle3_capture_layers(OcInferenceModel *m,
         free(m->eagle3_layer_hiddens);
     }
 
-    m->eagle3_capture_layers = malloc(n * sizeof(size_t));
-    if (!m->eagle3_capture_layers) return OC_ERR_OOM;
-    memcpy(m->eagle3_capture_layers, layers, n * sizeof(size_t));
+    m->eagle3_capture_layers = capture;
     m->eagle3_n_capture_layers = n;
-
-    /* Per-capture-layer hidden buffers are allocated on first capture. */
-    m->eagle3_layer_hiddens = calloc(n, sizeof(float *));
-    if (!m->eagle3_layer_hiddens) return OC_ERR_OOM;
+    m->eagle3_layer_hiddens = hiddens;
     m->eagle3_n_hiddens = n;
-
     return OC_OK;
 }
 
@@ -1089,7 +1094,9 @@ OcError oc_inf_model_forward_token(OcInferenceModel *m, uint32_t token, size_t p
 
                 if (key_cache && val_cache) {
                     /* GQA: SDPA per Q head against its matching KV head
-                     * (each KV head serves n_rep Q heads). */
+                     * (each KV head serves n_rep Q heads). A cached row
+                     * holds every KV head of one position, so positions
+                     * are kv_len floats apart. */
                     uint32_t n_rep = n_heads / (kvh > 0 ? kvh : 1);
                     for (uint32_t hd = 0; hd < n_heads; hd++) {
                         uint32_t kv_hd = hd / n_rep;
@@ -1097,9 +1104,9 @@ OcError oc_inf_model_forward_token(OcInferenceModel *m, uint32_t token, size_t p
                         const float *k_head = key_cache + kv_hd * kv_head_dim;
                         const float *v_head = val_cache + kv_hd * kv_head_dim;
                         float *out_head = attn_out + hd * head_dim;
-                        oc_scaled_dot_product_attention_f32(
+                        oc_flash_attention_decode_heads_f32(
                             q_head, k_head, v_head, eff_seq,
-                            kv_head_dim, out_head);
+                            kv_head_dim, kv_len, 1, 1, out_head);
                     }
                 }
             }
@@ -1142,21 +1149,16 @@ OcError oc_inf_model_forward_token(OcInferenceModel *m, uint32_t token, size_t p
             } else {
                 memcpy(normed, m->workspace.x, h * sizeof(float));
             }
-            float ffn_out[4096];
-            memset(ffn_out, 0, h * sizeof(float));
-            if (h <= 4096) {
-                float *gate_scratch = m->workspace.intermediate_c;
-                OcError e = oc_moe_ffn_forward(
-                    &layer->ffn_gate_inp, &layer->ffn_gate_exps,
-                    &layer->ffn_up_exps, &layer->ffn_down_exps,
-                    layer->ffn_exp_probs_b, cfg, normed, ffn_out,
-                    ffn_gate, ffn_up, gate_scratch,
-                    m->workspace.moe_router_logits,
-                    m->workspace.moe_expert_scores);
-                if (e != OC_OK) return e;
-                for (size_t i = 0; i < h; i++)
-                    m->workspace.x[i] += ffn_out[i];
-            }
+            OcError e = oc_moe_ffn_forward(
+                &layer->ffn_gate_inp, &layer->ffn_gate_exps,
+                &layer->ffn_up_exps, &layer->ffn_down_exps,
+                layer->ffn_exp_probs_b, cfg, normed, ffn_down,
+                ffn_gate, ffn_up, m->workspace.moe_down_all,
+                m->workspace.moe_router_logits,
+                m->workspace.moe_expert_scores);
+            if (e != OC_OK) return e;
+            for (size_t i = 0; i < h; i++)
+                m->workspace.x[i] += ffn_down[i];
         } else if (oc_layer_weights_has_dense_ffn(layer) && ffn_norm_weight) {
             /* Dense FFN. */
             oc_rms_norm_f32(m->workspace.x, ffn_norm_weight, normed, h, eps);
@@ -1180,11 +1182,8 @@ OcError oc_inf_model_forward_token(OcInferenceModel *m, uint32_t token, size_t p
 
             /* Gemma sandwich norm (post-FFN). */
             if (cfg->sandwich_norm && layer->post_ffn_norm) {
-                float tmp[4096];
-                if (h <= 4096) {
-                    oc_rms_norm_f32(ffn_down, layer->post_ffn_norm, tmp, h, eps);
-                    memcpy(ffn_down, tmp, h * sizeof(float));
-                }
+                oc_rms_norm_f32(ffn_down, layer->post_ffn_norm, normed, h, eps);
+                memcpy(ffn_down, normed, h * sizeof(float));
             }
 
             for (size_t i = 0; i < h; i++)
@@ -1254,10 +1253,11 @@ static OcError mtp_forward_one(OcInferenceModel *m,
     if (tok_idx >= vocab && vocab > 0) tok_idx = vocab - 1;
     oc_weight_storage_lookup_embedding(emb_storage, h, vocab, tok_idx, token_emb);
 
-    /* Embed norm + hidden norm. */
-    float *embed_normed = m->workspace.intermediate_a;  /* [h] */
-    float *hidden_normed = m->workspace.intermediate_b;  /* [h] */
-    if (!embed_normed || !hidden_normed) return OC_ERR_MODEL;
+    /* Concat [embed_normed, hidden_normed] -> eh_proj -> fused [h]. */
+    float *concat = m->workspace.shortconv_bcx;  /* [2*h] */
+    if (!concat) return OC_ERR_MODEL;
+    float *embed_normed = concat;
+    float *hidden_normed = concat + h;
 
     if (mtp->enorm) {
         oc_rms_norm_f32(token_emb, mtp->enorm, embed_normed, h, eps);
@@ -1269,12 +1269,6 @@ static OcError mtp_forward_one(OcInferenceModel *m,
     } else {
         memcpy(hidden_normed, prev_hidden, h * sizeof(float));
     }
-
-    /* Concat [embed_normed, hidden_normed] -> eh_proj -> fused [h]. */
-    float *concat = m->workspace.shortconv_bcx;  /* [2*h] */
-    if (!concat) return OC_ERR_MODEL;
-    memcpy(concat, embed_normed, h * sizeof(float));
-    memcpy(concat + h, hidden_normed, h * sizeof(float));
 
     float *fused = m->workspace.x;  /* [h] - overwrite workspace.x */
     memset(fused, 0, h * sizeof(float));
@@ -1354,8 +1348,9 @@ static OcError mtp_forward_one(OcInferenceModel *m,
             const float *k_head = mtp_keys + kv_hd * kv_head_dim;
             const float *v_head = mtp_vals + kv_hd * kv_head_dim;
             float *out_head = attn_out + hd * head_dim;
-            oc_scaled_dot_product_attention_f32(
-                q_head, k_head, v_head, seq_len, kv_len, out_head);
+            oc_flash_attention_decode_heads_f32(
+                q_head, k_head, v_head, seq_len, kv_head_dim, kv_len,
+                1, 1, out_head);
         }
     }
 
@@ -1637,9 +1632,9 @@ OcError oc_inf_model_run_layer_range(OcInferenceModel *m,
                         const float *k_head = key_cache + kv_hd * kv_head_dim;
                         const float *v_head = val_cache + kv_hd * kv_head_dim;
                         float *out_head = attn_out + hd * head_dim;
-                        oc_scaled_dot_product_attention_f32(
+                        oc_flash_attention_decode_heads_f32(
                             q_head, k_head, v_head, eff_seq,
-                            kv_head_dim, out_head);
+                            kv_head_dim, kv_len, 1, 1, out_head);
                     }
                 }
             }
@@ -1678,21 +1673,16 @@ OcError oc_inf_model_run_layer_range(OcInferenceModel *m,
                 } else {
                     memcpy(normed, m->workspace.x, h * sizeof(float));
                 }
-                float ffn_out_buf[4096];
-                memset(ffn_out_buf, 0, h * sizeof(float));
-                if (h <= 4096) {
-                    float *gate_scratch = m->workspace.intermediate_c;
-                    OcError e = oc_moe_ffn_forward(
-                        &layer->ffn_gate_inp, &layer->ffn_gate_exps,
-                        &layer->ffn_up_exps, &layer->ffn_down_exps,
-                        layer->ffn_exp_probs_b, cfg, normed, ffn_out_buf,
-                        ffn_gate, ffn_up, gate_scratch,
-                        m->workspace.moe_router_logits,
-                        m->workspace.moe_expert_scores);
-                    if (e != OC_OK) return e;
-                    for (size_t i = 0; i < h; i++)
-                        m->workspace.x[i] += ffn_out_buf[i];
-                }
+                OcError e = oc_moe_ffn_forward(
+                    &layer->ffn_gate_inp, &layer->ffn_gate_exps,
+                    &layer->ffn_up_exps, &layer->ffn_down_exps,
+                    layer->ffn_exp_probs_b, cfg, normed, ffn_down,
+                    ffn_gate, ffn_up, m->workspace.moe_down_all,
+                    m->workspace.moe_router_logits,
+                    m->workspace.moe_expert_scores);
+                if (e != OC_OK) return e;
+                for (size_t i = 0; i < h; i++)
+                    m->workspace.x[i] += ffn_down[i];
             } else if (oc_layer_weights_has_dense_ffn(layer) && ffn_norm_weight) {
                 oc_rms_norm_f32(m->workspace.x, ffn_norm_weight, normed, h, eps);
 
@@ -1713,11 +1703,8 @@ OcError oc_inf_model_run_layer_range(OcInferenceModel *m,
                     oc_add_repeating_bias(ffn_down, h, layer->ffn_down_bias, h);
 
                 if (cfg->sandwich_norm && layer->post_ffn_norm) {
-                    float tmp[4096];
-                    if (h <= 4096) {
-                        oc_rms_norm_f32(ffn_down, layer->post_ffn_norm, tmp, h, eps);
-                        memcpy(ffn_down, tmp, h * sizeof(float));
-                    }
+                    oc_rms_norm_f32(ffn_down, layer->post_ffn_norm, normed, h, eps);
+                    memcpy(ffn_down, normed, h * sizeof(float));
                 }
 
                 for (size_t i = 0; i < h; i++)
@@ -1957,9 +1944,9 @@ OcError oc_inf_model_forward_tokens(OcInferenceModel *m,
                         const float *k_head = key_cache + kv_hd * kv_head_dim;
                         const float *v_head = val_cache + kv_hd * kv_head_dim;
                         float *out_head = attn_out + hd * head_dim;
-                        oc_scaled_dot_product_attention_f32(
+                        oc_flash_attention_decode_heads_f32(
                             q_head, k_head, v_head, eff_seq,
-                            kv_head_dim, out_head);
+                            kv_head_dim, kv_len, 1, 1, out_head);
                     }
                 }
             }
@@ -1976,12 +1963,9 @@ OcError oc_inf_model_forward_tokens(OcInferenceModel *m,
             /* Sandwich norm. */
             if (cfg->sandwich_norm && layer->post_attention_norm) {
                 for (size_t i = 0; i < batch; i++) {
-                    float tmp[4096];
-                    if (h <= 4096) {
-                        oc_rms_norm_f32(proj_batch + i * h, layer->post_attention_norm,
-                                        tmp, h, eps);
-                        memcpy(proj_batch + i * h, tmp, h * sizeof(float));
-                    }
+                    oc_rms_norm_f32(proj_batch + i * h, layer->post_attention_norm,
+                                    normed_batch + i * h, h, eps);
+                    memcpy(proj_batch + i * h, normed_batch + i * h, h * sizeof(float));
                 }
             }
         } else {
@@ -2013,15 +1997,6 @@ OcError oc_inf_model_forward_tokens(OcInferenceModel *m,
                                 normed_batch, up_batch, batch);
             if (e != OC_OK) goto batch_fail;
 
-            if (cfg->gelu_ffn)
-                for (size_t i = 0; i < batch * i_size; i++)
-                    oc_geglu_inplace_f32(gate_batch + i, up_batch + i, 1);
-            else
-                for (size_t i = 0; i < batch * i_size; i++)
-                    oc_swiglu_inplace_f32(gate_batch + i, up_batch + i, 1);
-
-            /* Actually need to call swiglu/geglu on full vectors, not per-element. */
-            /* Redo properly: */
             for (size_t i = 0; i < batch; i++) {
                 if (cfg->gelu_ffn)
                     oc_geglu_inplace_f32(gate_batch + i * i_size,
@@ -2040,12 +2015,9 @@ OcError oc_inf_model_forward_tokens(OcInferenceModel *m,
             /* Sandwich norm post-FFN. */
             if (cfg->sandwich_norm && layer->post_ffn_norm) {
                 for (size_t i = 0; i < batch; i++) {
-                    float tmp[4096];
-                    if (h <= 4096) {
-                        oc_rms_norm_f32(ffn_batch + i * h, layer->post_ffn_norm,
-                                        tmp, h, eps);
-                        memcpy(ffn_batch + i * h, tmp, h * sizeof(float));
-                    }
+                    oc_rms_norm_f32(ffn_batch + i * h, layer->post_ffn_norm,
+                                    normed_batch + i * h, h, eps);
+                    memcpy(ffn_batch + i * h, normed_batch + i * h, h * sizeof(float));
                 }
             }
 
@@ -2247,9 +2219,9 @@ OcError oc_inf_model_forward_batch(OcInferenceModel *m,
                         const float *k_head = eff_k + kv_hd * kv_head_dim;
                         const float *v_head = eff_v + kv_hd * kv_head_dim;
                         float *out_head = attn_out + hd * head_dim;
-                        oc_scaled_dot_product_attention_f32(
+                        oc_flash_attention_decode_heads_f32(
                             q_head, k_head, v_head, eff_seq,
-                            kv_head_dim, out_head);
+                            kv_head_dim, kv_len, 1, 1, out_head);
                     }
                 }
             }

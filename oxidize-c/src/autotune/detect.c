@@ -2,6 +2,7 @@
  * detect.c — Hardware detection implementation.
  */
 #include "oxidize/detect.h"
+#include "detect_internal.h"
 
 #include <stdlib.h>
 #include <string.h>
@@ -102,6 +103,38 @@ OcError oc_detect_numa(OcDetectInfo *info)
     return OC_OK;
 }
 
+void oc_detect_parse_cpuinfo(FILE *f, OcDetectInfo *info)
+{
+    char line[256];
+    uint32_t logical = 0;
+    uint32_t cores = 0;
+    uint32_t sockets = 0;
+    /* Physical ids repeat out of order (e.g. SMT siblings are listed after
+     * every socket's first threads), so count distinct ids. */
+    uint32_t seen[256];
+    while (fgets(line, sizeof(line), f)) {
+        if (strncmp(line, "processor", 9) == 0) logical++;
+        if (strncmp(line, "cpu cores", 9) == 0) {
+            char *colon = strchr(line, ':');
+            if (colon) cores = (uint32_t)atoi(colon + 1);
+        }
+        if (strncmp(line, "physical id", 11) == 0) {
+            char *colon = strchr(line, ':');
+            if (colon) {
+                uint32_t phys = (uint32_t)atoi(colon + 1);
+                uint32_t i = 0;
+                while (i < sockets && seen[i] != phys) i++;
+                if (i == sockets && sockets < sizeof(seen) / sizeof(seen[0]))
+                    seen[sockets++] = phys;
+            }
+        }
+    }
+    if (logical > 0) info->n_logical = logical;
+    if (cores > 0 && sockets > 0) info->n_cores = cores * sockets;
+    else if (cores > 0) info->n_cores = cores;
+    if (sockets > 0) info->n_sockets = sockets;
+}
+
 OcError oc_detect_all(OcDetectInfo *info)
 {
     if (!info) return OC_ERR_INVALID_ARG;
@@ -112,33 +145,8 @@ OcError oc_detect_all(OcDetectInfo *info)
 #if defined(__linux__)
     FILE *f = fopen("/proc/cpuinfo", "r");
     if (f) {
-        char line[256];
-        uint32_t logical = 0;
-        uint32_t cores = 0;
-        uint32_t sockets = 0;
-        uint32_t last_phys = 0xFFFFFFFF;
-        while (fgets(line, sizeof(line), f)) {
-            if (strncmp(line, "processor", 9) == 0) logical++;
-            if (strncmp(line, "cpu cores", 9) == 0) {
-                char *colon = strchr(line, ':');
-                if (colon) cores = (uint32_t)atoi(colon + 1);
-            }
-            if (strncmp(line, "physical id", 11) == 0) {
-                char *colon = strchr(line, ':');
-                if (colon) {
-                    uint32_t phys = (uint32_t)atoi(colon + 1);
-                    if (phys != last_phys) {
-                        sockets++;
-                        last_phys = phys;
-                    }
-                }
-            }
-        }
+        oc_detect_parse_cpuinfo(f, info);
         fclose(f);
-        if (logical > 0) info->n_logical = logical;
-        if (cores > 0 && sockets > 0) info->n_cores = cores * sockets;
-        else if (cores > 0) info->n_cores = cores;
-        if (sockets > 0) info->n_sockets = sockets;
     }
 
     /* Read RAM from /proc/meminfo. */

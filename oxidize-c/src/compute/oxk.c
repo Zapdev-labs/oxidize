@@ -971,11 +971,12 @@ void oc_oxk_matvec_q4_0_f32_scalar(const uint8_t *w, size_t n_rows,
             const uint8_t *wb = row + b * OC_OXK_BLOCK_Q4_0_SIZE;
             float dw = oc_oxk_f16_le_to_f32(wb);
             const uint8_t *qs = wb + 2;
+            /* Same half-split layout as the Q4_0 dot. */
             for (int i = 0; i < 16; i++) {
                 int lo = (qs[i] & 0x0F) - 8;
                 int hi = (qs[i] >> 4) - 8;
-                sum += dw * (float)lo * x[b * 32 + i * 2];
-                sum += dw * (float)hi * x[b * 32 + i * 2 + 1];
+                sum += dw * (float)lo * x[b * 32 + i];
+                sum += dw * (float)hi * x[b * 32 + i + 16];
             }
         }
         out[r] = sum;
@@ -1003,8 +1004,8 @@ void oc_oxk_matvec_q4_k_f32_scalar(const uint8_t *w, size_t n_rows,
                     uint8_t byte = qs[gp * 32 + l];
                     int lo = byte & 0x0F;
                     int hi = byte >> 4;
-                    float w1 = dw * (float)sc1 * (float)lo - dw * dmin * (float)m1;
-                    float w2 = dw * (float)sc2 * (float)hi - dw * dmin * (float)m2;
+                    float w1 = dw * (float)sc1 * (float)lo - dmin * (float)m1;
+                    float w2 = dw * (float)sc2 * (float)hi - dmin * (float)m2;
                     sum += w1 * x[b * 256 + gp * 64 + l];
                     sum += w2 * x[b * 256 + gp * 64 + 32 + l];
                 }

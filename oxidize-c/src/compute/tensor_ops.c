@@ -197,20 +197,16 @@ void oc_tensor_softmax_online_f32(const float *a, float *out, size_t n)
     /* Online softmax: track max and sum in one pass. */
     float max_val = a[0];
     float sum = 1.0f;
-    out[0] = 1.0f;
     for (size_t i = 1; i < n; i++) {
         float new_max = a[i] > max_val ? a[i] : max_val;
         float e = expf(a[i] - new_max);
         float rescale = expf(max_val - new_max);
         sum = sum * rescale + e;
-        for (size_t j = 0; j < i; j++)
-            out[j] *= rescale;
-        out[i] = e;
         max_val = new_max;
     }
     if (sum == 0.0f) sum = 1.0f;
     float inv = 1.0f / sum;
-    for (size_t i = 0; i < n; i++) out[i] *= inv;
+    for (size_t i = 0; i < n; i++) out[i] = expf(a[i] - max_val) * inv;
 }
 
 void oc_tensor_softmax_temp_f32(const float *a, float *out, size_t n, float temp)

@@ -266,36 +266,39 @@ OcError oc_merge_slerp(const char *path_a, const char *path_b,
 
         size_t n = 1;
         for (uint32_t d = 0; d < ta->n_dims; d++) n *= ta->dims[d];
+        size_t nb = 1;
+        for (uint32_t d = 0; d < tb->n_dims; d++) nb *= tb->dims[d];
+        if (nb != n) { e = OC_ERR_FORMAT; break; }
 
         float *va = dequant_tensor(&mfa, ta);
         float *vb = dequant_tensor(&mfb, tb);
         if (!va || !vb) { free(va); free(vb); e = OC_ERR_FORMAT; break; }
 
-        /* SLERP: w_a = sin((1-t)θ)/sin(θ), w_b = sin(tθ)/sin(θ); linear
-         * interpolation when θ or either value is near zero. */
+        /* SLERP over each tensor as one vector, as oxidize-merge's
+         * slerp_f32 does (a per-element angle is only ever 0 or π). Near
+         * θ = 0 or π, sin θ is lost in rounding and the weights blow up, so
+         * blend linearly when |cos θ| > 0.9995 (mergekit's DOT_THRESHOLD)
+         * or either tensor is all zeros. */
         float *merged = malloc(n * sizeof(float));
         if (merged) {
+            double dot = 0.0, norm_a = 0.0, norm_b = 0.0;
             for (size_t j = 0; j < n; j++) {
-                float a = va[j], b = vb[j];
-                float dot = a * b;
-                float norm_a = fabsf(a);
-                float norm_b = fabsf(b);
-                if (norm_a < 1e-10f || norm_b < 1e-10f) {
-                    merged[j] = (1.0f - t) * a + t * b;
-                } else {
-                    float cos_theta = dot / (norm_a * norm_b);
-                    if (cos_theta > 1.0f) cos_theta = 1.0f;
-                    if (cos_theta < -1.0f) cos_theta = -1.0f;
-                    float theta = acosf(cos_theta);
-                    if (theta < 1e-6f) {
-                        merged[j] = (1.0f - t) * a + t * b;
-                    } else {
-                        float sin_theta = sinf(theta);
-                        float w_a = sinf((1.0f - t) * theta) / sin_theta;
-                        float w_b = sinf(t * theta) / sin_theta;
-                        merged[j] = w_a * a + w_b * b;
-                    }
-                }
+                dot    += (double)va[j] * vb[j];
+                norm_a += (double)va[j] * va[j];
+                norm_b += (double)vb[j] * vb[j];
+            }
+            double denom = sqrt(norm_a) * sqrt(norm_b);
+            double cos_theta = denom > 0.0 ? dot / denom : 1.0;
+            if (fabs(cos_theta) > 0.9995) {
+                for (size_t j = 0; j < n; j++)
+                    merged[j] = (1.0f - t) * va[j] + t * vb[j];
+            } else {
+                double theta = acos(cos_theta);
+                double sin_theta = sin(theta);
+                double w_a = sin((1.0 - t) * theta) / sin_theta;
+                double w_b = sin((double)t * theta) / sin_theta;
+                for (size_t j = 0; j < n; j++)
+                    merged[j] = (float)(w_a * va[j] + w_b * vb[j]);
             }
             e = write_merged_tensor(&w, ta, merged, n);
             free(merged);

@@ -64,7 +64,8 @@ OcError oc_vision_prompt_render(const OcVisionPrompt *vp, char *out, size_t out_
             if (written < 0 || (size_t)written >= out_size - pos) return OC_ERR_OOM;
             pos += written;
         }
-        if (pos < out_size) { out[pos++] = '\n'; }
+        if (pos + 1 >= out_size) return OC_ERR_OOM;
+        out[pos++] = '\n';
         break;
     case OC_VP_FORMAT_INTERNVL:
         written = snprintf(out + pos, out_size - pos, "<image>");

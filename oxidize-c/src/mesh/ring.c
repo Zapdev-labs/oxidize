@@ -94,6 +94,7 @@ uint32_t oc_ring_self_idx(const OcRing *ring)
 OcError oc_ring_stats(const OcRing *ring, OcRingStats *out_stats)
 {
     if (!ring || !out_stats) return OC_ERR_INVALID_ARG;
+    if (ring->n_nodes == 0) return OC_ERR_MODEL;
     memset(out_stats, 0, sizeof(*out_stats));
     uint32_t next = (ring->self_idx + 1) % ring->n_nodes;
     uint32_t prev = (ring->self_idx + ring->n_nodes - 1) % ring->n_nodes;

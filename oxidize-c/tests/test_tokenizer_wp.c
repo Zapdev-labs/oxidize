@@ -393,3 +393,28 @@ Test(tokenizer_wp, dispatch_by_model_key_bert)
     oc_gguf_free(&gguf);
     free(buf);
 }
+
+#if defined(__linux__) && (defined(__SANITIZE_ADDRESS__) || \
+    (defined(__has_feature) && __has_feature(address_sanitizer)))
+#include <sanitizer/lsan_interface.h>
+#define OC_TEST_WP_HAS_LSAN 1
+#else
+#define OC_TEST_WP_HAS_LSAN 0
+#endif
+
+/* A failed constructor must release the vocab hashtable it allocated: the
+ * tokenizer struct lives in the caller's arena and is never returned. */
+Test(tokenizer_wp, new_failure_frees_vocab_table)
+{
+    OcArena *arena = oc_arena_new(0);
+    cr_assert_not_null(arena);
+    const char *vocab[] = { "a", NULL };
+    OcWordPieceTokenizer *wp = NULL;
+    cr_assert_neq(oc_wp_new(vocab, 2, arena, &wp), OC_OK);
+    cr_assert_null(wp);
+    oc_arena_free(arena);
+#if OC_TEST_WP_HAS_LSAN
+    cr_assert_eq(__lsan_do_recoverable_leak_check(), 0,
+                 "oc_wp_new leaked its vocab hashtable");
+#endif
+}

@@ -132,7 +132,7 @@ Test(election, request_vote_granted_for_higher_priority)
     OcElectionState *s = NULL;
     cr_assert_eq(oc_election_init(&cfg, 1, &s), OC_OK);
     bool granted = false;
-    cr_assert_eq(oc_election_request_vote(s, 2, 1, &granted), OC_OK);
+    cr_assert_eq(oc_election_request_vote(s, 2, 2, 1, &granted), OC_OK);
     cr_assert(granted);
     cr_assert_eq(s->voted_for, 2u);
     cr_assert_eq(s->current_term, 1u);
@@ -148,7 +148,7 @@ Test(election, request_vote_rejected_for_lower_priority)
     cr_assert_eq(oc_election_init(&cfg, 10, &s), OC_OK);
     bool granted = true;
     /* candidate_id 5 < self_id 10, same priority 5 → loses tie-break. */
-    cr_assert_eq(oc_election_request_vote(s, 5, 1, &granted), OC_OK);
+    cr_assert_eq(oc_election_request_vote(s, 5, 5, 1, &granted), OC_OK);
     cr_assert_not(granted);
     cr_assert_eq(s->voted_for, 0u);
     oc_election_free(s);
@@ -160,7 +160,7 @@ Test(election, request_vote_rejects_stale_term)
     cr_assert_eq(oc_election_init(NULL, 1, &s), OC_OK);
     s->current_term = 5;
     bool granted = true;
-    cr_assert_eq(oc_election_request_vote(s, 2, 3, &granted), OC_OK);
+    cr_assert_eq(oc_election_request_vote(s, 2, 0, 3, &granted), OC_OK);
     cr_assert_not(granted);
     cr_assert_eq(s->current_term, 5u);
     oc_election_free(s);
@@ -173,7 +173,7 @@ Test(election, request_vote_adopts_higher_term)
     s->current_term = 3;
     s->voted_for    = 99;
     bool granted = false;
-    cr_assert_eq(oc_election_request_vote(s, 2, 7, &granted), OC_OK);
+    cr_assert_eq(oc_election_request_vote(s, 2, 0, 7, &granted), OC_OK);
     cr_assert(granted);
     cr_assert_eq(s->current_term, 7u);
     cr_assert_eq(s->voted_for, 2u);
@@ -188,13 +188,43 @@ Test(election, request_vote_double_vote_rejected)
     OcElectionState *s = NULL;
     cr_assert_eq(oc_election_init(&cfg, 1, &s), OC_OK);
     bool granted = false;
-    cr_assert_eq(oc_election_request_vote(s, 2, 1, &granted), OC_OK);
+    cr_assert_eq(oc_election_request_vote(s, 2, 1, 1, &granted), OC_OK);
     cr_assert(granted);
     /* Second vote in the same term for a different candidate. */
     granted = true;
-    cr_assert_eq(oc_election_request_vote(s, 3, 1, &granted), OC_OK);
+    cr_assert_eq(oc_election_request_vote(s, 3, 1, 1, &granted), OC_OK);
     cr_assert_not(granted);
     cr_assert_eq(s->voted_for, 2u);
+    oc_election_free(s);
+}
+
+Test(election, request_vote_higher_priority_beats_higher_id)
+{
+    OcElectionConfig cfg;
+    oc_election_config_init(&cfg);
+    cfg.node_priority = 5;
+    OcElectionState *s = NULL;
+    cr_assert_eq(oc_election_init(&cfg, 10, &s), OC_OK);
+    bool granted = false;
+    /* candidate 2 has priority 9 > 5, so its lower id does not matter. */
+    cr_assert_eq(oc_election_request_vote(s, 2, 9, 1, &granted), OC_OK);
+    cr_assert(granted);
+    cr_assert_eq(s->voted_for, 2u);
+    oc_election_free(s);
+}
+
+Test(election, request_vote_lower_priority_loses_despite_higher_id)
+{
+    OcElectionConfig cfg;
+    oc_election_config_init(&cfg);
+    cfg.node_priority = 5;
+    OcElectionState *s = NULL;
+    cr_assert_eq(oc_election_init(&cfg, 1, &s), OC_OK);
+    bool granted = true;
+    /* candidate 9 has priority 0 < 5, so its higher id does not matter. */
+    cr_assert_eq(oc_election_request_vote(s, 9, 0, 1, &granted), OC_OK);
+    cr_assert_not(granted);
+    cr_assert_eq(s->voted_for, 0u);
     oc_election_free(s);
 }
 
@@ -261,6 +291,29 @@ Test(election, heartbeat_ignores_stale_term)
     cr_assert_eq(oc_election_heartbeat(s, 2, 3), OC_OK);
     cr_assert_eq(s->current_term, 5u);
     cr_assert_eq(s->leader_id, 7u);
+    oc_election_free(s);
+}
+
+Test(election, heartbeat_resets_election_timer)
+{
+    OcElectionConfig cfg;
+    oc_election_config_init(&cfg);
+    cfg.election_timeout_ms = 1000;
+    OcElectionState *s = NULL;
+    cr_assert_eq(oc_election_init(&cfg, 1, &s), OC_OK);
+    cr_assert_eq(oc_election_tick(s, 100), OC_OK);   /* timer starts at 100 */
+    cr_assert_eq(oc_election_tick(s, 900), OC_OK);
+    cr_assert_eq(oc_election_heartbeat(s, 2, 1), OC_OK);
+    /* 1000 ms after the timer start, but only 200 ms after the heartbeat
+     * (stamped by the next tick): the leader is alive, no election. */
+    cr_assert_eq(oc_election_tick(s, 1100), OC_OK);
+    cr_assert_eq(s->role, OC_ELECTION_FOLLOWER);
+    cr_assert_eq(oc_election_tick(s, 1800), OC_OK);
+    cr_assert_eq(s->role, OC_ELECTION_FOLLOWER);
+    cr_assert_eq(s->leader_id, 2u);
+    /* Heartbeats stop: the timeout counts from the last one. */
+    cr_assert_eq(oc_election_tick(s, 2200), OC_OK);
+    cr_assert_eq(s->role, OC_ELECTION_CANDIDATE);
     oc_election_free(s);
 }
 

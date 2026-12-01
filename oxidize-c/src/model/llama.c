@@ -509,6 +509,10 @@ static OcError parse_config(const OcGgufFile *f, const char *arch_str,
              * Dispatched to arch_forward.c; rope_dim comes from
              * rope.dimension_count metadata (falls back to head_dim). */
             cfg->uses_par_attn = true;
+            /* HF GPTNeoXConfig defaults use_parallel_residual to true. */
+            cfg->use_parallel_residual = true;
+            snprintf(key, sizeof(key), "%suse_parallel_residual", prefix);
+            (void)oc_gguf_metadata_get_bool(f, key, &cfg->use_parallel_residual);
         }
     }
     /* YaRN: read from GGUF metadata if present. */
@@ -848,9 +852,10 @@ static OcError parse_config(const OcGgufFile *f, const char *arch_str,
             cfg->mla_q_rope_dim = cfg_u32(f, key, 64);
             cfg->mla_kv_nope_head_dim = mla_key_len - cfg->mla_q_rope_dim;
             cfg->mla_v_head_dim = cfg->mla_kv_nope_head_dim;
-            /* For MLA, head_dim is the full per-head dim. */
-            cfg->head_dim = mla_key_len;
-            cfg->kv_head_dim = mla_key_len;
+            /* head_dim is the per-head Q/K width (nope + rope); these
+             * GGUFs store the cached latent width (kv_lora + rope) in
+             * attention.key_length instead. */
+            key_len = mla_key_len;
             cfg->n_head_kv = 1; /* MLA uses MQA (single KV head) */
         }
     }
@@ -7301,7 +7306,7 @@ static void prefill_qwen35_attention(OcLlamaSession *s, uint32_t layer,
     /* Per-token QK-norm + RoPE + KV store. Every token is independent, and at
      * a 512-token chunk this is 512*24 head-sized RMSNorms — enough that
      * running it on one thread showed up as half the cost of the whole
-     * full-attention layer. Each worker needs its own head-sized scratch, so
+     * full-attention layer. Each worker needs its own scratch, so
      * reserve it up front (a failure inside the region could not be reported)
      * and fall back to serial if the pool cannot provide it. */
     const uint32_t qk_rope_len =
@@ -7317,7 +7322,7 @@ static void prefill_qwen35_attention(OcLlamaSession *s, uint32_t layer,
                          c->n_ctx, qk_rope_len,
                          c->yarn_factor, c->yarn_orig_ctx,
                          c->rope_norm_pairs };
-    const size_t qk_scratch = hd * sizeof(float);
+    const size_t qk_scratch = 3 * hd * sizeof(float);
     bool qk_serial = false;
     const size_t nt = oc_parallel_n_threads();
     for (size_t t = 0; t < nt; t++) {

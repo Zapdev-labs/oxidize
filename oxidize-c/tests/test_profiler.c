@@ -116,6 +116,17 @@ Test(prof, scope)
     cr_assert(p.entries[OC_PROF_SAMPLING].total_ns > 0);
 }
 
+Test(prof, profile_scope_macro_records_at_scope_exit)
+{
+    OcProfiler p;
+    oc_profiler_init(&p);
+    {
+        OC_PROFILE_SCOPE(&p, OC_PROF_MLP_UP);
+        cr_assert_eq(p.entries[OC_PROF_MLP_UP].count, 0);
+    }
+    cr_assert_eq(p.entries[OC_PROF_MLP_UP].count, 1);
+}
+
 Test(prof, now_ns)
 {
     uint64_t t1 = oc_prof_now_ns();

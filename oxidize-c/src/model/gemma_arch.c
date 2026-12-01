@@ -23,6 +23,7 @@ OcError oc_gemma_config_init(OcGemmaConfig *cfg)
     cfg->vocab_size       = 256000;
     cfg->embedding_scale  = sqrtf((float)cfg->hidden_dim);
     cfg->rope_theta       = 10000.0f;
+    cfg->max_position     = 8192;
     return OC_OK;
 }
 
@@ -41,10 +42,13 @@ OcError oc_gemma_model_init(OcGemmaModel *model, const OcGemmaConfig *cfg)
         return OC_ERR_INVALID_ARG;
     }
 
-    /* If embedding_scale was not set (caller passed a partial config),
-     * default to sqrt(hidden_dim). */
+    /* If embedding_scale or max_position was not set (caller passed a partial
+     * config), fall back to the defaults from oc_gemma_config_init(). */
     if (model->config.embedding_scale <= 0.0f) {
         model->config.embedding_scale = sqrtf((float)model->config.hidden_dim);
+    }
+    if (model->config.max_position == 0) {
+        model->config.max_position = 8192;
     }
 
     model->layers = calloc(model->config.n_layers, sizeof(OcGemmaLayer));
@@ -95,6 +99,8 @@ OcError oc_gemma_forward(OcGemmaModel *model, uint32_t token, float *logits)
 {
     if (!model || !model->initialized || !logits) return OC_ERR_INVALID_ARG;
     if (model->config.vocab_size == 0) return OC_ERR_MODEL;
+    if (model->kv_seq_len >= model->config.max_position)
+        return OC_ERR_INVALID_ARG;
 
     OcGemmaConfig *cfg = &model->config;
     size_t h = cfg->hidden_dim;
@@ -121,17 +127,24 @@ OcError oc_gemma_forward(OcGemmaModel *model, uint32_t token, float *logits)
         memset(hidden, 0, h * sizeof(float));
     }
 
-    /* Static KV cache for single-token decode. */
-    static float *s_keys = NULL;
-    static float *s_values = NULL;
-    static size_t s_kv_cap = 0;
-    static size_t s_seq_len = 0;
-    if (s_kv_cap == 0) {
-        s_kv_cap = 256;
-        s_keys = calloc(s_kv_cap * kv_len, sizeof(float));
-        s_values = calloc(s_kv_cap * kv_len, sizeof(float));
-        s_seq_len = 0;
+    if (!model->kv_cache_k) {
+        size_t cache_len = (size_t)cfg->n_layers * cfg->max_position
+                         * kv_len;
+        model->kv_cache_k = calloc(cache_len, sizeof(float));
+        model->kv_cache_v = calloc(cache_len, sizeof(float));
+        if (!model->kv_cache_k || !model->kv_cache_v) {
+            free(model->kv_cache_k);
+            free(model->kv_cache_v);
+            model->kv_cache_k = NULL;
+            model->kv_cache_v = NULL;
+            free(hidden);
+            return OC_ERR_OOM;
+        }
+        model->kv_cache_cap = cfg->max_position;
+        model->kv_seq_len = 0;
     }
+    size_t cap = model->kv_cache_cap;
+    size_t pos = model->kv_seq_len;
 
     for (uint32_t li = 0; li < cfg->n_layers; li++) {
         OcGemmaLayer *layer = &model->layers[li];
@@ -174,7 +187,6 @@ OcError oc_gemma_forward(OcGemmaModel *model, uint32_t token, float *logits)
             }
 
         /* RoPE. */
-        size_t pos = s_seq_len;
         float theta = cfg->rope_theta;
         for (size_t hh = 0; hh < n_heads; hh++) {
             float *qh = q + hh * hd;
@@ -196,19 +208,16 @@ OcError oc_gemma_forward(OcGemmaModel *model, uint32_t token, float *logits)
         }
 
         /* KV cache append. */
-        if (s_seq_len < s_kv_cap) {
-            size_t off = s_seq_len * kv_len;
-            memcpy(s_keys + off, k, kv_size * sizeof(float));
-            memcpy(s_values + off, v, kv_size * sizeof(float));
-            s_seq_len++;
-        }
+        float *layer_k = model->kv_cache_k + (size_t)li * cap * kv_len;
+        float *layer_v = model->kv_cache_v + (size_t)li * cap * kv_len;
+        memcpy(layer_k + pos * kv_len, k, kv_size * sizeof(float));
+        memcpy(layer_v + pos * kv_len, v, kv_size * sizeof(float));
 
         /* Attention decode. */
         float *attn_out = calloc(q_size, sizeof(float));
         if (!attn_out) { free(hidden); free(normed); free(q); free(k); free(v); return OC_ERR_OOM; }
-        if (s_seq_len > 0)
-            oc_flash_attention_decode_heads_f32(q, s_keys, s_values,
-                s_seq_len, hd, kv_len, n_heads, n_kv_heads, attn_out);
+        oc_flash_attention_decode_heads_f32(q, layer_k, layer_v,
+            pos + 1, hd, kv_len, n_heads, n_kv_heads, attn_out);
 
         /* Output proj + residual. */
         float *attn_resid = calloc(h, sizeof(float));
@@ -266,6 +275,8 @@ OcError oc_gemma_forward(OcGemmaModel *model, uint32_t token, float *logits)
         free(gate_out); free(up_out); free(act); free(mlp_out);
     }
 
+    model->kv_seq_len++;
+
     /* Final norm + output. */
     float *normed = malloc(h * sizeof(float));
     if (!normed) { free(hidden); return OC_ERR_OOM; }
@@ -300,5 +311,7 @@ void oc_gemma_free(OcGemmaModel *model)
     free(model->tok_emb);
     free(model->output_norm);
     free(model->output);
+    free(model->kv_cache_k);
+    free(model->kv_cache_v);
     memset(model, 0, sizeof(*model));
 }

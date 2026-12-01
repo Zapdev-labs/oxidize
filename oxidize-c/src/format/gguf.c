@@ -1128,6 +1128,7 @@ OcError oc_gguf_map_open_flags(const char *path, unsigned flags,
                     case OC_GGUF_MT_STRING:
                         dv->v.str.data = oc_arena_dup_n(unified_arena,
                             sv->v.str.data ? sv->v.str.data : "", sv->v.str.len);
+                        if (!dv->v.str.data) goto oom_split;
                         dv->v.str.len = sv->v.str.len;
                         break;
                     case OC_GGUF_MT_ARRAY: {
@@ -1153,6 +1154,7 @@ OcError oc_gguf_map_open_flags(const char *path, unsigned flags,
                                         unified_arena,
                                         sv->v.arr.values[j].v.str.data ? sv->v.arr.values[j].v.str.data : "",
                                         sv->v.arr.values[j].v.str.len);
+                                    if (!dv->v.arr.values[j].v.str.data) goto oom_split;
                                     dv->v.arr.values[j].v.str.len = sv->v.arr.values[j].v.str.len;
                                 } else {
                                     /* Numeric/bool: copy the union by value. */
@@ -1280,6 +1282,7 @@ OcError oc_gguf_map_open_flags(const char *path, unsigned flags,
                 case OC_GGUF_MT_STRING:
                     dv->v.str.data = oc_arena_dup_n(unified_arena,
                         sv->v.str.data ? sv->v.str.data : "", sv->v.str.len);
+                    if (!dv->v.str.data) goto oom_single;
                     dv->v.str.len = sv->v.str.len;
                     break;
                 case OC_GGUF_MT_ARRAY: {
@@ -1302,6 +1305,7 @@ OcError oc_gguf_map_open_flags(const char *path, unsigned flags,
                                     unified_arena,
                                     sv->v.arr.values[j].v.str.data ? sv->v.arr.values[j].v.str.data : "",
                                     sv->v.arr.values[j].v.str.len);
+                                if (!dv->v.arr.values[j].v.str.data) goto oom_single;
                                 dv->v.arr.values[j].v.str.len = sv->v.arr.values[j].v.str.len;
                             } else {
                                 dv->v.arr.values[j].v = sv->v.arr.values[j].v;

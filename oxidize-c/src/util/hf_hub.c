@@ -382,7 +382,9 @@ static OcError parse_url(const char *url,
          * downgrading an https:// URL would leak the bearer token in
          * cleartext and fetch unauthenticated content. Point api_base at
          * an explicit http:// TLS-terminating proxy or mirror instead. */
-        oc_log_warn("hf: refusing https:// URL %s (no TLS support)", url);
+        oc_log_warn("hf: refusing https:// URL %s (no TLS support); "
+                    "set HF_ENDPOINT to an http:// Hub mirror or "
+                    "TLS-terminating proxy", url);
         return OC_ERR_INVALID_ARG;
     }
     /* Find end of host:port (first '/' or end). */
@@ -698,10 +700,11 @@ static OcError http_get_body(const char *url, const char *bearer_token,
     }
     if (!hdr_end) { free(raw); return OC_ERR_FORMAT; }
 
-    /* Parse status line. */
+    /* Parse the status line only; `raw` is not NUL-terminated. */
     int status = 0;
     if (raw_len >= 12 && strncmp(raw, "HTTP/", 5) == 0) {
-        const char *sp = strchr(raw, ' ');
+        const char *eol = memchr(raw, '\r', (size_t)(hdr_end - raw));
+        const char *sp = memchr(raw, ' ', (size_t)(eol - raw));
         if (sp) status = atoi(sp + 1);
     }
     if (status != 200 && status != 206) {
@@ -806,7 +809,8 @@ OcError oc_hf_list_models(const OcHfConfig *cfg,
     free(body);
 
     size_t written = 0;
-    for (size_t i = 0; i < found && written < *inout_count; i++) {
+    size_t i = 0;
+    for (; i < found && written < *inout_count; i++) {
         if (!names[i]) continue;
         if (!oc_hf_is_gguf(names[i])) { free(names[i]); continue; }
 
@@ -830,8 +834,8 @@ OcError oc_hf_list_models(const OcHfConfig *cfg,
         written++;
         free(names[i]);
     }
-    /* Free any remaining we didn't write. */
-    for (size_t i = written; i < found; i++) free(names[i]);
+    /* Free the names the loop stopped before reaching. */
+    for (; i < found; i++) free(names[i]);
 
     *inout_count = written;
     return OC_OK;
@@ -967,13 +971,25 @@ static OcError http_download_stream(const char *url, const char *bearer,
     /* Parse status. */
     int status = 0;
     if (hdr_len >= 12 && strncmp(hdr, "HTTP/", 5) == 0) {
-        const char *sp = strchr(hdr, ' ');
+        const char *eol = memchr(hdr, '\r', body_start);
+        const char *sp = memchr(hdr, ' ', (size_t)(eol - hdr));
         if (sp) status = atoi(sp + 1);
     }
     if (status != 200 && status != 206) {
         close(conn.fd);
         oc_log_warn("hf: HTTP %d for %s", status, url);
         return OC_ERR_NETWORK;
+    }
+    /* 200 to a Range request is the whole file: drop the partial bytes
+     * already on disk and in the hash instead of appending after them. */
+    if (status == 200 && resume_from > 0) {
+        if (ftruncate(fileno(out), 0) != 0) {
+            close(conn.fd);
+            return OC_ERR_IO;
+        }
+        rewind(out);
+        if (sha) oc_sha256_init(sha);
+        resume_from = 0;
     }
 
     /* Parse Content-Length. */

@@ -61,7 +61,8 @@ typedef struct OcNode {
  * Free with oc_node_free. */
 OcError oc_node_init(const OcNodeConfig *config, OcNode **out);
 
-/* Free the node and its owned storage. Safe on NULL / already-freed. */
+/* Free the node and its owned storage. Safe on NULL; the pointer is
+ * invalid afterwards, so do not free it twice. */
 void oc_node_free(OcNode *node);
 
 /* ─── Connection management ────────────────────────────────────────── */

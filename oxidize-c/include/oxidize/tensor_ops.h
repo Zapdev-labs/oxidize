@@ -109,7 +109,8 @@ void oc_tensor_repeat_row_f32(const float *row, float *out,
 /* Naive softmax: out = softmax(a). n elements. */
 void oc_tensor_softmax_f32(const float *a, float *out, size_t n);
 
-/* Online softmax (flash attention style): single pass, O(1) extra memory. */
+/* Online softmax (flash attention style): max and normalizer in one fused
+ * pass, then one output pass. O(n) time, O(1) extra memory. */
 void oc_tensor_softmax_online_f32(const float *a, float *out, size_t n);
 
 /* Softmax with temperature: out = softmax(a / temperature). */

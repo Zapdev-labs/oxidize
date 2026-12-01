@@ -482,7 +482,7 @@ OcLoraPlanError oc_lora_plan_application(const char *const *base_tensor_names,
 
     OcLoraTarget *targets = calloc(max_targets, sizeof(OcLoraTarget));
     if (!targets) return OC_LORA_PLAN_INVALID_ARG;
-    size_t n_targets = 0;
+    out_plan->targets = targets;
 
     /* For each lora_a, find the matching lora_b. */
     for (size_t i = 0; i < n_a; i++) {
@@ -496,20 +496,22 @@ OcLoraPlanError oc_lora_plan_application(const char *const *base_tensor_names,
             strip_suffix(b_names[j], suffix_b, &b_base_len);
             if (b_base_len == a_base_len &&
                 strncmp(b_bases[j], a_base, a_base_len) == 0) {
-                char *base_str = malloc(a_base_len + 1);
-                memcpy(base_str, a_base, a_base_len);
-                base_str[a_base_len] = '\0';
-
-                targets[n_targets].base_tensor = base_str;
-                targets[n_targets].lora_a_tensor = strdup(a_names[i]);
-                targets[n_targets].lora_b_tensor = strdup(b_names[j]);
-                n_targets++;
+                OcLoraTarget *t = &targets[out_plan->n_targets++];
+                t->base_tensor = malloc(a_base_len + 1);
+                t->lora_a_tensor = strdup(a_names[i]);
+                t->lora_b_tensor = strdup(b_names[j]);
+                if (!t->base_tensor || !t->lora_a_tensor || !t->lora_b_tensor) {
+                    oc_lora_plan_free(out_plan);
+                    return OC_LORA_PLAN_INVALID_ARG;
+                }
+                memcpy(t->base_tensor, a_base, a_base_len);
+                t->base_tensor[a_base_len] = '\0';
                 found_b = true;
                 break;
             }
         }
         if (!found_b) {
-            free(targets);
+            oc_lora_plan_free(out_plan);
             return OC_LORA_PLAN_MISSING_PAIR_FOR_A;
         }
     }
@@ -531,14 +533,19 @@ OcLoraPlanError oc_lora_plan_application(const char *const *base_tensor_names,
             }
         }
         if (!found_a) {
-            free(targets);
+            oc_lora_plan_free(out_plan);
             return OC_LORA_PLAN_MISSING_PAIR_FOR_B;
         }
     }
 
     /* Find missing base tensors. */
+    size_t n_targets = out_plan->n_targets;
     char **missing = calloc(n_targets + 1, sizeof(char *));
-    size_t n_missing = 0;
+    if (!missing) {
+        oc_lora_plan_free(out_plan);
+        return OC_LORA_PLAN_INVALID_ARG;
+    }
+    out_plan->missing_base_tensors = missing;
     for (size_t i = 0; i < n_targets; i++) {
         bool found = false;
         for (size_t j = 0; j < n_base; j++) {
@@ -549,15 +556,15 @@ OcLoraPlanError oc_lora_plan_application(const char *const *base_tensor_names,
             }
         }
         if (!found) {
-            missing[n_missing] = strdup(targets[i].base_tensor);
-            n_missing++;
+            missing[out_plan->n_missing] = strdup(targets[i].base_tensor);
+            if (!missing[out_plan->n_missing]) {
+                oc_lora_plan_free(out_plan);
+                return OC_LORA_PLAN_INVALID_ARG;
+            }
+            out_plan->n_missing++;
         }
     }
 
-    out_plan->targets = targets;
-    out_plan->n_targets = n_targets;
-    out_plan->missing_base_tensors = missing;
-    out_plan->n_missing = n_missing;
     return OC_LORA_PLAN_OK;
 }
 

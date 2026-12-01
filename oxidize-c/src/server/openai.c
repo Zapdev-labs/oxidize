@@ -20,6 +20,7 @@
 #include "oxidize/llama.h"
 #include "oxidize/log.h"
 #include "oxidize/model.h"
+#include "oxidize/realtime.h"
 #include "oxidize/sampling.h"
 #include "oxidize/scheduler.h"
 #include "oxidize/version.h"
@@ -46,18 +47,20 @@ static OcPromptPrefixCache g_prompt_prefix_cache = {
     .mutex = PTHREAD_MUTEX_INITIALIZER,
 };
 
+/* --kv-type or the tuning plan, else the CLI's resolution: OX_KV_TYPE, else
+ * Q8 at 8K and RQ at 128K. session_init() only reads the environment and
+ * would allocate a dense f32 cache for a long-context server. Shared by the
+ * HTTP routes and realtime sessions. `st->model` must be non-NULL. */
+static OcKvCacheType openai_kv_type(const OcOpenaiState *st)
+{
+    if (st->kv_set) return st->kv_type;
+    return oc_llama_select_kv_type(st->model->cfg.n_ctx, NULL);
+}
+
 static OcError openai_session_init(OcOpenaiState *st, OcLlamaSession *sess)
 {
-    if (st != NULL && st->kv_set)
-        return oc_llama_session_init_kv(st->model, sess, st->kv_type);
-    /* Same resolution as the CLI: OX_KV_TYPE, else Q8 at 8K and RQ at 128K.
-     * session_init() only reads the environment and would allocate a dense
-     * f32 cache for a long-context server. */
-    if (st != NULL && st->model != NULL) {
-        OcKvCacheType kv = oc_llama_select_kv_type(st->model->cfg.n_ctx, NULL);
-        return oc_llama_session_init_kv(st->model, sess, kv);
-    }
-    return oc_llama_session_init(st != NULL ? st->model : NULL, sess);
+    if (st == NULL || st->model == NULL) return OC_ERR_INVALID_ARG;
+    return oc_llama_session_init_kv(st->model, sess, openai_kv_type(st));
 }
 
 static size_t openai_prefill_chunk(const OcOpenaiState *st)
@@ -1232,10 +1235,38 @@ void oc_openai_handler(const OcHttpRequest *req,
      * when body_len > 0. Handlers always return malloc'd buffers. */
 }
 
+/* GET /v1/realtime after the WebSocket handshake: one OpenAI Realtime
+ * session per connection, sharing g_generation_mutex with the HTTP routes. */
+static void openai_realtime_upgrade(int fd, const OcHttpRequest *req,
+                                    void *user_data)
+{
+    (void)req;
+    OcOpenaiState *st = user_data;
+    bool loaded = st != NULL && st->model_loaded && st->model != NULL;
+    OcWsSession ws;
+    if (oc_ws_session_init(&ws, fd) != OC_OK) return;
+    OcRealtimeSession rs;
+    pthread_mutex_lock(&g_generation_mutex);
+    OcError e = loaded
+        ? oc_realtime_session_init_kv(&rs, &ws, st->model, st->tokenizer,
+                                      openai_kv_type(st))
+        : oc_realtime_session_init(&rs, &ws, NULL, NULL);
+    pthread_mutex_unlock(&g_generation_mutex);
+    if (e == OC_OK) {
+        rs.inference_lock = &g_generation_mutex;
+        (void)oc_realtime_handle_session(&rs);
+        pthread_mutex_lock(&g_generation_mutex);
+        oc_realtime_session_free(&rs);
+        pthread_mutex_unlock(&g_generation_mutex);
+    }
+    oc_ws_session_free(&ws);
+}
+
 void oc_openai_attach_http(OcHttpServer *srv, OcOpenaiState *st)
 {
     if (srv == NULL) return;
     oc_http_server_set_stream_authorizer(srv, oc_openai_stream_authorize);
+    oc_http_server_set_upgrade_handler(srv, "/v1/realtime", openai_realtime_upgrade);
     if (st == NULL || st->mw == NULL) return;
     char cors[384];
     if (oc_middleware_cors_headers(st->mw, cors, sizeof(cors)) > 0)

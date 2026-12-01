@@ -17,8 +17,12 @@
  *   [ metadata_kv ... ]          (each: key-string, value_type:u32, value)
  *   [ tensor_info ... ]          (each: name-string, n_dims:u32, dims:u64[],
  *                                 type:u32, offset:u64)
- *   [ padding to 32-byte alignment ]
- *   [ tensor_data ... ]
+ *   [ padding to ALIGNMENT ]
+ *   [ tensor_data ... ]          (each tensor zero-padded to ALIGNMENT, so
+ *                                 every offset is a multiple of it)
+ *
+ * ALIGNMENT is the `general.alignment` u32 metadata value when one is
+ * written, else 32 (ggml's GGUF_DEFAULT_ALIGNMENT).
  *
  * String encoding: u64 length prefix + raw bytes (no NUL).
  *
@@ -69,6 +73,7 @@ typedef struct OcGgufWriter {
      * time, after all tensor infos. This matches the GGUF layout where
      * all tensor info entries precede the data section. */
     void *pending;
+    uint32_t alignment;        /* tensor data alignment (general.alignment)   */
     bool     finalized;        /* true after finalize() — further writes error */
     bool     owns_fp;          /* true when we fopen'd fp (not caller-provided) */
 } OcGgufWriter;
@@ -90,8 +95,11 @@ OcError oc_gguf_writer_init(const char *path, const char *arch_name,
  * internal metadata count. Must be called AFTER init() and BEFORE
  * add_tensor() (metadata precedes tensor info in the GGUF layout).
  *
+ * `general.alignment` is accepted only through add_uint32() with a power of
+ * two, and sets the tensor data alignment (as in ggml's gguf.cpp).
+ *
  * Returns OC_OK, OC_ERR_IO, OC_ERR_INVALID_ARG (NULL writer / NULL key /
- * writer finalized / tensors already added). */
+ * writer finalized / tensors already added / invalid general.alignment). */
 
 OcError oc_gguf_writer_add_string(OcGgufWriter *w, const char *key,
                                   const char *value);
@@ -110,10 +118,9 @@ OcError oc_gguf_writer_add_array_string(OcGgufWriter *w, const char *key,
 
 /* ─── Tensor writer ──────────────────────────────────────────────────────
  *
- * Writes a tensor info entry (name, n_dims, dims, type, offset) and the
- * raw tensor data. The data section is aligned to a 32-byte boundary; this
- * function inserts padding as needed. Must be called AFTER all metadata
- * writes and BEFORE finalize().
+ * Writes a tensor info entry (name, n_dims, dims, type, offset) and
+ * buffers the raw tensor data; finalize() writes it padded to ALIGNMENT.
+ * Must be called AFTER all metadata writes and BEFORE finalize().
  *
  *   name      — NUL-terminated tensor name
  *   n_dims    — number of valid dimensions (1..OC_GGUF_WRITER_MAX_DIMS)

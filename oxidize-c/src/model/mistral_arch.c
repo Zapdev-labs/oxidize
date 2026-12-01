@@ -79,10 +79,28 @@ OcError oc_mistral_model_init(OcMistralModel *model, const OcMistralConfig *cfg)
     return OC_OK;
 }
 
+static void mistral_free_kv_cache(OcMistralModel *model)
+{
+    if (model->kv_cache_k) {
+        for (uint32_t i = 0; i < model->config.n_layers; i++)
+            free(model->kv_cache_k[i]);
+        free(model->kv_cache_k);
+    }
+    if (model->kv_cache_v) {
+        for (uint32_t i = 0; i < model->config.n_layers; i++)
+            free(model->kv_cache_v[i]);
+        free(model->kv_cache_v);
+    }
+    model->kv_cache_k = NULL;
+    model->kv_cache_v = NULL;
+}
+
 OcError oc_mistral_forward(OcMistralModel *model, uint32_t token, float *logits)
 {
     if (!model || !model->initialized || !logits) return OC_ERR_INVALID_ARG;
     if (model->config.vocab_size == 0) return OC_ERR_MODEL;
+    if (model->kv_seq_len >= model->config.max_position)
+        return OC_ERR_INVALID_ARG;
 
     OcMistralConfig *cfg = &model->config;
     size_t h = cfg->hidden_dim;
@@ -106,26 +124,25 @@ OcError oc_mistral_forward(OcMistralModel *model, uint32_t token, float *logits)
     else
         memset(hidden, 0, h * sizeof(float));
 
-    /* Session-scoped KV cache, stored on the model. */
+    /* Session-scoped KV cache, stored on the model. kv_cache_cap is set only
+     * once every buffer exists, so a failed attempt is retried in full. */
     if (model->kv_cache_cap == 0) {
-        model->kv_cache_cap = 256;
-        size_t kv_bytes = model->kv_cache_cap * kv_len * sizeof(float);
+        size_t cap = cfg->max_position;
+        size_t kv_bytes = cap * kv_len * sizeof(float);
         model->kv_cache_k = calloc(cfg->n_layers, sizeof(float *));
         model->kv_cache_v = calloc(cfg->n_layers, sizeof(float *));
-        if (!model->kv_cache_k || !model->kv_cache_v) {
+        bool ok = model->kv_cache_k && model->kv_cache_v;
+        for (uint32_t li = 0; ok && li < cfg->n_layers; li++) {
+            model->kv_cache_k[li] = calloc(1, kv_bytes);
+            model->kv_cache_v[li] = calloc(1, kv_bytes);
+            ok = model->kv_cache_k[li] && model->kv_cache_v[li];
+        }
+        if (!ok) {
+            mistral_free_kv_cache(model);
             free(hidden);
             return OC_ERR_OOM;
         }
-        for (uint32_t li = 0; li < cfg->n_layers; li++) {
-            model->kv_cache_k[li] = malloc(kv_bytes);
-            model->kv_cache_v[li] = malloc(kv_bytes);
-            if (!model->kv_cache_k[li] || !model->kv_cache_v[li]) {
-                free(hidden);
-                return OC_ERR_OOM;
-            }
-            memset(model->kv_cache_k[li], 0, kv_bytes);
-            memset(model->kv_cache_v[li], 0, kv_bytes);
-        }
+        model->kv_cache_cap = cap;
         model->kv_seq_len = 0;
     }
 
@@ -197,23 +214,23 @@ OcError oc_mistral_forward(OcMistralModel *model, uint32_t token, float *logits)
         }
 
         /* Append to per-layer KV cache. */
-        if (model->kv_seq_len < model->kv_cache_cap) {
-            size_t off = model->kv_seq_len * kv_len;
-            memcpy(model->kv_cache_k[li] + off, k, kv_size * sizeof(float));
-            memcpy(model->kv_cache_v[li] + off, v, kv_size * sizeof(float));
-        }
+        size_t off = model->kv_seq_len * kv_len;
+        memcpy(model->kv_cache_k[li] + off, k, kv_size * sizeof(float));
+        memcpy(model->kv_cache_v[li] + off, v, kv_size * sizeof(float));
 
         /* Flash attention decode with sliding window. */
         float *attn_out = calloc(q_size, sizeof(float));
         if (!attn_out) { free(hidden); free(normed); free(q); free(k); free(v); return OC_ERR_OOM; }
 
-        if (model->kv_seq_len > 0) {
-            /* Apply sliding window: only attend to positions within window. */
+        {
+            /* The window ends at the current token: position i attends to
+             * j with i - j < sliding_window. */
+            size_t n_cached = model->kv_seq_len + 1;
             size_t window_start = 0;
-            if (cfg->sliding_window > 0 && model->kv_seq_len > cfg->sliding_window)
-                window_start = model->kv_seq_len - cfg->sliding_window;
+            if (cfg->sliding_window > 0 && n_cached > cfg->sliding_window)
+                window_start = n_cached - cfg->sliding_window;
 
-            size_t attend_len = model->kv_seq_len - window_start;
+            size_t attend_len = n_cached - window_start;
             const float *k_ptr = model->kv_cache_k[li] + window_start * kv_len;
             const float *v_ptr = model->kv_cache_v[li] + window_start * kv_len;
 
@@ -286,8 +303,7 @@ OcError oc_mistral_forward(OcMistralModel *model, uint32_t token, float *logits)
     }
 
     /* Advance sequence position after all layers processed. */
-    if (model->kv_seq_len < model->kv_cache_cap)
-        model->kv_seq_len++;
+    model->kv_seq_len++;
 
     /* Final norm + output projection. */
     float *normed = malloc(h * sizeof(float));
@@ -324,15 +340,6 @@ void oc_mistral_free(OcMistralModel *model)
     free(model->tok_emb);
     free(model->output_norm);
     free(model->output);
-    if (model->kv_cache_k) {
-        for (uint32_t i = 0; i < model->config.n_layers; i++)
-            free(model->kv_cache_k[i]);
-        free(model->kv_cache_k);
-    }
-    if (model->kv_cache_v) {
-        for (uint32_t i = 0; i < model->config.n_layers; i++)
-            free(model->kv_cache_v[i]);
-        free(model->kv_cache_v);
-    }
+    mistral_free_kv_cache(model);
     memset(model, 0, sizeof(*model));
 }

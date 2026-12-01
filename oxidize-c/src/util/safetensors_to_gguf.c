@@ -237,6 +237,7 @@ OcError oc_safetensors_to_gguf(const OcConvertConfig *cfg)
 
         /* Expect a string key (tensor name). */
         if (*p != '"') break;
+        memset(&tensors[n_tensors], 0, sizeof(tensors[n_tensors]));
         p++; /* skip opening quote */
         size_t name_len = 0;
         while (*p && *p != '"' && name_len < 255) {
@@ -396,6 +397,12 @@ OcError oc_safetensors_to_gguf(const OcConvertConfig *cfg)
 
     /* Write tensors. */
     for (size_t i = 0; i < n_tensors; i++) {
+        /* Malformed entries are skipped like unreadable ones below: more
+         * dims than TensorInfo stores, or a byte range that ends before it
+         * starts. */
+        if (tensors[i].n_dims > 4 ||
+            tensors[i].offset_end < tensors[i].offset_start)
+            continue;
         const char *gguf_name = oc_map_tensor_name(tensors[i].name, arch);
         size_t n_elements = 1;
         for (size_t d = 0; d < tensors[i].n_dims; d++)
@@ -428,8 +435,10 @@ OcError oc_safetensors_to_gguf(const OcConvertConfig *cfg)
             uint8_t *raw = malloc(tsize);
             /* A short read would leave `raw` partly uninitialized and write
              * that garbage into the GGUF, so skip the tensor instead — same
-             * behavior as the F32 branch above. */
-            if (!raw || fread(raw, 1, tsize, st_file) != tsize) {
+             * behavior as the F32 branch above. Likewise a byte range too
+             * small for the shape. */
+            if (!raw || tsize / 2 < n_elements ||
+                fread(raw, 1, tsize, st_file) != tsize) {
                 free(raw);
                 free(f32_data);
                 continue;
@@ -446,7 +455,8 @@ OcError oc_safetensors_to_gguf(const OcConvertConfig *cfg)
             }
         } else if (strcmp(tensors[i].dtype, "BF16") == 0) {
             uint8_t *raw = malloc(tsize);
-            if (!raw || fread(raw, 1, tsize, st_file) != tsize) {
+            if (!raw || tsize / 2 < n_elements ||
+                fread(raw, 1, tsize, st_file) != tsize) {
                 free(raw);
                 free(f32_data);
                 continue;

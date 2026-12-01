@@ -91,6 +91,38 @@ Test(flash_attn, multi_head)
     cr_assert_float_eq(out[3], 7.0f, 1e-5f);
 }
 
+Test(flash_attn, multi_head_zero_kv_heads_rejected)
+{
+    float q[4] = {1, 0, 0, 1};
+    float k[2] = {1, 0};
+    float v[2] = {5, 7};
+    float out[4] = {0};
+    cr_assert_eq(oc_flash_attention_multi_head(q, k, v, 2, 0, 1, 2, out, NULL),
+                 OC_ERR_INVALID_ARG);
+}
+
+Test(flash_attn, multi_head_fewer_heads_than_kv_rejected)
+{
+    float q[2] = {1, 0};
+    float k[4] = {1, 0, 0, 1};
+    float v[4] = {5, 7, 9, 11};
+    float out[2] = {0};
+    cr_assert_eq(oc_flash_attention_multi_head(q, k, v, 1, 2, 1, 2, out, NULL),
+                 OC_ERR_INVALID_ARG);
+}
+
+Test(flash_attn, multi_head_indivisible_heads_rejected)
+{
+    /* 5 query heads over 2 KV heads: head 4 would map to KV head 2, past the
+     * [seq_len=1, n_heads_kv=2, head_dim=2] cache. */
+    float q[10] = {0};
+    float k[4] = {1, 0, 0, 1};
+    float v[4] = {5, 7, 9, 11};
+    float out[10] = {0};
+    cr_assert_eq(oc_flash_attention_multi_head(q, k, v, 5, 2, 1, 2, out, NULL),
+                 OC_ERR_INVALID_ARG);
+}
+
 /* ─── decode_heads_f32 tests ────────────────────────────────────────── */
 
 Test(flash_decode_heads, f32_basic)

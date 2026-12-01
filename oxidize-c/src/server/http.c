@@ -16,6 +16,7 @@
 #include "oxidize/http.h"
 
 #include "oxidize/log.h"
+#include "oxidize/websocket.h"
 
 #include <arpa/inet.h>
 #include <errno.h>
@@ -169,15 +170,30 @@ static bool parse_request(char *buf, size_t buf_len, OcHttpRequest *req,
         content_length = (size_t)strtoull(cl.data, NULL, 10);
     }
 
-    /* Authorization, for the auth middleware. Extracted LAST among the
-     * headers: terminating the value in place clobbers that line's '\r', so
-     * find_header's line walk must already be done. */
+    /* Values terminated in place below clobber their line's '\r', so every
+     * find_header line walk must already be done. */
+    HeaderValue upgrade = find_header(line_end + 2, sep, "Upgrade");
+    HeaderValue ws_key = find_header(line_end + 2, sep, "Sec-WebSocket-Key");
     HeaderValue auth = find_header(line_end + 2, sep, "Authorization");
     if (auth.data != NULL) {
         auth.data[auth.len] = '\0';
         req->auth_header = auth.data;
     } else {
         req->auth_header = NULL;
+    }
+    req->ws_key = NULL;
+    if (req->method == OC_HTTP_GET && ws_key.data != NULL && upgrade.data != NULL) {
+        while (upgrade.len > 0 &&
+               (upgrade.data[upgrade.len - 1] == ' ' || upgrade.data[upgrade.len - 1] == '\t'))
+            upgrade.len--;
+        while (ws_key.len > 0 &&
+               (ws_key.data[ws_key.len - 1] == ' ' || ws_key.data[ws_key.len - 1] == '\t'))
+            ws_key.len--;
+        if (upgrade.len == 9 && strncasecmp(upgrade.data, "websocket", 9) == 0 &&
+            ws_key.len > 0) {
+            ws_key.data[ws_key.len] = '\0';
+            req->ws_key = ws_key.data;
+        }
     }
     req->client_ip = NULL;   /* filled in by the worker from the peer addr */
 
@@ -309,6 +325,22 @@ static bool send_all(int fd, const char *buf, size_t len)
         else return false;
     }
     return true;
+}
+
+/* RFC 6455 §4.2.2 server handshake. */
+static bool send_upgrade_response(int fd, const char *ws_key)
+{
+    char accept[32];
+    if (oc_ws_compute_accept(ws_key, accept, sizeof(accept)) != OC_OK) return false;
+    char resp[160];
+    int n = snprintf(resp, sizeof(resp),
+                     "HTTP/1.1 101 Switching Protocols\r\n"
+                     "Upgrade: websocket\r\n"
+                     "Connection: Upgrade\r\n"
+                     "Sec-WebSocket-Accept: %s\r\n"
+                     "\r\n", accept);
+    if (n < 0 || (size_t)n >= sizeof(resp)) return false;
+    return send_all(fd, resp, (size_t)n);
 }
 
 typedef struct OcStreamHeartbeat {
@@ -449,6 +481,22 @@ static void *worker_main(void *arg)
         }
         req.client_ip = peer_ip[0] != '\0' ? peer_ip : NULL;
 
+        if (req.ws_key != NULL && srv->upgrade != NULL &&
+            srv->upgrade_path != NULL &&
+            strcmp(req.path, srv->upgrade_path) == 0) {
+            int status = 400;
+            const char *body = NULL;
+            if (srv->stream_authorize != NULL &&
+                !srv->stream_authorize(&req, &status, &body, srv->user_data)) {
+                send_simple_response(srv, fd, status, body);
+                free((void *)body);
+            } else if (send_upgrade_response(fd, req.ws_key)) {
+                srv->upgrade(fd, &req, srv->user_data);
+            }
+            close(fd);
+            continue;
+        }
+
         /* Handle CORS preflight (OPTIONS) inline. */
         if (req.method == OC_HTTP_OPTIONS) {
             send_simple_response(srv, fd, 204, "");
@@ -567,14 +615,20 @@ static OcError http_server_start(const char *host, uint16_t port,
     if (handler == NULL || out == NULL || n_threads == 0) return OC_ERR_INVALID_ARG;
     char extra_headers[sizeof(out->extra_headers)];
     OcHttpStreamAuthorize stream_authorize = NULL;
+    OcHttpUpgradeHandler upgrade = NULL;
+    const char *upgrade_path = NULL;
     if (preserve_config) {
         stream_authorize = out->stream_authorize;
+        upgrade = out->upgrade;
+        upgrade_path = out->upgrade_path;
         memcpy(extra_headers, out->extra_headers, sizeof(extra_headers));
     }
     memset(out, 0, sizeof(*out));
     if (preserve_config) {
         memcpy(out->extra_headers, extra_headers, sizeof(extra_headers));
         out->stream_authorize = stream_authorize;
+        out->upgrade = upgrade;
+        out->upgrade_path = upgrade_path;
     }
     out->handler   = handler;
     out->user_data = user_data;
@@ -666,6 +720,14 @@ void oc_http_server_set_stream_authorizer(OcHttpServer *s,
                                           OcHttpStreamAuthorize authorize)
 {
     if (s != NULL) s->stream_authorize = authorize;
+}
+
+void oc_http_server_set_upgrade_handler(OcHttpServer *s, const char *path,
+                                        OcHttpUpgradeHandler upgrade)
+{
+    if (s == NULL) return;
+    s->upgrade_path = path;
+    s->upgrade = path != NULL ? upgrade : NULL;
 }
 
 OcError oc_http_server_set_extra_headers(OcHttpServer *s, const char *headers)

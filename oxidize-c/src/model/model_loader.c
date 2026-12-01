@@ -78,7 +78,10 @@ OcError oc_model_loader_load(OcModelLoader *loader)
     oc_gguf_metadata_get_u32(gguf, "llama.attention.head_count", &loader->metadata.n_heads);
     oc_gguf_metadata_get_u32(gguf, "llama.attention.head_count_kv", &loader->metadata.n_kv_heads);
     oc_gguf_metadata_get_u32(gguf, "llama.context_length", &loader->metadata.context_length);
-    oc_gguf_metadata_get_u32(gguf, "tokenizer.ggml.tokens", &loader->metadata.vocab_size);
+    const OcGgufMetadataValue *tokens =
+        oc_gguf_metadata_get(gguf, "tokenizer.ggml.tokens");
+    if (tokens && tokens->type == OC_GGUF_MT_ARRAY)
+        loader->metadata.vocab_size = (uint32_t)tokens->v.arr.len;
 
     /* Try Qwen-specific keys. */
     if (loader->metadata.n_layers == 0)

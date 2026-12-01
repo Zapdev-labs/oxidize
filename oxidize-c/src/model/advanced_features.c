@@ -168,6 +168,7 @@ OcError oc_multi_model_load(OcMultiModelServer *srv, const char *model_id, const
         slot = find_lru_slot(srv);
         if (!slot) return OC_ERR_OOM;
         srv->used_memory_bytes -= slot->memory_bytes;
+        srv->n_loaded--;
         memset(slot, 0, sizeof(*slot));
     }
 

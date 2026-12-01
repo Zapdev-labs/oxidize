@@ -20,7 +20,8 @@ void oc_mtp_config_init(OcMtpConfig *cfg)
 OcError oc_mtp_engine_init(OcMtpEngine *engine, const OcMtpConfig *cfg)
 {
     if (!engine || !cfg) return OC_ERR_INVALID_ARG;
-    if (cfg->hidden_size == 0 || cfg->vocab_size == 0)
+    if (cfg->hidden_size == 0 || cfg->vocab_size == 0 ||
+        cfg->hidden_size > OC_MTP_MAX_HIDDEN)
         return OC_ERR_INVALID_ARG;
     if (cfg->max_tokens > OC_MTP_MAX_TOKENS)
         return OC_ERR_INVALID_ARG;

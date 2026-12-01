@@ -616,11 +616,12 @@ OcError oc_bpe_with_unknown_token(OcBpeTokenizer *bpe, OcArena *arena,
         id = (uint32_t)bpe->vocab_size;
         char *dup = oc_arena_dup(arena, token);
         if (!dup) return OC_ERR_OOM;
-        oc_hashtable_put(bpe->vocab, dup, (void *)(uintptr_t)id, NULL);
         /* Grow id_to_token array. We can't realloc arena memory, so allocate
          * a new one and copy. */
         char **new_arr = oc_arena_alloc(arena, (id + 1) * sizeof(char *), sizeof(void *));
         if (!new_arr) return OC_ERR_OOM;
+        OcError e = oc_hashtable_put(bpe->vocab, dup, (void *)(uintptr_t)id, NULL);
+        if (e != OC_OK) return e;
         for (size_t i = 0; i < bpe->vocab_size; ++i) {
             new_arr[i] = bpe->id_to_token[i];
         }
@@ -1587,7 +1588,12 @@ OcError oc_bpe_load_from_gguf(const OcGgufFile *gguf, OcArena *arena,
     for (size_t id = 0; id < vocab_size; ++id) {
         char *tok = *(char *const *)oc_vector_get(&tokens, id);
         bpe->id_to_token[id] = tok;
-        oc_hashtable_put(bpe->vocab, tok, (void *)(uintptr_t)id, NULL);
+        e = oc_hashtable_put(bpe->vocab, tok, (void *)(uintptr_t)id, NULL);
+        if (e != OC_OK) {
+            oc_vector_free(&tokens); oc_vector_free(&merges);
+            oc_bpe_free(bpe);
+            return e;
+        }
     }
 
     /* Pre-tokenizer selection (absent / unknown → legacy path). */
@@ -1660,8 +1666,14 @@ OcError oc_bpe_load_from_gguf(const OcGgufFile *gguf, OcArena *arena,
             /* llama.cpp keeps the first rank of a duplicated merge. */
             continue;
         }
-        u64map_put(bpe->merge_ranks, pair_key(left_id, right_id), (uint32_t)rank);
-        u64map_put(bpe->merged_ids, pair_key(left_id, right_id), merged_id);
+        e = u64map_put(bpe->merge_ranks, pair_key(left_id, right_id), (uint32_t)rank);
+        if (e == OC_OK)
+            e = u64map_put(bpe->merged_ids, pair_key(left_id, right_id), merged_id);
+        if (e != OC_OK) {
+            oc_vector_free(&tokens); oc_vector_free(&merges);
+            oc_bpe_free(bpe);
+            return e;
+        }
     }
 
     if (n_unresolved_merges > 0 && bpe->pretok != OC_PRETOK_NONE) {

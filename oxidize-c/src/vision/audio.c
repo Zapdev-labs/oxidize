@@ -513,17 +513,15 @@ OcError oc_audio_encode(OcAudioEncoder *enc, const OcAudioFeatures *feats,
     if (enc->proj_weight != NULL) {
         /* Linear projection: [hidden, n_mels] x mel_vec[n_mels] -> hidden_vec[hidden]. */
         for (uint32_t t = 0; t < n_frames; t++) {
-            const float *mel_vec = feats->mel_spectrogram + (size_t)t * n_mels;
-            /* Note: mel_spectrogram is stored as [n_mels x n_frames],
-             * so the frame index strides by 1 in the n_mels dimension.
-             * We need to extract column t. */
+            /* mel_spectrogram is [n_mels x n_frames]: frame t is column t. */
+            const float *mel_col = feats->mel_spectrogram + t;
             float *out_frame = out_hidden + (size_t)t * hidden;
 
             for (uint32_t h = 0; h < hidden; h++) {
                 const float *w_row = enc->proj_weight + (size_t)h * n_mels;
                 float dot = 0.0f;
                 for (uint32_t m = 0; m < n_mels; m++) {
-                    dot += w_row[m] * mel_vec[m];
+                    dot += w_row[m] * mel_col[(size_t)m * n_frames];
                 }
                 if (enc->proj_bias) {
                     dot += enc->proj_bias[h];
@@ -575,11 +573,11 @@ OcError oc_audio_encode(OcAudioEncoder *enc, const OcAudioFeatures *feats,
         /* Fallback: each frame's embedding is the mean of its mel bins,
          * replicated across hidden_dim. */
         for (uint32_t t = 0; t < n_frames; t++) {
-            const float *mel_vec = feats->mel_spectrogram + (size_t)t * n_mels;
+            const float *mel_col = feats->mel_spectrogram + t;
             float *out_frame = out_hidden + (size_t)t * hidden;
             float mean = 0.0f;
             for (uint32_t m = 0; m < n_mels; m++) {
-                mean += mel_vec[m];
+                mean += mel_col[(size_t)m * n_frames];
             }
             mean /= (float)n_mels;
             for (uint32_t h = 0; h < hidden; h++) {
@@ -601,11 +599,14 @@ OcError oc_audio_format_prompt(const float *audio_embeddings,
 {
     if (!audio_embeddings || !out_prompt) return OC_ERR_INVALID_ARG;
 
-    /* Estimate buffer size.
-     * Format: "<audio>emb_0,emb_1,...,emb_n</audio>" + text
-     * Each float: up to ~16 chars (sign + digits + decimal + exponent). */
-    size_t per_float = 16;
-    size_t emb_size  = n_embeddings * per_float;
+    /* Format: "<audio>emb_0, emb_1, ..., emb_n</audio>" + text.
+     * "%.6f" prints every integer digit, so measure each value. */
+    size_t emb_size = 0;
+    for (size_t i = 0; i < n_embeddings; i++) {
+        int n = snprintf(NULL, 0, "%.6f", audio_embeddings[i]);
+        if (n < 0) return OC_ERR_INTERNAL;
+        emb_size += (size_t)n;
+    }
     size_t text_len  = text ? strlen(text) : 0;
     /* "<audio>" (7) + ", " separators (2 * n) + "</audio>" (8) + text + NUL */
     size_t total = 7 + emb_size + 2 * n_embeddings + 8 + text_len + 1;

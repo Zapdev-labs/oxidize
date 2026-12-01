@@ -72,7 +72,8 @@ OcError oc_vision_set_weights(OcVisionEncoder *enc,
                                const float *cls_emb);
 
 /* Encode an image into a flat embedding vector.
- * `out_embeddings` receives `n_patches * hidden_size` floats.
+ * `out_embeddings` receives `n_patches * hidden_size` floats, or
+ * `(n_patches + 1) * hidden_size` when `cls_emb` is set (CLS first).
  * `out_len` receives the number of floats written. */
 OcError oc_vision_encode(OcVisionEncoder *enc, const OcImage *img,
                          float *out_embeddings, size_t *out_len);

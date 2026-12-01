@@ -2238,10 +2238,8 @@ k_mmq_gemm_xh_q4k(const uint8_t *w, const __half *xh,
         const uint32_t h_ = i & 1u;
         if (i + 1u < s_hi)
             MG4_PRE(i + 1u);
-#ifndef MG_BENCH_STAGE_ONLY
         mg_sweep_h(sxf + h_ * MGH_H_BYTES, swf + h_ * MGH_H_BYTES,
                    mt, nt, acc);
-#endif
         if (i + 1u < s_hi)
             MG4_STAGE(i + 1u);
         __syncthreads();
@@ -2897,10 +2895,8 @@ k_mmq_gemm_xh_q6k(const uint8_t *w, const __half *xh,
         const uint32_t h_ = i & 1u;
         if (i + 1u < s_hi)
             MG6_PRE(i + 1u);
-#ifndef MG_BENCH_STAGE_ONLY
         mg_sweep_h(sxf + h_ * MGH_H_BYTES, swf + h_ * MGH_H_BYTES,
                    mt, nt, acc);
-#endif
         if (i + 1u < s_hi)
             MG6_STAGE(i + 1u);
         __syncthreads();

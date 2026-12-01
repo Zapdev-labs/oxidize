@@ -31,7 +31,7 @@ typedef struct OcQuantMetrics {
     double mean_abs_error;  /* mean absolute error                          */
     double cos_sim;          /* cosine similarity (1.0 = identical)         */
     double signal_noise_ratio; /* SNR in dB                                  */
-    double relative_error;   /* mean relative error                         */
+    double relative_error;   /* mean |error| / mean |original|             */
     size_t n_elements;       /* number of elements compared                 */
     size_t original_bytes;   /* size of f32 weights                         */
     size_t quantized_bytes;  /* size of quantized weights                    */

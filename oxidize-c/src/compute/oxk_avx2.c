@@ -1894,7 +1894,6 @@ float oc_oxk_dot_q8_0_q8_0_avx512(const uint8_t *row, size_t blocks,
     return oc_oxk_dot_q8_0_q8_0_scalar(row, blocks, q8);
 }
 
-__attribute__((target("avx512bw,avx512dq,avx512vnni")))
 /* AVX-512 hosts run the AVX2 kernel.
  *
  * A VNNI version (dpbusd, which folds the maddubs+madd pair into a single

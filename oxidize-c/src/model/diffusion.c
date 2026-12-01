@@ -44,6 +44,7 @@ OcError oc_diff_scheduler_init(OcDiffScheduler *sched, const OcDiffConfig *cfg)
     else oc_diff_config_init(&sched->config);
 
     uint32_t n = sched->config.num_train_timesteps;
+    if (n == 0) return OC_ERR_INVALID_ARG;
     sched->alphas_cumprod = malloc(n * sizeof(float));
     if (!sched->alphas_cumprod) return OC_ERR_OOM;
     sched->n_alphas = n;
@@ -89,8 +90,10 @@ OcError oc_diff_scheduler_set_timesteps(OcDiffScheduler *sched, uint32_t steps)
     sched->current_step = 0;
 
     for (uint32_t i = 0; i < steps; i++) {
-        uint32_t train_step = (uint32_t)((float)(steps - 1 - i) / (float)(steps - 1) *
-                              (float)(sched->n_alphas - 1));
+        /* A single step is the first step of every schedule: the noisiest. */
+        float frac = (steps > 1) ? (float)(steps - 1 - i) / (float)(steps - 1)
+                                 : 1.0f;
+        uint32_t train_step = (uint32_t)(frac * (float)(sched->n_alphas - 1));
         if (train_step >= sched->n_alphas) train_step = sched->n_alphas - 1;
         float alpha = sched->alphas_cumprod[train_step];
         sched->sigmas[i] = sqrtf((1.0f - alpha) / alpha);

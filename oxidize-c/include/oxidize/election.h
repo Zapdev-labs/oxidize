@@ -67,7 +67,8 @@ OcError oc_election_config_init(OcElectionConfig *cfg);
 OcError oc_election_init(const OcElectionConfig *config, uint64_t self_id,
                          OcElectionState **out);
 
-/* Free all owned storage and reset state. Safe on NULL / already-freed. */
+/* Free all owned storage and the object itself. Safe on NULL; the pointer
+ * is invalid afterwards, so do not free it twice. */
 void oc_election_free(OcElectionState *state);
 
 /* ─── Periodic tick ─────────────────────────────────────────────────── */
@@ -80,14 +81,16 @@ OcError oc_election_tick(OcElectionState *state, uint64_t current_ms);
 
 /* ─── Vote RPC ──────────────────────────────────────────────────────── */
 
-/* Handle a vote request from `candidate_id` at `term`. Grants the vote if:
+/* Handle a vote request from `candidate_id` (with the candidate's own
+ * configured `candidate_priority`) at `term`. Grants the vote if:
  *   - term >= current_term (adopt higher term),
  *   - voted_for is 0 (none) or already candidate_id,
  *   - candidate_priority > self_priority OR (equal AND candidate_id > self_id)
  *     — deterministic tie-break so two candidates never deadlock.
  * Returns true via *granted. Resets last_heartbeat_ms on a granted vote. */
 OcError oc_election_request_vote(OcElectionState *state,
-                                 uint64_t candidate_id, uint64_t term,
+                                 uint64_t candidate_id,
+                                 int32_t candidate_priority, uint64_t term,
                                  bool *granted);
 
 /* Handle a vote response from `voter_id` at `term`. If we are CANDIDATE,
