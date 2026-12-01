@@ -394,8 +394,16 @@ Test(tokenizer_wp, dispatch_by_model_key_bert)
     free(buf);
 }
 
-#if defined(__linux__) && (defined(__SANITIZE_ADDRESS__) || \
-    (defined(__has_feature) && __has_feature(address_sanitizer)))
+/* GCC < 14 has no __has_feature, so it cannot share an #if with defined(). */
+#if defined(__SANITIZE_ADDRESS__)
+#define OC_TEST_WP_ASAN 1
+#elif defined(__has_feature)
+#if __has_feature(address_sanitizer)
+#define OC_TEST_WP_ASAN 1
+#endif
+#endif
+
+#if defined(__linux__) && defined(OC_TEST_WP_ASAN)
 #include <sanitizer/lsan_interface.h>
 #define OC_TEST_WP_HAS_LSAN 1
 #else
