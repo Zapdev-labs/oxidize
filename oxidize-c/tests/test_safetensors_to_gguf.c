@@ -95,3 +95,38 @@ Test(st_to_gguf, map_tensor_name_mla)
         "model.layers.0.self_attn.q_a_proj.weight", "deepseek2");
     cr_assert_str_eq(mapped, "blk.0.attn_q_a.weight");
 }
+
+/* llama.cpp permute(): within each head, row 2j + t takes row t * hd/2 + j. */
+Test(st_to_gguf, permute_qk_rows_matches_llama_cpp)
+{
+    enum { ROWS = 8, COLS = 3 };
+    float w[ROWS * COLS];
+    for (int i = 0; i < ROWS * COLS; i++) w[i] = (float)i;
+    cr_assert_eq(oc_permute_qk_rows(w, ROWS, COLS, 2), OC_OK);
+    const int src[ROWS] = { 0, 2, 1, 3, 4, 6, 5, 7 };
+    for (int r = 0; r < ROWS; r++)
+        for (int c = 0; c < COLS; c++) cr_assert_eq(w[r * COLS + c], (float)(src[r] * COLS + c));
+}
+
+/* Split-half RoPE of the original projection equals adjacent-pair RoPE of
+ * the permuted one, which is why the permutation is needed for GGUF llama. */
+Test(st_to_gguf, permute_qk_rows_turns_split_half_into_pairs)
+{
+    enum { HD = 8, HALF = HD / 2 };
+    float q[HD], p[HD];
+    for (int i = 0; i < HD; i++) q[i] = p[i] = 0.5f + (float)i;
+    cr_assert_eq(oc_permute_qk_rows(p, HD, 1, 1), OC_OK);
+    for (int j = 0; j < HALF; j++) {
+        cr_assert_eq(p[2 * j], q[j]);
+        cr_assert_eq(p[2 * j + 1], q[HALF + j]);
+    }
+}
+
+Test(st_to_gguf, permute_qk_rows_rejects_bad_shapes)
+{
+    float w[12] = { 0 };
+    cr_assert_eq(oc_permute_qk_rows(w, 12, 1, 0), OC_ERR_INVALID_ARG);
+    cr_assert_eq(oc_permute_qk_rows(w, 12, 1, 5), OC_ERR_INVALID_ARG);   /* 12 % 5 */
+    cr_assert_eq(oc_permute_qk_rows(w, 12, 1, 4), OC_ERR_INVALID_ARG);   /* odd head_dim 3 */
+    cr_assert_eq(oc_permute_qk_rows(NULL, 12, 1, 2), OC_ERR_INVALID_ARG);
+}

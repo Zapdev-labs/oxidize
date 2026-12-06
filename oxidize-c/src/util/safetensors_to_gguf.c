@@ -12,6 +12,8 @@
 #include "oxidize/log.h"
 #include "oxidize/gguf_writer.h"
 #include "oxidize/quantize_tool.h"
+#include "oxidize/arena.h"
+#include "oxidize/json.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -69,6 +71,65 @@ OcError oc_safetensors_parse_header(const char *path,
 static bool contains(const char *s, const char *sub)
 {
     return s && sub && strstr(s, sub) != NULL;
+}
+
+OcError oc_permute_qk_rows(float *w, size_t rows, size_t cols, uint32_t n_head)
+{
+    if (!w || n_head == 0 || rows % n_head || (rows / n_head) % 2) return OC_ERR_INVALID_ARG;
+    const size_t hd = rows / n_head, half = hd / 2;
+    float *tmp = malloc(hd * cols * sizeof(float));
+    if (!tmp) return OC_ERR_OOM;
+    for (uint32_t h = 0; h < n_head; h++) {
+        float *head = w + (size_t)h * hd * cols;
+        memcpy(tmp, head, hd * cols * sizeof(float));
+        for (size_t j = 0; j < half; j++)
+            for (size_t t = 0; t < 2; t++)
+                memcpy(head + (2 * j + t) * cols, tmp + (t * half + j) * cols, cols * sizeof(float));
+    }
+    free(tmp);
+    return OC_OK;
+}
+
+/* num_attention_heads / num_key_value_heads from the config.json next to the
+ * checkpoint. false when there is none or it lacks the head count. */
+static bool read_head_counts(const char *input_path, uint32_t *n_head, uint32_t *n_head_kv)
+{
+    char path[4096];
+    const char *slash = strrchr(input_path, '/');
+    const int dir_len = slash ? (int)(slash - input_path) : 1;
+    snprintf(path, sizeof path, "%.*s/config.json", dir_len, slash ? input_path : ".");
+    FILE *f = fopen(path, "rb");
+    if (!f) return false;
+    char *buf = NULL;
+    long len = -1;
+    if (fseek(f, 0, SEEK_END) == 0) len = ftell(f);
+    if (len > 0 && len < (16L << 20) && fseek(f, 0, SEEK_SET) == 0 && (buf = malloc((size_t)len + 1)) &&
+        fread(buf, 1, (size_t)len, f) != (size_t)len) {
+        free(buf);
+        buf = NULL;
+    }
+    fclose(f);
+    if (!buf) return false;
+    bool ok = false;
+    OcArena *arena = oc_arena_new(1 << 16);
+    OcJson *root = NULL;
+    if (arena && oc_json_parse(buf, (size_t)len, arena, &root) == OC_OK && root) {
+        const OcJson *cfg = root;
+        const OcJson *text = oc_json_get(root, "text_config");   /* multimodal wrappers */
+        if (!oc_json_get(cfg, "num_attention_heads") && text) cfg = text;
+        ok = oc_json_u32(oc_json_get(cfg, "num_attention_heads"), n_head) && *n_head > 0;
+        if (ok && !(oc_json_u32(oc_json_get(cfg, "num_key_value_heads"), n_head_kv) && *n_head_kv > 0))
+            *n_head_kv = *n_head;
+    }
+    oc_arena_free(arena);
+    free(buf);
+    return ok;
+}
+
+static bool ends_with(const char *s, const char *suf)
+{
+    const size_t n = strlen(s), m = strlen(suf);
+    return n >= m && strcmp(s + n - m, suf) == 0;
 }
 
 const char *oc_detect_arch_from_tensors(const char *const *names, size_t n)
@@ -376,6 +437,26 @@ OcError oc_safetensors_to_gguf(const OcConvertConfig *cfg)
         fprintf(stderr, "  detected architecture: %s\n", arch);
     }
 
+    /* GGUF "llama" rotates adjacent pairs while HF checkpoints rotate split
+     * halves, so Q/K rows are permuted like llama.cpp's converter does. That
+     * needs the head counts from config.json. */
+    const bool permute_qk = strcmp(arch, "llama") == 0;
+    uint32_t n_head = 0, n_head_kv = 0;
+    if (permute_qk) {
+        bool has_qk = false;
+        for (size_t i = 0; i < n_tensors && !has_qk; i++) {
+            const char *gn = oc_map_tensor_name(tensors[i].name, arch);
+            has_qk = gn && (ends_with(gn, "attn_q.weight") || ends_with(gn, "attn_k.weight"));
+        }
+        if (has_qk && !read_head_counts(cfg->input_path, &n_head, &n_head_kv)) {
+            fprintf(stderr, "error: converting a llama checkpoint needs num_attention_heads from the config.json "
+                            "next to %s (Q/K rows must be permuted for GGUF RoPE)\n", cfg->input_path);
+            fclose(st_file);
+            free(header_json);
+            return OC_ERR_FORMAT;
+        }
+    }
+
     /* Determine target quantization type (default F32). */
     OcGgufQuantizationType target_qtype = OC_QUANT_F32;
     if (cfg->target_type) {
@@ -464,6 +545,21 @@ OcError oc_safetensors_to_gguf(const OcConvertConfig *cfg)
             }
         } else {
             memset(f32_data, 0, n_elements * sizeof(float));
+        }
+
+        if (permute_qk && gguf_name && tensors[i].n_dims >= 1 &&
+            (ends_with(gguf_name, "attn_q.weight") || ends_with(gguf_name, "attn_k.weight"))) {
+            const uint32_t heads = ends_with(gguf_name, "attn_q.weight") ? n_head : n_head_kv;
+            const size_t rows = tensors[i].dims[0], cols = rows ? n_elements / rows : 0;
+            const OcError pe = oc_permute_qk_rows(f32_data, rows, cols, heads);
+            if (pe != OC_OK) {
+                fprintf(stderr, "error: %s: %zu rows do not split into %u heads\n", gguf_name, rows, heads);
+                free(f32_data);
+                oc_gguf_writer_free(&writer);
+                fclose(st_file);
+                free(header_json);
+                return pe;
+            }
         }
 
         /* Write to GGUF as F32. */

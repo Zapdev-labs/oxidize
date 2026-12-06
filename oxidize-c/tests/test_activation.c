@@ -182,3 +182,29 @@ Test(act, rms_norm_qwen_zero_weights)
     cr_assert_float_eq(out[1], 2.0f * inv_rms, 0.01f);
     cr_assert_float_eq(out[2], 3.0f * inv_rms, 0.01f);
 }
+
+/* Interleaved YaRN is split-half YaRN on the de-interleaved vector: same
+ * frequencies, ramp and amplitude, only the pair layout differs. */
+Test(act, rope_yarn_norm_matches_split_layout)
+{
+    enum { HD = 64, ROT = 48, HALF = ROT / 2 };
+    float x[HD], xs[HD], a[HD], b[HD];
+    for (int i = 0; i < HD; i++) x[i] = sinf(0.37f * (float)i) + 0.1f * (float)i;
+    for (int i = 0; i < HALF; i++) { xs[i] = x[2 * i]; xs[HALF + i] = x[2 * i + 1]; }
+    for (int i = ROT; i < HD; i++) xs[i] = x[i];
+    const int64_t positions[] = { 0, 1, 777, 40000 };
+    for (size_t p = 0; p < sizeof positions / sizeof positions[0]; p++) {
+        oc_apply_rope_yarn_norm_f32(x, a, HD, ROT, positions[p], 1e6f, 4.0f, 8192);
+        oc_apply_rope_yarn_f32(xs, b, HD, ROT, positions[p], 1e6f, 4.0f, 8192);
+        for (int i = 0; i < HALF; i++) {
+            cr_assert_float_eq(a[2 * i], b[i], 1e-5f);
+            cr_assert_float_eq(a[2 * i + 1], b[HALF + i], 1e-5f);
+        }
+        for (int i = ROT; i < HD; i++) cr_assert_float_eq(a[i], x[i], 0.0f);
+    }
+    /* below the YaRN threshold it is plain interleaved RoPE */
+    float c[HD];
+    oc_apply_rope_yarn_norm_f32(x, a, HD, ROT, 9, 1e4f, 1.0f, 8192);
+    oc_apply_rope_norm_f32(x, c, HD, ROT, 9, 1e4f);
+    for (int i = 0; i < HD; i++) cr_assert_float_eq(a[i], c[i], 0.0f);
+}
