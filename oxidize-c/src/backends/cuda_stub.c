@@ -11,6 +11,15 @@
 
 bool oc_cuda_available(void) { return false; }
 
+bool oc_cuda_device_query(uint32_t *device_count, char *name, size_t name_size,
+                          uint64_t *vram_total, uint64_t *vram_free,
+                          int *cc_major, int *cc_minor)
+{
+    (void)device_count; (void)name; (void)name_size; (void)vram_total;
+    (void)vram_free; (void)cc_major; (void)cc_minor;
+    return false;
+}
+
 OcError oc_cuda_init(OcCudaContext *ctx, const OcLlamaModel *model)
 {
     (void)model;

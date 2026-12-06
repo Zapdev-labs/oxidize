@@ -290,7 +290,9 @@ static OcError run_generation(const OcCliArgs *args)
         }
         e = oc_cuda_init(&cuda_ctx, &model);
         if (e != OC_OK) {
-            fprintf(stderr, "error: CUDA init failed (%s), falling back to CPU\n",
+            fprintf(stderr,
+                    "warning: CUDA init failed (%s; see the cuda: lines above "
+                    "for the cause), running on CPU instead\n",
                     oc_error_msg(e));
             use_cuda = false;
         } else {

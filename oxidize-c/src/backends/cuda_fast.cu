@@ -984,7 +984,10 @@ extern "C" OcError oc_cuda_fast_prefill(OcCudaContext *ctx,
 
 static bool fast_packed(const OcCudaWeight *w)
 {
-    return w->data != NULL && w->packed && w->qtype != OC_QUANT_BF16;
+    /* The fast kernels only speak the cuda_mmq block formats; 16-bit float
+     * tensors stay on the generic forward. */
+    return w->data != NULL && w->packed && w->qtype != OC_QUANT_BF16 &&
+           w->qtype != OC_QUANT_F16;
 }
 
 static bool fast_model_ok(const OcCudaContext *ctx)

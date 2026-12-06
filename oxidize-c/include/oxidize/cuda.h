@@ -243,6 +243,13 @@ void oc_cuda_free(OcCudaContext *ctx);
 /* Check if CUDA is available (compiled with OC_CUDA and a GPU is present). */
 bool oc_cuda_available(void);
 
+/* Describe the current CUDA device. Any out pointer may be NULL. `name`
+ * receives a NUL-terminated device name (truncated to name_size). Returns
+ * false (and writes nothing) without OC_CUDA or with no usable device. */
+bool oc_cuda_device_query(uint32_t *device_count, char *name, size_t name_size,
+                          uint64_t *vram_total, uint64_t *vram_free,
+                          int *cc_major, int *cc_minor);
+
 /* Device-side kernel self-test: Qwen3.5 unpack/QK-norm/RoPE/DeltaNet and
  * packed Q4_0 GEMV. No GGUF required. Returns OC_OK on pass. */
 OcError oc_cuda_selftest(void);

@@ -60,9 +60,20 @@ OcError oc_backend_detect(OcBackendType type, OcBackendInfo *out)
         break;
     case OC_BACKEND_CUDA:
 #ifdef OC_CUDA
-        if (oc_cuda_available()) {
-            out->available = true;
-            out->device_count = 1;
+        {
+            uint32_t n_dev = 0;
+            uint64_t vram = 0;
+            int maj = 0, min = 0;
+            char dev_name[OC_BACKEND_MAX_NAME];
+            if (oc_cuda_device_query(&n_dev, dev_name, sizeof dev_name,
+                                     &vram, NULL, &maj, &min)) {
+                out->available = true;
+                out->device_count = n_dev;
+                out->vram_bytes = vram;
+                out->compute_capability_major = (uint16_t)maj;
+                out->compute_capability_minor = (uint16_t)min;
+                memcpy(out->name, dev_name, sizeof out->name);
+            }
         }
 #else
         /* Compiled without OC_CUDA — CUDA is unavailable. */
