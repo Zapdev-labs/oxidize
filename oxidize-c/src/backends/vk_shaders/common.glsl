@@ -16,7 +16,7 @@ layout(buffer_reference, std430, buffer_reference_align = 8) buffer U64 { uint64
 float bf16lo(uint w) { return uintBitsToFloat(w << 16); }
 float bf16hi(uint w) { return uintBitsToFloat(w & 0xFFFF0000u); }
 
-const float NEG_INF = uintBitsToFloat(0xFF800000u);
+const float NEG_INF = -1.0 / 0.0;
 
 /* Four E2M1 codes, one per byte (0..15), to four int8 holding twice the
  * value: magnitudes {0,1,2,3,4,6,8,12}, bit 3 the sign. */

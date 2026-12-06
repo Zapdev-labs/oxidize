@@ -411,6 +411,33 @@ bool oc_linux_mem_available_bytes(uint64_t *out_bytes)
 #endif
 }
 
+/* Lock an arbitrary page-aligned range into RAM. Same headroom policy as
+ * oc_mmap_mlock_with_headroom: raise RLIMIT_MEMLOCK, skip when the range is
+ * too large for MemAvailable. Returns true when mlock succeeded. */
+bool oc_mmap_mlock_range(void *addr, size_t len)
+{
+    if (!addr || len == 0) return false;
+#ifdef __linux__
+    struct rlimit unlimited = {
+        .rlim_cur = RLIM_INFINITY,
+        .rlim_max = RLIM_INFINITY,
+    };
+    (void)setrlimit(RLIMIT_MEMLOCK, &unlimited);
+    uint64_t available = 0;
+    if (oc_linux_mem_available_bytes(&available) &&
+        (uint64_t)len >= (available * 7ull) / 10ull)
+        return false;
+    if (mlock(addr, len) == 0) return true;
+    oc_log(OC_LOG_WARN, "mmap: mlock(%zu bytes) failed: %s",
+           len, strerror(errno));
+    return false;
+#else
+    (void)addr;
+    (void)len;
+    return false;
+#endif
+}
+
 bool oc_mmap_mlock_with_headroom(OcMmap *m)
 {
     if (!m || !m->addr) return false;

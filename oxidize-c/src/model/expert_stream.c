@@ -298,6 +298,38 @@ OcError oc_expert_stream_new(OcLlamaModel *model, const OcExpertStreamConfig *cf
                              inter, &pool->layers[i].down);
         collect_dense(g, L, &pool->layers[i]);
     }
+    /* Pin the per-token dense set (and the output head) on request. Under
+     * page-cache pressure these are re-read from disk every token, which
+     * dominates decode; mlock keeps them resident. OC_MLOCK_MB is a budget:
+     * the output head first, then layer dense tensors in order. */
+    const char *pin_env = getenv("OC_MLOCK_MB");
+    if (pin_env != NULL) {
+        size_t budget = (size_t)strtoull(pin_env, NULL, 10) << 20;
+        size_t pinned = 0;
+        OcExpertTensorSpan span;
+        if (budget > 0 && model->output.data != NULL &&
+            span_from_view(&model->gguf, &model->output, 1, 0, 0, &span) &&
+            span.mmap != NULL) {
+            size_t len = (size_t)model->output.rows * model->output.row_bytes;
+            if (len <= budget &&
+                oc_mmap_mlock_range((void *)(uintptr_t)
+                    (oc_mmap_bytes(span.mmap) + span.mmap_offset), len))
+                pinned += len;
+        }
+        for (uint32_t i = 0; i < pool->n_layers && pinned < budget; i++) {
+            OcExpertLayerLayout *ly = &pool->layers[i];
+            for (uint32_t j = 0; j < ly->n_dense && pinned < budget; j++) {
+                OcExpertFaultJob *job = &ly->dense[j];
+                if (job->mmap == NULL || job->len > budget - pinned) continue;
+                if (oc_mmap_mlock_range((void *)(uintptr_t)
+                        (oc_mmap_bytes(job->mmap) + job->off), job->len))
+                    pinned += job->len;
+            }
+        }
+        oc_log(OC_LOG_INFO,
+               "expert-stream: pinned %.1f MiB of per-token weights (budget %zu MiB)",
+               (double)pinned / (1024.0 * 1024.0), budget >> 20);
+    }
     /* Unlimited mode leaves residency decisions to the kernel's page cache. */
     if (pool->cfg.cache_bytes == UINT64_MAX) {
         oc_log(OC_LOG_INFO,

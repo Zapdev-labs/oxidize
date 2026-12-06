@@ -42,6 +42,7 @@
 #include <stdatomic.h>
 #include <stddef.h>
 #include <time.h>
+#include <sys/resource.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -124,6 +125,22 @@ static OcWeightView view_from_info(const OcGgufMmappedFile *m,
     }
     v.row_bytes = oc_quantized_size(v.qtype, v.cols);
     if (v.row_bytes == 0) v.row_bytes = v.cols * sizeof(float);  /* F32 etc. */
+    return v;
+}
+
+/* A row range [r0, r0+n) of a 2-D weight view. llama.cpp's converter fuses
+ * tensors that share an input (qkv|gate, beta|alpha, down|inject); the
+ * forward code wants them as separate views over the same mapping. */
+static OcWeightView view_rows(OcWeightView base, size_t r0, size_t n)
+{
+    OcWeightView v = base;
+    if (base.data == NULL || r0 + n > base.rows) {
+        v.data = NULL;
+        v.rows = 0;
+        return v;
+    }
+    v.data = base.data + r0 * base.row_bytes;
+    v.rows = n;
     return v;
 }
 
@@ -1114,6 +1131,20 @@ static bool assign_tensor(OcLlamaModel *m, const char *cname,
             L->ssm_alpha = view_from_info(mm, info);
         } else if (strcmp(suf, "ssm_beta.weight") == 0) {
             L->ssm_beta = view_from_info(mm, info);
+        } else if (strcmp(suf, "ssm_beta_alpha.weight") == 0) {
+            /* llama.cpp converter: beta rows then alpha rows in one tensor */
+            const OcWeightView ba = view_from_info(mm, info);
+            const size_t n_v = m->cfg.ssm_value_heads;
+            L->ssm_beta = view_rows(ba, 0, n_v);
+            L->ssm_alpha = view_rows(ba, n_v, n_v);
+        } else if (strcmp(suf, "attn_qkv_gate.weight") == 0) {
+            /* llama.cpp converter: qkv rows then the output-gate rows */
+            const OcWeightView qg = view_from_info(mm, info);
+            const size_t key_dim = (size_t)m->cfg.ssm_group_count *
+                                   m->cfg.ssm_state_size;
+            const size_t n_qkv = 2u * key_dim + m->cfg.ssm_inner_size;
+            L->attn_qkv = view_rows(qg, 0, n_qkv);
+            L->attn_gate = view_rows(qg, n_qkv, m->cfg.ssm_inner_size);
         } else if (strcmp(suf, "ssm_conv1d.weight") == 0) {
             L->ssm_conv1d = view_from_info(mm, info);
             /* oxidize-convert flattens HF [channels, 1, kernel] conv weights
@@ -1235,6 +1266,15 @@ static bool assign_tensor(OcLlamaModel *m, const char *cname,
                 (size_t)m->cfg.hc_mult * m->cfg.n_embd);
         } else if (strcmp(suf, "hc_attn_down.weight") == 0) {
             L->hc_attn_down = view_from_info(mm, info);
+        } else if (strcmp(suf, "hc_attn_down_inject.weight") == 0) {
+            /* llama.cpp converter fuses down and inject along rows */
+            const OcWeightView di = view_from_info(mm, info);
+            L->hc_attn_down = view_rows(di, 0, m->cfg.hc_low_rank);
+            L->hc_attn_inject = view_rows(di, m->cfg.hc_low_rank, m->cfg.hc_mult);
+        } else if (strcmp(suf, "hc_ffn_down_inject.weight") == 0) {
+            const OcWeightView di = view_from_info(mm, info);
+            L->hc_ffn_down = view_rows(di, 0, m->cfg.hc_low_rank);
+            L->hc_ffn_inject = view_rows(di, m->cfg.hc_low_rank, m->cfg.hc_mult);
         } else if (strcmp(suf, "hc_attn_up.weight") == 0) {
             L->hc_attn_up = view_from_info(mm, info);
         } else if (strcmp(suf, "hc_attn_inject.weight") == 0) {
@@ -5642,14 +5682,47 @@ static void q4e_ple(OcLlamaSession *s, const OcLlamaLayer *L)
     q4e_ple_ctx(s, L, s->hc_resid, ctx);
 }
 
+/* ── qwen4exp phase profiler (OC_Q4E_PROF=1) ─────────────────────────
+ * Coarse wall-clock split of one decode token. Accumulates across the
+ * layer loop and prints one line per token from forward_qwen4exp. */
+typedef struct {
+    uint64_t embed, ple, hc, attn_rec, attn_full, moe, moe_hc, head, mtp;
+} Q4eProf;
+static Q4eProf g_q4e_prof;
+static int g_q4e_prof_on = -1;
+
+static bool q4e_prof_on(void)
+{
+    if (g_q4e_prof_on < 0)
+        g_q4e_prof_on = getenv("OC_Q4E_PROF") != NULL ? 1 : 0;
+    return g_q4e_prof_on != 0;
+}
+
+static inline uint64_t q4e_now_ns(void)
+{
+    struct timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return (uint64_t)t.tv_sec * 1000000000ull + (uint64_t)t.tv_nsec;
+}
+
+static long q4e_majflt(void)
+{
+    struct rusage ru;
+    getrusage(RUSAGE_SELF, &ru);
+    return ru.ru_majflt;
+}
+
 static OcError forward_layer_qwen4exp(OcLlamaSession *s, uint32_t layer)
 {
     const OcLlamaConfig *c = &s->model->cfg;
     OcLlamaLayer *L = &s->model->layers[layer];
     const size_t D = c->n_embd;
+    const bool prof = q4e_prof_on();
+    uint64_t t0 = prof ? q4e_now_ns() : 0;
 
     if (c->ple_enabled && layer == c->ple_layer)
         q4e_ple(s, L);
+    if (prof) { const uint64_t t = q4e_now_ns(); g_q4e_prof.ple += t - t0; t0 = t; }
 
     /* The reused qwen35 sublayer functions read s->normed and accumulate
      * their output into s->x. Swap in the zeroed hc_block accumulator so
@@ -5659,11 +5732,13 @@ static OcError forward_layer_qwen4exp(OcLlamaSession *s, uint32_t layer)
 
     q4e_hc_mix(s, L->hc_attn_norm, &L->hc_attn_down, &L->hc_attn_up,
                &L->hc_attn_inject, s->hc_inject, s->normed);
+    if (prof) { const uint64_t t = q4e_now_ns(); g_q4e_prof.hc += t - t0; t0 = t; }
     memset(s->hc_block, 0, D * sizeof(float));
     s->x = s->hc_block;
     OcError e = OC_OK;
     if (L->kind == OC_LLAMA_LAYER_QWEN35_RECURRENT) {
         e = forward_qwen35_recurrent(s, layer);
+        if (prof) { const uint64_t t = q4e_now_ns(); g_q4e_prof.attn_rec += t - t0; t0 = t; }
     } else if (c->indexer_top_k > 0 && s->pos >= c->indexer_top_k) {
         /* Past the QSA budget the reference model routes attention through
          * the sparse indexer (top_k KV cells); dense full-prefix attention
@@ -5678,18 +5753,23 @@ static OcError forward_layer_qwen4exp(OcLlamaSession *s, uint32_t layer)
         /* Dense attention over the whole prefix — exact while
          * s->pos < cfg.indexer_top_k (the QSA budget). */
         forward_qwen35_full_attention(s, layer);
+        if (prof) { const uint64_t t = q4e_now_ns(); g_q4e_prof.attn_full += t - t0; t0 = t; }
     }
     s->x = save_x;
     if (e != OC_OK) return e;
     q4e_hc_combine(s, s->hc_block, s->hc_inject);
+    if (prof) { const uint64_t t = q4e_now_ns(); g_q4e_prof.hc += t - t0; t0 = t; }
 
     q4e_hc_mix(s, L->hc_ffn_norm, &L->hc_ffn_down, &L->hc_ffn_up,
                &L->hc_ffn_inject, s->hc_inject, s->normed);
+    if (prof) { const uint64_t t = q4e_now_ns(); g_q4e_prof.moe_hc += t - t0; t0 = t; }
     memset(s->hc_block, 0, D * sizeof(float));
     s->x = s->hc_block;
     forward_moe_ffn(s, L);
+    if (prof) { const uint64_t t = q4e_now_ns(); g_q4e_prof.moe += t - t0; t0 = t; }
     s->x = save_x;
     q4e_hc_combine(s, s->hc_block, s->hc_inject);
+    if (prof) { const uint64_t t = q4e_now_ns(); g_q4e_prof.moe_hc += t - t0; }
     return OC_OK;
 }
 
@@ -5702,16 +5782,23 @@ static OcError forward_qwen4exp(OcLlamaSession *s, uint32_t token,
     OcLlamaModel *m = s->model;
     const OcLlamaConfig *c = &m->cfg;
     const size_t D = c->n_embd;
+    const bool prof = q4e_prof_on();
+    const uint64_t prof_t0 = prof ? q4e_now_ns() : 0;
+    uint64_t prof_t = prof_t0;
+    const long prof_maj = prof ? q4e_majflt() : 0;
+    if (prof) memset(&g_q4e_prof, 0, sizeof g_q4e_prof);
 
     s->ple_cur = token;
     embed_token(s, token);                    /* s->x = emb */
     for (uint32_t cc = 0; cc < c->hc_mult; cc++)
         memcpy(s->hc_resid + (size_t)cc * D, s->x, D * sizeof(float));
+    if (prof) { const uint64_t t = q4e_now_ns(); g_q4e_prof.embed += t - prof_t; prof_t = t; }
 
     for (uint32_t l = 0; l < c->n_layer; l++) {
         const OcError e = forward_layer_qwen4exp(s, l);
         if (e != OC_OK) return e;
     }
+    if (prof) prof_t = q4e_now_ns();
 
     /* The MTP head is fed the hc-wide residual BEFORE the output mix. */
     if (s->q4emtp != NULL)
@@ -5736,6 +5823,19 @@ static OcError forward_qwen4exp(OcLlamaSession *s, uint32_t token,
             for (size_t i = 0; i < c->vocab_size; i++)
                 logits_out[i] = tanhf(logits_out[i] * inv) * cap;
         }
+    }
+    if (prof) {
+        const uint64_t t = q4e_now_ns();
+        g_q4e_prof.head += t - prof_t;
+        const Q4eProf *p = &g_q4e_prof;
+        fprintf(stderr,
+                "[q4e-prof] pos=%lld embed=%.1f ple=%.1f hc=%.1f "
+                "attn_rec=%.1f attn_full=%.1f moe_hc=%.1f moe=%.1f "
+                "head=%.1f total=%.1f ms majflt=%ld\n",
+                (long long)s->pos, p->embed * 1e-6, p->ple * 1e-6,
+                p->hc * 1e-6, p->attn_rec * 1e-6, p->attn_full * 1e-6,
+                p->moe_hc * 1e-6, p->moe * 1e-6, p->head * 1e-6,
+                (double)(t - prof_t0) * 1e-6, q4e_majflt() - prof_maj);
     }
     /* PLE history: shift right, newest first. */
     memmove(&s->ple_hist[1], &s->ple_hist[0],

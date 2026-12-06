@@ -128,6 +128,11 @@ bool oc_mmap_mlocked(const OcMmap *m);
  * mappings under the default limit. */
 bool oc_mmap_mlock_with_headroom(OcMmap *m);
 
+/* Lock an arbitrary page-aligned range into RAM (same RLIMIT and headroom
+ * policy as oc_mmap_mlock_with_headroom). Used to pin the per-token dense
+ * weight set of a streamed model. Returns true when mlock succeeded. */
+bool oc_mmap_mlock_range(void *addr, size_t len);
+
 /* Sequential prefault sweep: touch every 4 KiB page via volatile reads so
  * they are faulted into the page cache. Returns a checksum (XOR of all
  * touched bytes) — useful as a sanity check that the mapping is readable.
