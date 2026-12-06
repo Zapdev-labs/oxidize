@@ -36,6 +36,8 @@
 #define DS_FRNN_RING 64
 
 OcError oc_ink_load_mat(const OcGgufMmappedFile *map, const char *name, OcInkMat *out, bool required);
+bool    oc_ink_row_f32(uint32_t gtype, const uint8_t *row, size_t cols, float *out);
+float   oc_ink_mat_row_dot(const OcInkMat *W, size_t mat, size_t r, const float *x);
 
 static double now_s(void)
 {
@@ -77,13 +79,25 @@ static const float *f32t(const OcGgufMmappedFile *map, const char *name, OcError
     return (const float *)oc_gguf_map_tensor_data(map, ti);
 }
 
-static uint32_t du32(const OcGgufMmappedFile *map, const char *key, OcError *e)
+/* Metadata keys live under inkling2_dspark. (inkling-convert) or dflash.
+ * (the llama.cpp layout of the Hub releases). */
+static const char *const DPFX[2] = { "inkling2_dspark", "dflash" };
+
+static bool du32_opt(const OcGgufMmappedFile *map, const char *key, uint32_t *v)
 {
     char k[128];
+    for (int i = 0; i < 2; i++) {
+        snprintf(k, sizeof k, "%s.%s", DPFX[i], key);
+        if (oc_gguf_metadata_get_u32(&map->unified, k, v)) return true;
+    }
+    return false;
+}
+
+static uint32_t du32(const OcGgufMmappedFile *map, const char *key, OcError *e)
+{
     uint32_t v = 0;
-    snprintf(k, sizeof k, "inkling2_dspark.%s", key);
-    if (!oc_gguf_metadata_get_u32(&map->unified, k, &v)) {
-        oc_log(OC_LOG_ERROR, "inkling-draft: missing metadata %s", k);
+    if (!du32_opt(map, key, &v)) {
+        oc_log(OC_LOG_ERROR, "inkling-draft: missing metadata %s", key);
         *e = OC_ERR_FORMAT;
     }
     return v;
@@ -93,12 +107,44 @@ static float df32(const OcGgufMmappedFile *map, const char *key, OcError *e)
 {
     char k[128];
     float v = 0.0f;
-    snprintf(k, sizeof k, "inkling2_dspark.%s", key);
-    if (!oc_gguf_metadata_get_f32(&map->unified, k, &v)) {
-        oc_log(OC_LOG_ERROR, "inkling-draft: missing metadata %s", k);
-        *e = OC_ERR_FORMAT;
+    for (int i = 0; i < 2; i++) {
+        snprintf(k, sizeof k, "%s.%s", DPFX[i], key);
+        if (oc_gguf_metadata_get_f32(&map->unified, k, &v)) return v;
     }
+    oc_log(OC_LOG_ERROR, "inkling-draft: missing metadata %s", key);
+    *e = OC_ERR_FORMAT;
     return v;
+}
+
+static const OcGgufMetadataValue *dmeta(const OcGgufMmappedFile *map, const char *key)
+{
+    char k[128];
+    for (int i = 0; i < 2; i++) {
+        snprintf(k, sizeof k, "%s.%s", DPFX[i], key);
+        const OcGgufMetadataValue *v = oc_gguf_metadata_get(&map->unified, k);
+        if (v) return v;
+    }
+    return NULL;
+}
+
+/* rows x cols of tensor ti as owned f32 rows (F32, BF16 or Q8_0). */
+static float *rows_f32(const OcGgufMmappedFile *map, const OcGgufTensorInfo *ti, size_t rows, size_t cols)
+{
+    const size_t rb = ti->ggml_type == GT_F32 ? cols * 4 : ti->ggml_type == GT_BF16 ? cols * 2
+                    : ti->ggml_type == 8u && cols % 32 == 0 ? cols / 32 * 34 : 0;
+    if (!rb) return NULL;
+    float *out = malloc(rows * cols * sizeof(float));
+    if (!out) return NULL;
+    const uint8_t *src = oc_gguf_map_tensor_data(map, ti);
+    for (size_t r = 0; r < rows; r++) oc_ink_row_f32(ti->ggml_type, src + r * rb, cols, out + r * cols);
+    return out;
+}
+
+static uint16_t bf16_rne(float f)
+{
+    uint32_t u;
+    memcpy(&u, &f, 4);
+    return (uint16_t)((u + 0x7FFFu + ((u >> 16) & 1u)) >> 16);
 }
 
 /* ─── Markov bias fold ──────────────────────────────────────────────────── */
@@ -192,25 +238,33 @@ OcError oc_inkling_draft_load(const char *path, const OcInklingModel *target, Oc
     d->head_dim = du32(map, "attention.key_length", &e);
     d->n_swa = du32(map, "attention.sliding_window", &e);
     d->block_size = du32(map, "block_size", &e);
-    d->rank = du32(map, "markov_rank", &e);
-    d->n_vocab = du32(map, "vocab_size", &e);
     d->eps = df32(map, "attention.layer_norm_rms_epsilon", &e);
     d->rope_base = df32(map, "rope.freq_base", &e);
     if (e != OC_OK) goto fail;
+    /* the dflash layout has no rank or vocab metadata: markov_w1 carries the
+     * rank, and its tables cover the unpadded vocabulary, which is padded
+     * here to the target's */
+    const OcGgufTensorInfo *w1 = oc_gguf_map_tensor_get(map, "markov_w1.weight");
+    if (!w1 || w1->n_dims != 2) { e = OC_ERR_FORMAT; goto fail; }
+    if (!du32_opt(map, "markov_rank", &d->rank)) d->rank = (uint32_t)w1->dims[0];
+    if (!du32_opt(map, "vocab_size", &d->n_vocab)) d->n_vocab = target->n_vocab;
     if (d->n_layer > 4 || d->n_embd != target->n_embd || d->n_vocab != target->n_vocab ||
         d->block_size > DS_MAX_BLOCK || d->rank != 256 || d->head_dim % 2) {
         oc_log(OC_LOG_ERROR, "inkling-draft: drafter does not match the target model");
         e = OC_ERR_MODEL;
         goto fail;
     }
-    const OcGgufMetadataValue *tl = oc_gguf_metadata_get(&map->unified, "inkling2_dspark.target_layers");
-    const OcGgufMetadataValue *pat = oc_gguf_metadata_get(&map->unified, "inkling2_dspark.attention.sliding_window_pattern");
+    const OcGgufMetadataValue *tl = dmeta(map, "target_layers");
+    const OcGgufMetadataValue *pat = dmeta(map, "attention.sliding_window_pattern");
     if (!tl || tl->v.arr.len == 0 || tl->v.arr.len > OC_INK_MAX_TAPS || !pat || pat->v.arr.len != d->n_layer) {
         e = OC_ERR_FORMAT;
         goto fail;
     }
     d->n_targets = (uint32_t)tl->v.arr.len;
-    for (uint32_t i = 0; i < d->n_targets; i++) d->target_layers[i] = tl->v.arr.values[i].v.i32;
+    for (uint32_t i = 0; i < d->n_targets; i++) {
+        const OcGgufMetadataValue *x = &tl->v.arr.values[i];
+        d->target_layers[i] = x->type == OC_GGUF_MT_UINT32 ? (int32_t)x->v.u32 : x->v.i32;
+    }
 
     char n[128];
     for (uint32_t i = 0; i < d->n_layer && e == OC_OK; i++) {
@@ -235,21 +289,88 @@ OcError oc_inkling_draft_load(const char *path, const OcInklingModel *target, Oc
     }
     if (e != OC_OK) goto fail;
     d->output_norm = f32t(map, "output_norm.weight", &e);
-    d->mask_embd = f32t(map, "mask_embd.weight", &e);
     d->markov_ctx_mix = f32t(map, "markov_ctx_mix.weight", &e);
     d->markov_ctx_norm = f32t(map, "markov_ctx_norm.weight", &e);
-    d->hidden_out = f32t(map, "markov_hidden_out.weight", &e);
-    d->hidden_out_b = f32t(map, "markov_hidden_out.bias", &e);
-    d->rnn_proj = f32t(map, "markov_rnn_proj.weight", &e);
-    d->rnn_proj_b = f32t(map, "markov_rnn_proj.bias", &e);
-    const OcGgufTensorInfo *w1 = oc_gguf_map_tensor_get(map, "markov_w1.weight");
-    if (!w1 || w1->ggml_type != GT_BF16 || w1->dims[0] != d->rank) { e = OC_ERR_FORMAT; goto fail; }
-    d->markov_w1 = (const uint16_t *)oc_gguf_map_tensor_data(map, w1);
-    if (e == OC_OK) e = fold_markov(d, target);
+    if (e != OC_OK) goto fail;
+    const size_t E = d->n_embd, R = d->rank, V = d->n_vocab;
+    {
+        const OcGgufTensorInfo *tn = oc_gguf_map_tensor_get(map, "token_embd_norm.weight");
+        d->tok_norm = tn && tn->ggml_type == GT_F32 && tn->dims[0] == E ? (const float *)oc_gguf_map_tensor_data(map, tn)
+                                                                         : target->tok_norm;
+    }
+
+    /* mask embeddings: one row per drafted slot, or a single shared row */
+    const OcGgufTensorInfo *me = oc_gguf_map_tensor_get(map, "mask_embd.weight");
+    if (!me || me->dims[0] != E) { e = OC_ERR_FORMAT; goto fail; }
+    d->n_mask = me->n_dims > 1 ? (uint32_t)me->dims[1] : 1;
+    if (me->ggml_type == GT_F32) {
+        d->mask_embd = (const float *)oc_gguf_map_tensor_data(map, me);
+    } else if (!(d->mask_embd = d->own_mask = rows_f32(map, me, d->n_mask, E))) {
+        e = OC_ERR_FORMAT;
+        goto fail;
+    }
+
+    /* the RNN projection [3R][2R + 2E] over [state, w1[prev], hidden, f_rnn] */
+    {
+        const bool nat = oc_gguf_map_tensor_get(map, "markov_rnn_proj.weight") != NULL;
+        const char *pw = nat ? "markov_rnn_proj.weight" : "joint_proj.weight";
+        const OcGgufTensorInfo *rp = oc_gguf_map_tensor_get(map, pw);
+        d->rnn_proj_b = f32t(map, nat ? "markov_rnn_proj.bias" : "joint_proj.bias", &e);
+        if (e != OC_OK || !rp || rp->dims[0] != 2 * R + 2 * E || rp->dims[1] != 3 * R) { e = OC_ERR_FORMAT; goto fail; }
+        if (rp->ggml_type == GT_F32) d->rnn_proj = (const float *)oc_gguf_map_tensor_data(map, rp);
+        else if (!(d->rnn_proj = d->own_rnn_proj = rows_f32(map, rp, 3 * R, 2 * R + 2 * E))) { e = OC_ERR_FORMAT; goto fail; }
+    }
+
+    /* w1 [V][R] BF16, read per token during the walk */
+    if (w1->dims[0] != R || w1->dims[1] > V) { e = OC_ERR_FORMAT; goto fail; }
+    const size_t V1 = (size_t)w1->dims[1];
+    if (w1->ggml_type == GT_BF16 && V1 == V) {
+        d->markov_w1 = (const uint16_t *)oc_gguf_map_tensor_data(map, w1);
+    } else {
+        float *f = rows_f32(map, w1, V1, R);
+        d->own_w1 = calloc(V * R, sizeof(uint16_t));
+        if (!f || !d->own_w1) { free(f); e = OC_ERR_FORMAT; goto fail; }
+        for (size_t i = 0; i < V1 * R; i++) d->own_w1[i] = bf16_rne(f[i]);
+        free(f);
+        d->markov_w1 = d->own_w1;
+    }
+
+    if (oc_gguf_map_tensor_get(map, "markov_w2.weight")) {
+        /* already folded through the lm head: w2 [V2][R] and its bias,
+         * zero past V2 as in llama.cpp */
+        const OcGgufTensorInfo *w2 = oc_gguf_map_tensor_get(map, "markov_w2.weight");
+        const OcGgufTensorInfo *w2b = oc_gguf_map_tensor_get(map, "markov_w2.bias");
+        if (w2->dims[0] != R || w2->dims[1] > V || !w2b || w2b->ggml_type != GT_F32 || w2b->dims[0] != w2->dims[1]) {
+            e = OC_ERR_FORMAT;
+            goto fail;
+        }
+        const size_t V2 = (size_t)w2->dims[1];
+        FoldJob j = { NULL, NULL, NULL, V, E, R, NULL, NULL, NULL, 0.0f };
+        float *rows = rows_f32(map, w2, V2, R);
+        j.w2f = calloc(V * R, sizeof(float));
+        d->w2_b = calloc(V, sizeof(float));
+        d->w2 = malloc(V * oc_nvfp4_row_bytes(R));
+        if (!rows || !j.w2f || !d->w2_b || !d->w2) { free(rows); free(j.w2f); e = OC_ERR_OOM; goto fail; }
+        memcpy(j.w2f, rows, V2 * R * sizeof(float));
+        memcpy(d->w2_b, oc_gguf_map_tensor_data(map, w2b), V2 * sizeof(float));
+        free(rows);
+        j.gscale = oc_nvfp4_global_scale(j.w2f, V * R);
+        j.w2 = d->w2;
+        oc_parallel_for(V, quant_rows, &j);
+        d->w2_scale = j.gscale;
+        free(j.w2f);
+    } else {
+        d->hidden_out = f32t(map, "markov_hidden_out.weight", &e);
+        d->hidden_out_b = f32t(map, "markov_hidden_out.bias", &e);
+        if (e == OC_OK) e = fold_markov(d, target);
+    }
     if (e == OC_OK) return OC_OK;
 fail:
     free(d->w2);
     free(d->w2_b);
+    free(d->own_mask);
+    free(d->own_rnn_proj);
+    free(d->own_w1);
     oc_gguf_map_free(&d->map);
     return e;
 }
@@ -259,6 +380,9 @@ void oc_inkling_draft_free(OcInklingDraft *d)
     if (!d) return;
     free(d->w2);
     free(d->w2_b);
+    free(d->own_mask);
+    free(d->own_rnn_proj);
+    free(d->own_w1);
     oc_gguf_map_free(&d->map);
     memset(d, 0, sizeof *d);
 }
@@ -289,13 +413,7 @@ static void d_rows(size_t b, size_t e, size_t tid, void *u)
     for (size_t r = r0; r < r1; r++)
         for (size_t t = 0; t < j->n; t++) {
             const float *x = j->x + t * j->x_stride;
-            float s = 0.0f;
-            if (W->gtype == GT_BF16) {
-                s = ink_dot_bf16((const uint16_t *)(W->data + r * W->row_bytes), x, W->cols);
-            } else {
-                s = dotf((const float *)(W->data + r * W->row_bytes), x, W->cols);
-            }
-            j->y[t * j->y_stride + r] = s;
+            j->y[t * j->y_stride + r] = oc_ink_mat_row_dot(W, 0, r, x);
         }
 }
 
@@ -610,8 +728,11 @@ OcError oc_inkling_spec_draft(OcInklingSpec *sp, uint32_t anchor, uint32_t n_max
 
     /* block input: normed anchor embedding, then mask embeddings */
     oc_inkling_embd_row(m, anchor, sp->h);
-    rms_norm(sp->h, m->tok_norm, E, m->eps, sp->h);
-    for (uint32_t t = 1; t < nb; t++) memcpy(sp->h + t * E, d->mask_embd, E * sizeof(float));
+    rms_norm(sp->h, d->tok_norm, E, m->eps, sp->h);
+    for (uint32_t t = 1; t < nb; t++) {
+        const uint32_t k = t - 1 < d->n_mask ? t - 1 : d->n_mask - 1;
+        memcpy(sp->h + t * E, d->mask_embd + (size_t)k * E, E * sizeof(float));
+    }
 
     if (sp->gd) {
         uint32_t tok[DS_MAX_BLOCK];

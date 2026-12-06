@@ -196,9 +196,16 @@ typedef struct OcInklingDraft {
     uint32_t n_targets;
     int32_t  target_layers[OC_INK_MAX_TAPS];
     OcInkDraftLayer layers[4];
-    const float *output_norm, *mask_embd, *markov_ctx_mix, *markov_ctx_norm;
+    const float *output_norm, *markov_ctx_mix, *markov_ctx_norm;
+    const float *mask_embd;                    /* [n_mask][n_embd]; slot k > 0 uses row k - 1 */
+    uint32_t     n_mask;
+    const float *tok_norm;                     /* anchor embedding norm (the target's if absent) */
     const float *hidden_out, *hidden_out_b, *rnn_proj, *rnn_proj_b;   /* F32 */
     const uint16_t *markov_w1;                                         /* BF16 [n_vocab][rank] */
+    /* owned copies when the file stores these in another type (the llama.cpp
+     * "dflash" layout of the Hub releases) */
+    float    *own_mask, *own_rnn_proj;
+    uint16_t *own_w1;
     /* owned, built at load: the Markov bias table folded through the
      * target lm head, w2 = lm_head . hidden_out as NVFP4 [n_vocab][rank]
      * (global scale w2_scale) and w2_b = lm_head . hidden_out_b */

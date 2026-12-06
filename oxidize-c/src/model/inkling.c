@@ -120,24 +120,37 @@ static float mat_row_dot(const OcInkMat *W, size_t mat, size_t r, const float *x
     }
 }
 
-void oc_inkling_embd_row(const OcInklingModel *m, uint32_t tok, float *out)
+float oc_ink_mat_row_dot(const OcInkMat *W, size_t mat, size_t r, const float *x);
+float oc_ink_mat_row_dot(const OcInkMat *W, size_t mat, size_t r, const float *x) { return mat_row_dot(W, mat, r, x); }
+
+/* One row of cols values stored as F32, BF16 or Q8_0, as f32. Returns false
+ * for any other type. */
+bool oc_ink_row_f32(uint32_t gtype, const uint8_t *row, size_t cols, float *out);
+bool oc_ink_row_f32(uint32_t gtype, const uint8_t *row, size_t cols, float *out)
 {
-    const OcInkMat *W = &m->embd;
-    const uint8_t *row = W->data + (size_t)tok * W->row_bytes;
-    const size_t E = W->cols;
-    if (W->gtype == GT_BF16) {
-        for (size_t i = 0; i < E; i++) out[i] = ink_bf16f(((const uint16_t *)row)[i]);
-    } else if (W->gtype == GT_Q8_0) {
-        for (size_t b = 0; b < E / 32; b++) {
+    if (gtype == GT_BF16) {
+        for (size_t i = 0; i < cols; i++) out[i] = ink_bf16f(((const uint16_t *)row)[i]);
+    } else if (gtype == GT_Q8_0) {
+        for (size_t b = 0; b < cols / 32; b++) {
             uint16_t dh;
             memcpy(&dh, row + b * 34, 2);
             const float d = ink_f16f(dh);
             const int8_t *q = (const int8_t *)(row + b * 34 + 2);
             for (int i = 0; i < 32; i++) out[b * 32 + i] = d * (float)q[i];
         }
+    } else if (gtype == GT_F32) {
+        memcpy(out, row, cols * sizeof(float));
     } else {
-        memcpy(out, row, E * sizeof(float));
+        return false;
     }
+    return true;
+}
+
+void oc_inkling_embd_row(const OcInklingModel *m, uint32_t tok, float *out)
+{
+    const OcInkMat *W = &m->embd;
+    const uint8_t *row = W->data + (size_t)tok * W->row_bytes;
+    if (!oc_ink_row_f32(W->gtype, row, W->cols, out)) memcpy(out, row, W->cols * sizeof(float));
 }
 
 /* ─── linear layers ─────────────────────────────────────────────────────── */

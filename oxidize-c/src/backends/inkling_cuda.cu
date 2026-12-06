@@ -2387,26 +2387,390 @@ extern "C" OcError ink_gpu_restore(InkGpu *s, uint32_t slot, uint32_t pos)
     return OC_OK;
 }
 
-/* ─── DSpark drafter: CPU only for now ──────────────────────────────────── */
+/* ─── DSpark drafter ────────────────────────────────────────────────────── */
 
-extern "C" void ink_gpu_draft_free(InkGpuDraft *gd) { (void)gd; }
+#define DS_NB 8     /* largest drafter block */
+#define DS_IC 512   /* tokens per context injection call */
 
-extern "C" OcError ink_gpu_draft_new(InkGpu *g, const OcInklingDraft *d, uint32_t n_ctx, InkGpuDraft **out)
+/* y[t] = rms_norm(sum_k mix[k] taps[t][k], w), taps [n][nt][E]. */
+__global__ void __launch_bounds__(1024) k_ds_mixnorm(const float *taps, uint32_t nt, uint32_t E, float4 mix,
+                                                    const float *w, float eps, float *y)
 {
-    (void)g; (void)d; (void)n_ctx;
+    __shared__ float sh[32];
+    const float mx[4] = { mix.x, mix.y, mix.z, mix.w };
+    const float *tp = taps + (size_t)blockIdx.x * nt * E;
+    float *yr = y + (size_t)blockIdx.x * E;
+    float ss = 0.0f;
+    for (uint32_t c = threadIdx.x; c < E; c += blockDim.x) {
+        float v = 0.0f;
+        for (uint32_t k = 0; k < nt; k++) v += mx[k] * tp[(size_t)k * E + c];
+        yr[c] = v;
+        ss += v * v;
+    }
+    const float rs = rsqrtf(block_sum(ss, sh) / (float)E + eps);
+    for (uint32_t c = threadIdx.x; c < E; c += blockDim.x) yr[c] = yr[c] * rs * w[c];
+}
+
+/* Head (blockIdx.y) of row tmin + blockIdx.x: optional rms norm with w, then
+ * neox rotary at position pos0 + t when rope, into row (pos0 + t) % ocap of y
+ * (row t when ocap == 0). 64 threads, head_dim 128. */
+__global__ void k_ds_rope(const float *x, uint32_t xs, const float *w, float eps, bool rope, float base, float *y,
+                          uint32_t ys, uint32_t pos0, uint32_t ocap, uint32_t tmin)
+{
+    __shared__ float sh[32];
+    const uint32_t t = blockIdx.x + tmin, h = blockIdx.y, i = threadIdx.x;
+    const float *xr = x + (size_t)t * xs + h * HD;
+    float a = xr[i], b = xr[i + HD / 2];
+    if (w) {
+        const float rs = rsqrtf(block_sum(a * a + b * b, sh) / (float)HD + eps);
+        a *= rs * w[i];
+        b *= rs * w[i + HD / 2];
+    }
+    if (rope) {
+        const float th = (float)(pos0 + t) * powf(base, -2.0f * (float)i / (float)HD);
+        float sn, cs;
+        sincosf(th, &sn, &cs);
+        const float a2 = a * cs - b * sn;
+        b = a * sn + b * cs;
+        a = a2;
+    }
+    const uint32_t row = ocap ? (pos0 + t) % ocap : t;
+    float *yr = y + (size_t)row * ys + h * HD;
+    yr[i] = a;
+    yr[i + HD / 2] = b;
+}
+
+/* Block query t (blockIdx.x), head h (blockIdx.y) over the nctx context keys
+ * at positions lo... (ring rows p % cap) and all nb block keys, non-causal.
+ * Four warps split the keys with an online softmax each, merged at the end. */
+__global__ void __launch_bounds__(128) k_ds_attn(const float *q, const float *kc, const float *vc, const float *kb,
+                                                 const float *vb, float *o, uint32_t nctx, uint32_t lo, uint32_t cap,
+                                                 uint32_t nb, uint32_t NH, uint32_t NKV, float ks)
+{
+    __shared__ float sm[4], sl[4], sacc[4][HD];
+    const uint32_t t = blockIdx.x, h = blockIdx.y, g = h / (NH / NKV), KV = NKV * HD;
+    const int lane = threadIdx.x & 31, w = threadIdx.x >> 5;
+    const float4 qv = ((const float4 *)(q + (size_t)t * NH * HD + h * HD))[lane];
+    float m = -INFINITY, l = 0.0f;
+    float4 acc = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    for (uint32_t k = w; k < nctx + nb; k += 4) {
+        const float *kr, *vr;
+        if (k < nctx) {
+            const size_t row = (size_t)((lo + k) % cap) * KV + g * HD;
+            kr = kc + row;
+            vr = vc + row;
+        } else {
+            kr = kb + (size_t)(k - nctx) * KV + g * HD;
+            vr = vb + (size_t)(k - nctx) * KV + g * HD;
+        }
+        const float4 kv = ((const float4 *)kr)[lane];
+        const float sc = warp_sum(qv.x * kv.x + qv.y * kv.y + qv.z * kv.z + qv.w * kv.w) * ks;
+        const float mn = fmaxf(m, sc), c = expf(m - mn), p = expf(sc - mn);
+        const float4 vv = ((const float4 *)vr)[lane];
+        l = l * c + p;
+        acc.x = acc.x * c + p * vv.x;
+        acc.y = acc.y * c + p * vv.y;
+        acc.z = acc.z * c + p * vv.z;
+        acc.w = acc.w * c + p * vv.w;
+        m = mn;
+    }
+    if (lane == 0) { sm[w] = m; sl[w] = l; }
+    sacc[w][lane * 4 + 0] = acc.x;
+    sacc[w][lane * 4 + 1] = acc.y;
+    sacc[w][lane * 4 + 2] = acc.z;
+    sacc[w][lane * 4 + 3] = acc.w;
+    __syncthreads();
+    const float M = fmaxf(fmaxf(sm[0], sm[1]), fmaxf(sm[2], sm[3]));
+    float den = 0.0f, num = 0.0f;
+    for (int i = 0; i < 4; i++) {
+        const float f = sm[i] == -INFINITY ? 0.0f : expf(sm[i] - M);
+        den += sl[i] * f;
+        num += sacc[i][threadIdx.x] * f;
+    }
+    o[(size_t)t * NH * HD + h * HD + threadIdx.x] = num / den;
+}
+
+__global__ void k_ds_swiglu(float *g, const float *u, size_t n)
+{
+    const size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) g[i] = g[i] * sigm(g[i]) * u[i];
+}
+
+/* joint = [state, w1[prev], xn[i], frnn], prev the anchor for slot 1, else
+ * the previous slot's pick. */
+__global__ void k_ds_joint(const float *st, const uint16_t *w1, const float *xn, const float *frnn, const uint32_t *tok,
+                           uint32_t anchor, uint32_t i, uint32_t R, uint32_t E, float *joint)
+{
+    const uint32_t j = blockIdx.x * blockDim.x + threadIdx.x;
+    if (j >= 2 * R + 2 * E) return;
+    float v;
+    if (j < R) v = st[j];
+    else if (j < 2 * R) {
+        const uint32_t prev = i == 1 ? anchor : tok[i - 2];
+        v = __uint_as_float((uint32_t)w1[(size_t)prev * R + (j - R)] << 16);
+    } else if (j < 2 * R + E) v = xn[(size_t)i * E + (j - 2 * R)];
+    else v = frnn[j - 2 * R - E];
+    joint[j] = v;
+}
+
+/* The RNN cell: state <- cand + gate (state - cand), markov = tanh(chunk 2). */
+__global__ void k_ds_gate(const float *jo, const float *b, float *st, float *mk, uint32_t R)
+{
+    const uint32_t r = threadIdx.x;
+    if (r >= R) return;
+    const float gate = sigm(jo[r] + b[r]), cand = tanhf(jo[R + r] + b[R + r]);
+    st[r] = cand + gate * (st[r] - cand);
+    mk[r] = tanhf(jo[2 * R + r] + b[2 * R + r]);
+}
+
+/* Per 1024-chunk of base + bias + w2_b: the max (lowest index on ties), and
+ * the sum of exp(c - c_max) over the softcapped values c. */
+__global__ void __launch_bounds__(1024) k_ds_pick1(const float *base, const float *bias, const float *w2b, uint32_t V,
+                                                   float cap, float4 *part)
+{
+    __shared__ float sv[1024];
+    __shared__ uint32_t si[1024];
+    __shared__ float sh[32];
+    const uint32_t v = blockIdx.x * 1024 + threadIdx.x;
+    const float x = v < V ? base[v] + bias[v] + w2b[v] : -INFINITY;
+    sv[threadIdx.x] = x;
+    si[threadIdx.x] = v;
+    __syncthreads();
+    for (uint32_t s = 512; s > 0; s >>= 1) {
+        if (threadIdx.x < s) {
+            const float a = sv[threadIdx.x], b = sv[threadIdx.x + s];
+            if (b > a || (b == a && si[threadIdx.x + s] < si[threadIdx.x])) {
+                sv[threadIdx.x] = b;
+                si[threadIdx.x] = si[threadIdx.x + s];
+            }
+        }
+        __syncthreads();
+    }
+    const float bv = sv[0];
+    const float cm = cap > 0.0f ? cap * tanhf(bv / cap) : bv;
+    const float c = cap > 0.0f ? cap * tanhf(x / cap) : x;
+    const float z = block_sum(v < V ? expf(c - cm) : 0.0f, sh);
+    if (threadIdx.x == 0) part[blockIdx.x] = make_float4(bv, __uint_as_float(si[0]), cm, z);
+}
+
+/* Combine the chunks: the pick of slot i and 1 / sum_v exp(c_v - c_top). */
+__global__ void k_ds_pick2(const float4 *part, uint32_t np, uint32_t i, uint32_t *tok, float *ptop)
+{
+    if (threadIdx.x != 0) return;
+    float bv = -INFINITY, M = -INFINITY;
+    uint32_t bi = 0;
+    for (uint32_t k = 0; k < np; k++) {
+        const float4 p = part[k];
+        if (p.x > bv) { bv = p.x; bi = __float_as_uint(p.y); }
+        M = fmaxf(M, p.z);
+    }
+    float z = 0.0f;
+    for (uint32_t k = 0; k < np; k++) z += part[k].w * expf(part[k].z - M);
+    tok[i - 1] = bi;
+    ptop[i - 1] = 1.0f / z;
+}
+
+struct GDLayer {
+    DMat wq, wk, wv, wo, wkc, wvc, gate, up, down;
+    const float *attn_norm, *q_norm, *k_norm, *k_ctx_norm, *ctx_norm, *ffn_norm;
+    float4 mix;
+    bool swa;
+};
+
+struct InkGpuDraft {
+    InkGpu *s;
+    const OcInklingDraft *d;
+    DModel *w;
+    GDLayer L[4];
+    DMat rnnw, w2m;
+    const float *output_norm, *rnn_b, *w2_b;
+    const uint16_t *w1;
+    uint32_t n_ctx, cap[4];
+    float *kc[4], *vc[4];
+    float *taps, *h, *xn, *q, *kb, *vb, *o, *a, *gt, *up, *base, *st, *joint, *jo, *mk, *bias, *frnn, *ptop;
+    float4 *part;
+    uint32_t *tok;
+    void *arena;
+    float *h_in, *h_ptop;       /* pinned: h [DS_NB][E], frnn [E], tok, ptop */
+    uint32_t *h_tok;
+};
+
+extern "C" void ink_gpu_draft_free(InkGpuDraft *gd)
+{
+    if (!gd) return;
+    cudaStreamSynchronize(gd->s->st);
+    for (int l = 0; l < 4; l++) cudaFree(gd->kc[l]);
+    cudaFree(gd->arena);
+    cudaFreeHost(gd->h_in);
+    dmodel_free(gd->w);
+    free(gd);
+}
+
+extern "C" OcError ink_gpu_draft_new(InkGpu *s, const OcInklingDraft *d, uint32_t n_ctx, InkGpuDraft **out)
+{
     *out = NULL;
-    return OC_ERR_BACKEND;
+    if (d->head_dim != HD || d->n_targets != s->n_taps || d->n_targets > 4 || d->block_size > DS_NB ||
+        d->n_layer > 4 || d->n_embd != s->m->n_embd || d->n_head % d->n_head_kv || d->rank > 1024 || d->rank % 64 ||
+        d->n_vocab != s->m->n_vocab || n_ctx > s->n_ctx)
+        return OC_ERR_MODEL;
+    InkGpuDraft *gd = (InkGpuDraft *)calloc(1, sizeof *gd);
+    if (!gd) return OC_ERR_OOM;
+    gd->s = s;
+    gd->d = d;
+    gd->n_ctx = n_ctx;
+    gd->w = (DModel *)calloc(1, sizeof *gd->w);
+    if (!gd->w) { free(gd); return OC_ERR_OOM; }
+    DModel *g = gd->w;
+    const size_t E = d->n_embd, R = d->rank, V = d->n_vocab, F = sizeof(float);
+    const size_t KV = (size_t)d->n_head_kv * HD, QD = (size_t)d->n_head * HD, FF = d->n_ff, NJ = 2 * R + 2 * E;
+    for (uint32_t l = 0; l < d->n_layer; l++) {
+        const OcInkDraftLayer *ly = &d->layers[l];
+        GDLayer *L = &gd->L[l];
+        const OcInkMat *src[9] = { &ly->wq, &ly->wk, &ly->wv, &ly->wo, &ly->wk_ctx, &ly->wv_ctx, &ly->ffn_gate, &ly->ffn_up, &ly->ffn_down };
+        DMat *dst[9] = { &L->wq, &L->wk, &L->wv, &L->wo, &L->wkc, &L->wvc, &L->gate, &L->up, &L->down };
+        for (int k = 0; k < 9; k++) {
+            if (!mat_ok(src[k])) g->fail = true;
+            up_mat(g, src[k], dst[k]);
+        }
+        L->attn_norm = up_f32(g, ly->attn_norm, E);
+        L->q_norm = up_f32(g, ly->q_norm, HD);
+        L->k_norm = up_f32(g, ly->k_norm, HD);
+        L->k_ctx_norm = up_f32(g, ly->k_ctx_norm, HD);
+        L->ctx_norm = up_f32(g, ly->ctx_norm, E);
+        L->ffn_norm = up_f32(g, ly->ffn_norm, E);
+        float mx[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+        for (uint32_t k = 0; k < d->n_targets; k++) mx[k] = ly->ctx_mix[k];
+        L->mix = make_float4(mx[0], mx[1], mx[2], mx[3]);
+        L->swa = ly->swa;
+    }
+    gd->output_norm = up_f32(g, d->output_norm, E);
+    const OcInkMat rp = { GT_F32, (const uint8_t *)d->rnn_proj, 3 * R, NJ, 1, NJ * F, 3 * R * NJ * F, NULL };
+    const OcInkMat wm = { GT_NVFP4, d->w2, V, R, 1, R / 64 * 36, V * (R / 64 * 36), &d->w2_scale };
+    up_mat(g, &rp, &gd->rnnw);
+    up_mat(g, &wm, &gd->w2m);
+    gd->rnn_b = up_f32(g, d->rnn_proj_b, 3 * R);
+    gd->w2_b = up_f32(g, d->w2_b, V);
+    gd->w1 = (const uint16_t *)up_raw(g, d->markov_w1, V * R * sizeof(uint16_t));
+    OcError e = g->fail ? OC_ERR_OOM : OC_OK;
+#define TRY(x) do { if (e == OC_OK && (x) != cudaSuccess) e = OC_ERR_OOM; } while (0)
+    for (uint32_t l = 0; l < d->n_layer && e == OC_OK; l++) {
+        uint32_t cap = d->layers[l].swa ? d->n_swa + 64 : n_ctx;
+        if (cap > n_ctx) cap = n_ctx;
+        gd->cap[l] = cap;
+        TRY(cudaMalloc((void **)&gd->kc[l], 2 * (size_t)cap * KV * F));
+        if (e == OC_OK) gd->vc[l] = gd->kc[l] + (size_t)cap * KV;
+    }
+    const size_t NT = d->n_targets, IC = DS_IC, NB = DS_NB;
+    size_t off = 0;
+    for (int pass = 0; pass < 2 && e == OC_OK; pass++) {
+        off = 0;
+        uint8_t *b = (uint8_t *)gd->arena;
+#define T(dst, bytes) do { carve(&(dst), b, off); off += ((bytes) + 255) & ~(size_t)255; } while (0)
+        T(gd->taps, IC * NT * E * F); T(gd->h, NB * E * F); T(gd->xn, IC * E * F); T(gd->q, NB * QD * F);
+        T(gd->kb, IC * KV * F); T(gd->vb, IC * KV * F); T(gd->o, NB * QD * F); T(gd->a, NB * E * F);
+        T(gd->gt, NB * FF * F); T(gd->up, NB * FF * F); T(gd->base, (NB - 1) * V * F); T(gd->st, R * F);
+        T(gd->joint, NJ * F); T(gd->jo, 3 * R * F); T(gd->mk, R * F); T(gd->bias, V * F); T(gd->frnn, E * F);
+        T(gd->part, (V + 1023) / 1024 * sizeof(float4)); T(gd->tok, NB * 4); T(gd->ptop, NB * F);
+#undef T
+        if (pass == 0) TRY(cudaMalloc(&gd->arena, off));
+    }
+    TRY(cudaMallocHost((void **)&gd->h_in, (NB + 1) * E * F + 2 * NB * 4));
+#undef TRY
+    if (e != OC_OK) {
+        oc_log(OC_LOG_ERROR, "inkling-cuda: cannot place the drafter on the GPU");
+        ink_gpu_draft_free(gd);
+        return e;
+    }
+    gd->h_tok = (uint32_t *)(gd->h_in + (NB + 1) * E);
+    gd->h_ptop = (float *)(gd->h_tok + NB);
+    oc_log(OC_LOG_INFO, "inkling-cuda: drafter on the GPU, %.2f GB of weights", (double)g->bytes / 1e9);
+    *out = gd;
+    return OC_OK;
 }
 
 extern "C" OcError ink_gpu_draft_inject(InkGpuDraft *gd, uint32_t n, uint32_t pos0)
 {
-    (void)gd; (void)n; (void)pos0;
-    return OC_ERR_BACKEND;
+    InkGpu *s = gd->s;
+    const OcInklingDraft *d = gd->d;
+    if (n == 0) return OC_OK;
+    if (n > s->B || pos0 + n > gd->n_ctx) return OC_ERR_INVALID_ARG;
+    const uint32_t E = d->n_embd, KV = d->n_head_kv * HD, NT = d->n_targets;
+    for (uint32_t t0 = 0; t0 < n; t0 += DS_IC) {
+        const uint32_t c = n - t0 < DS_IC ? n - t0 : DS_IC, p0 = pos0 + t0;
+        CK(cudaMemcpyAsync(gd->taps, s->h_taps + (size_t)t0 * NT * E, (size_t)c * NT * E * sizeof(float),
+                           cudaMemcpyHostToDevice, s->st));
+        for (uint32_t l = 0; l < d->n_layer; l++) {
+            const GDLayer *L = &gd->L[l];
+            k_ds_mixnorm<<<c, 1024, 0, s->st>>>(gd->taps, NT, E, L->mix, L->ctx_norm, d->eps, gd->xn);
+            d_linear(s, &L->wkc, 0, gd->xn, E, c, gd->kb, KV);
+            d_linear(s, &L->wvc, 0, gd->xn, E, c, gd->vb, KV);
+            const uint32_t cap = gd->cap[l], tmin = c > cap ? c - cap : 0;
+            const dim3 grid(c - tmin, d->n_head_kv);
+            k_ds_rope<<<grid, HD / 2, 0, s->st>>>(gd->kb, KV, L->k_ctx_norm, d->eps, true, d->rope_base, gd->kc[l], KV,
+                                                 p0, cap, tmin);
+            k_ds_rope<<<grid, HD / 2, 0, s->st>>>(gd->vb, KV, NULL, 0.0f, false, 0.0f, gd->vc[l], KV, p0, cap, tmin);
+        }
+    }
+    CK(cudaGetLastError());
+    return OC_OK;
 }
 
 extern "C" OcError ink_gpu_draft_forward(InkGpuDraft *gd, const float *h, uint32_t nb, uint32_t pos0, uint32_t anchor,
                                          const float *frnn, uint32_t *tok, float *ptop)
 {
-    (void)gd; (void)h; (void)nb; (void)pos0; (void)anchor; (void)frnn; (void)tok; (void)ptop;
-    return OC_ERR_BACKEND;
+    InkGpu *s = gd->s;
+    const OcInklingDraft *d = gd->d;
+    const uint32_t E = d->n_embd, NH = d->n_head, NKV = d->n_head_kv, QD = NH * HD, KV = NKV * HD, FF = d->n_ff;
+    const uint32_t V = d->n_vocab, R = d->rank, NJ = 2 * R + 2 * E;
+    if (nb < 2 || nb > DS_NB || pos0 > gd->n_ctx) return OC_ERR_INVALID_ARG;
+    cudaStream_t st = s->st;
+    memcpy(gd->h_in, h, (size_t)nb * E * sizeof(float));
+    memcpy(gd->h_in + (size_t)DS_NB * E, frnn, (size_t)E * sizeof(float));
+    CK(cudaMemcpyAsync(gd->h, gd->h_in, (size_t)nb * E * sizeof(float), cudaMemcpyHostToDevice, st));
+    CK(cudaMemcpyAsync(gd->frnn, gd->h_in + (size_t)DS_NB * E, (size_t)E * sizeof(float), cudaMemcpyHostToDevice, st));
+    const size_t nE = (size_t)nb * E, nF = (size_t)nb * FF;
+    for (uint32_t l = 0; l < d->n_layer; l++) {
+        const GDLayer *L = &gd->L[l];
+        d_norm(s, gd->h, E, L->attn_norm, d->eps, gd->xn, E, E, nb);
+        d_linear(s, &L->wq, 0, gd->xn, E, nb, gd->q, QD);
+        d_linear(s, &L->wk, 0, gd->xn, E, nb, gd->kb, KV);
+        d_linear(s, &L->wv, 0, gd->xn, E, nb, gd->vb, KV);
+        k_ds_rope<<<dim3(nb, NH), HD / 2, 0, st>>>(gd->q, QD, L->q_norm, d->eps, true, d->rope_base, gd->q, QD, pos0, 0, 0);
+        k_ds_rope<<<dim3(nb, NKV), HD / 2, 0, st>>>(gd->kb, KV, L->k_norm, d->eps, true, d->rope_base, gd->kb, KV, pos0, 0, 0);
+        const uint32_t lo = L->swa && pos0 > d->n_swa ? pos0 - d->n_swa : 0;
+        k_ds_attn<<<dim3(nb, NH), 128, 0, st>>>(gd->q, gd->kc[l], gd->vc[l], gd->kb, gd->vb, gd->o, pos0 - lo, lo,
+                                                gd->cap[l], nb, NH, NKV, 1.0f / sqrtf((float)HD));
+        d_linear(s, &L->wo, 0, gd->o, QD, nb, gd->a, E);
+        k_add<<<cdiv(nE, 256), 256, 0, st>>>(gd->h, gd->h, gd->a, nE);
+        d_norm(s, gd->h, E, L->ffn_norm, d->eps, gd->xn, E, E, nb);
+        d_linear(s, &L->gate, 0, gd->xn, E, nb, gd->gt, FF);
+        d_linear(s, &L->up, 0, gd->xn, E, nb, gd->up, FF);
+        k_ds_swiglu<<<cdiv(nF, 256), 256, 0, st>>>(gd->gt, gd->up, nF);
+        d_linear(s, &L->down, 0, gd->gt, FF, nb, gd->a, E);
+        k_add<<<cdiv(nE, 256), 256, 0, st>>>(gd->h, gd->h, gd->a, nE);
+    }
+    d_norm(s, gd->h, E, gd->output_norm, d->eps, gd->xn, E, E, nb);
+    /* base logits of slots 1..nb-1 from the target lm head, uncapped */
+    d_linear(s, &s->g->output, 0, gd->xn + E, E, nb - 1, gd->base, V);
+    CK(cudaMemsetAsync(gd->st, 0, (size_t)R * sizeof(float), st));
+
+    /* Markov walk: per slot the RNN over [state, w1[prev], xn_i, f_rnn], the
+     * bias table on its Markov vector, and the greedy pick of base + bias,
+     * which is prev of the next slot */
+    const uint32_t np = cdiv(V, 1024);
+    for (uint32_t i = 1; i < nb; i++) {
+        k_ds_joint<<<cdiv(NJ, 256), 256, 0, st>>>(gd->st, gd->w1, gd->xn, gd->frnn, gd->tok, anchor, i, R, E, gd->joint);
+        d_linear(s, &gd->rnnw, 0, gd->joint, NJ, 1, gd->jo, 3 * R);
+        k_ds_gate<<<1, R, 0, st>>>(gd->jo, gd->rnn_b, gd->st, gd->mk, R);
+        d_linear(s, &gd->w2m, 0, gd->mk, R, 1, gd->bias, V);
+        k_ds_pick1<<<np, 1024, 0, st>>>(gd->base + (size_t)(i - 1) * V, gd->bias, gd->w2_b, V, s->m->softcap, gd->part);
+        k_ds_pick2<<<1, 32, 0, st>>>(gd->part, np, i, gd->tok, gd->ptop);
+    }
+    CK(cudaMemcpyAsync(gd->h_tok, gd->tok, (size_t)(nb - 1) * 4, cudaMemcpyDeviceToHost, st));
+    CK(cudaMemcpyAsync(gd->h_ptop, gd->ptop, (size_t)(nb - 1) * 4, cudaMemcpyDeviceToHost, st));
+    CK(cudaStreamSynchronize(st));
+    CK(cudaGetLastError());
+    memcpy(tok, gd->h_tok, (size_t)(nb - 1) * sizeof(uint32_t));
+    memcpy(ptop, gd->h_ptop, (size_t)(nb - 1) * sizeof(float));
+    return OC_OK;
 }
