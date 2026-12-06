@@ -273,21 +273,39 @@ CUDA_SRCS := $(filter-out src/backends/bench_mma.cu,$(wildcard src/backends/*.cu
 CUDA_OBJS := $(CUDA_SRCS:.cu=.cuo)
 
 CUDA_HOME ?= /usr/local/cuda
+# Prefer nvcc on PATH, else the toolkit's own copy: stock CUDA installs (and
+# Colab/Kaggle images) do not put $(CUDA_HOME)/bin on PATH.
+NVCC ?= $(shell command -v nvcc 2>/dev/null || echo $(CUDA_HOME)/bin/nvcc)
 
-# Target architectures. Without -gencode, nvcc emits sm_52 only, so every
-# kernel is JIT-recompiled at load on a modern card and sm_61+ intrinsics
-# (notably __dp4a, which the quantized matvec wants) are unavailable. Ship a
-# fatbin covering the cards we actually run on: Pascal (61), T4 (75),
-# A100 (80), A10G/A10 (86), L4/L40S/Ada (89), H100 (90). sm_86 would otherwise
-# fall back to the sm_80 cubin via minor-version compatibility, which works but
-# is not tuned for it.
-# Override with e.g. `make cuda CUDA_ARCHS=89` for a faster single-arch build.
-CUDA_ARCHS ?= 61 75 80 86 89 90
-NVCC_GENCODE := $(foreach a,$(CUDA_ARCHS),-gencode arch=compute_$(a),code=sm_$(a))
+# Target architectures. Without -gencode, nvcc emits its default arch only, so
+# every kernel is JIT-recompiled at load on a modern card and sm_61+
+# intrinsics (notably __dp4a, which the quantized matvec wants) are
+# unavailable. Ship a fatbin covering the cards we actually run on: Pascal
+# (61), Volta (70), T4 (75), A100 (80), A10G/A10/3090 (86), L4/L40S/4090 (89),
+# H100 (90), B200 (100), RTX 50xx (120).
+#
+# Each toolkit only accepts a window of these: CUDA 13 dropped everything
+# below sm_75, and CUDA 12.0-12.7 predate sm_100/sm_120. The requested list
+# is therefore intersected with what this nvcc reports via --list-gpu-code,
+# so the same `make cuda` works on CUDA 11.8 through 13.x instead of failing
+# with "Unsupported gpu architecture".
+#
+# Override with e.g. `make cuda CUDA_ARCHS=89` for a faster single-arch build,
+# or `make cuda CUDA_ARCHS=native` to build only for the GPUs in this machine.
+CUDA_ARCHS ?= 61 70 75 80 86 89 90 100 120
+ifeq ($(strip $(CUDA_ARCHS)),native)
+NVCC_GENCODE := -arch=native
+CUDA_ARCHS_BUILD := native
+else
+NVCC_SUPPORTED_ARCHS := $(shell $(NVCC) --list-gpu-code 2>/dev/null | sed -n 's/^sm_\([0-9]*\)$$/\1/p')
+# Old nvcc without --list-gpu-code: trust the requested list as-is.
+CUDA_ARCHS_BUILD := $(if $(NVCC_SUPPORTED_ARCHS),$(filter $(NVCC_SUPPORTED_ARCHS),$(CUDA_ARCHS)),$(CUDA_ARCHS))
+NVCC_GENCODE := $(foreach a,$(CUDA_ARCHS_BUILD),-gencode arch=compute_$(a),code=sm_$(a))
 # PTX from the *lowest* arch, not the highest: PTX JITs forward onto any newer
-# card, so compute_61 PTX covers everything above it. Emitting it for the
-# highest arch instead would only help cards newer than our newest target.
-NVCC_GENCODE += -gencode arch=compute_$(firstword $(CUDA_ARCHS)),code=compute_$(firstword $(CUDA_ARCHS))
+# card, so the lowest arch's PTX covers everything above it. Emitting it for
+# the highest arch instead would only help cards newer than our newest target.
+NVCC_GENCODE += -gencode arch=compute_$(firstword $(CUDA_ARCHS_BUILD)),code=compute_$(firstword $(CUDA_ARCHS_BUILD))
+endif
 
 cuda: CFLAGS := -std=c11 -Wall -Wextra -Werror -O2 -ffp-contract=off -DOC_CUDA
 # -std=c11 deliberately omitted from -Xcompiler: nvcc drives a C++ host
@@ -304,11 +322,21 @@ cuda: NVCC_FLAGS := -O2 -Iinclude -DOC_CUDA $(NVCC_GENCODE) \
 # on the binary itself, whereas rebuilding every C object as -fPIE just to
 # accommodate the device stubs would apply to the CPU build too.
 cuda: LDFLAGS := -lm -lpthread -L$(CUDA_HOME)/lib64 -lcudart -lstdc++ -no-pie
-cuda: $(CUDA_LIB_OBJS) $(CUDA_OBJS) $(BIN_OBJS)
+cuda: cuda-check-archs $(CUDA_LIB_OBJS) $(CUDA_OBJS) $(BIN_OBJS)
 	gcc $(CPPFLAGS) $(CFLAGS) -no-pie -o oxidize-c $(CUDA_LIB_OBJS) $(CUDA_OBJS) $(BIN_OBJS) $(LDFLAGS)
 
+# Fail early with a readable message instead of nvcc's, and say which archs
+# the binary will carry (a card outside this list gets PTX JIT at best).
+cuda-check-archs:
+	@if [ -z "$(strip $(CUDA_ARCHS_BUILD))" ]; then \
+		echo "make cuda: none of CUDA_ARCHS='$(CUDA_ARCHS)' is supported by $(NVCC)" >&2; \
+		echo "  nvcc supports: $(NVCC_SUPPORTED_ARCHS)" >&2; \
+		exit 2; \
+	fi
+	@echo "make cuda: building for sm_$(CUDA_ARCHS_BUILD) with $(NVCC)"
+
 %.cuo: %.cu
-	nvcc $(NVCC_FLAGS) -c -o $@ $<
+	$(NVCC) $(NVCC_FLAGS) -c -o $@ $<
 
 # Vulkan build (OC_VULKAN). Compute shaders are compiled by glslc into SPIR-V
 # word arrays (*.spv.h) that the C sources include. VULKAN_INCLUDE names a
