@@ -349,8 +349,10 @@ OcError oc_inkling_draft_load(const char *path, const OcInklingModel *target, Oc
     }
 
     if (oc_gguf_map_tensor_get(map, "markov_w2.weight")) {
-        /* already folded through the lm head: w2 [V2][R] and its bias,
-         * zero past V2 as in llama.cpp */
+        /* already folded through the lm head: w2 [V2][R] and its bias. The
+         * draft vocab is V2: llama.cpp never scores the target's padded rows
+         * past it, so their bias is -inf (a zero bias let those untrained
+         * rows win the later block positions). */
         const OcGgufTensorInfo *w2 = oc_gguf_map_tensor_get(map, "markov_w2.weight");
         const OcGgufTensorInfo *w2b = oc_gguf_map_tensor_get(map, "markov_w2.bias");
         if (w2->dims[0] != R || w2->dims[1] > V || !w2b || w2b->ggml_type != GT_F32 || w2b->dims[0] != w2->dims[1]) {
@@ -366,6 +368,7 @@ OcError oc_inkling_draft_load(const char *path, const OcInklingModel *target, Oc
         if (!rows || !j.w2f || !d->w2_b || !d->w2) { free(rows); free(j.w2f); e = OC_ERR_OOM; goto fail; }
         memcpy(j.w2f, rows, V2 * R * sizeof(float));
         memcpy(d->w2_b, oc_gguf_map_tensor_data(map, w2b), V2 * sizeof(float));
+        for (size_t v = V2; v < V; v++) d->w2_b[v] = -INFINITY;
         free(rows);
         j.gscale = oc_nvfp4_global_scale(j.w2f, V * R);
         j.w2 = d->w2;

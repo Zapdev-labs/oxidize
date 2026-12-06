@@ -499,6 +499,103 @@ __global__ void k_moe_gate_up(DMat W, const int32_t *sel, uint32_t K, const floa
     }
 }
 
+/* Small-batch MoE (2..MG_TOK tokens, the short speculative verify): the pairs
+ * are grouped by expert so each expert row is read once for all of its
+ * tokens, not once per token. grp = [order][start][count][expert][n]: order
+ * lists pairs expert-major (ties by pair index), groups are runs of it. */
+#define MG_TOK 4
+#define MG_PAIRS (MG_TOK * 16)   /* n_expert_used <= 16 */
+__global__ void k_moe_group(const int32_t *sel, uint32_t P, int32_t *grp)
+{
+    __shared__ int32_t ord[MG_PAIRS], st[MG_PAIRS];
+    const uint32_t p = threadIdx.x;
+    int32_t *order = grp, *start = grp + MG_PAIRS, *count = grp + 2 * MG_PAIRS, *expert = grp + 3 * MG_PAIRS;
+    if (p < P) {
+        const int32_t e = sel[p];
+        uint32_t rank = 0;
+        for (uint32_t q = 0; q < P; q++) rank += sel[q] < e || (sel[q] == e && q < p);
+        ord[rank] = (int32_t)p;
+    }
+    __syncthreads();
+    if (p < P) st[p] = p == 0 || sel[ord[p - 1]] != sel[ord[p]];
+    __syncthreads();
+    if (p < P) {
+        order[p] = ord[p];
+        if (st[p]) {
+            uint32_t g = 0, end = p + 1;
+            for (uint32_t q = 0; q < p; q++) g += st[q];
+            while (end < P && !st[end]) end++;
+            start[g] = (int32_t)p;
+            count[g] = (int32_t)(end - p);
+            expert[g] = sel[ord[p]];
+        }
+    }
+    if (p == 0) {
+        uint32_t n = 0;
+        for (uint32_t q = 0; q < P; q++) n += st[q];
+        grp[4 * MG_PAIRS] = (int32_t)n;
+    }
+}
+
+/* xg[i] = x[token of pair order[i]], so a group's inputs are contiguous. */
+__global__ void k_moe_gather(const float *x, uint32_t xs, const int32_t *grp, uint32_t K, uint32_t E, float *xg)
+{
+    const float *src = x + (size_t)(grp[blockIdx.x] / (int32_t)K) * xs;
+    for (uint32_t c = threadIdx.x; c < E; c += blockDim.x) xg[(size_t)blockIdx.x * E + c] = src[c];
+}
+
+template <int NT>
+__global__ void k_moe_gate_up_g(DMat W, const int32_t *grp, const float *xg, uint32_t E, uint32_t ff, float *act,
+                                float beta, float lbeta)
+{
+    if (blockIdx.y >= (uint32_t)grp[4 * MG_PAIRS]) return;
+    __shared__ float lut[16];
+    load_lut(lut);
+    const uint32_t r = blockIdx.x * LIN_WARPS + (threadIdx.x >> 5);
+    if (r >= ff) return;
+    const int32_t off = grp[MG_PAIRS + blockIdx.y], ex = grp[3 * MG_PAIRS + blockIdx.y];
+    const int nt = min(grp[2 * MG_PAIRS + blockIdx.y], NT);
+    const uint8_t *base = W.a + (size_t)ex * W.mat_bytes;
+    float g[NT], u[NT];
+#pragma unroll
+    for (int t = 0; t < NT; t++) g[t] = u[t] = 0.0f;
+    row_dot<NT>(base + (size_t)r * W.row_bytes, W.gtype, W.cols, xg + (size_t)off * E, E, nt, g, lut);
+    row_dot<NT>(base + (size_t)(ff + r) * W.row_bytes, W.gtype, W.cols, xg + (size_t)off * E, E, nt, u, lut);
+    const float gs = W.scale ? W.scale[ex] : 1.0f;
+#pragma unroll
+    for (int t = 0; t < NT; t++) {
+        const float gv = warp_sum(g[t]) * gs, uv = warp_sum(u[t]) * gs;
+        if (t < nt && (threadIdx.x & 31) == 0) {
+            const float ga = beta * tanhf(gv / beta) * sigm(gv);
+            act[(size_t)(off + t) * ff + r] = ga * (lbeta > 0.0f ? lbeta * tanhf(uv / lbeta) : uv);
+        }
+    }
+}
+
+/* act is in group order; dn is written back at the original pair index. */
+template <int NT>
+__global__ void k_moe_down_g(DMat W, const int32_t *grp, const float *act, uint32_t ff, float *dn)
+{
+    if (blockIdx.y >= (uint32_t)grp[4 * MG_PAIRS]) return;
+    __shared__ float lut[16];
+    load_lut(lut);
+    const uint32_t r = blockIdx.x * LIN_WARPS + (threadIdx.x >> 5);
+    if (r >= W.rows) return;
+    const int32_t off = grp[MG_PAIRS + blockIdx.y], ex = grp[3 * MG_PAIRS + blockIdx.y];
+    const int nt = min(grp[2 * MG_PAIRS + blockIdx.y], NT);
+    float a[NT];
+#pragma unroll
+    for (int t = 0; t < NT; t++) a[t] = 0.0f;
+    row_dot<NT>(W.a + (size_t)ex * W.mat_bytes + (size_t)r * W.row_bytes, W.gtype, W.cols, act + (size_t)off * ff, ff,
+                nt, a, lut);
+    const float gs = W.scale ? W.scale[ex] : 1.0f;
+#pragma unroll
+    for (int t = 0; t < NT; t++) {
+        const float v = warp_sum(a[t]);
+        if (t < nt && (threadIdx.x & 31) == 0) dn[(size_t)grp[off + t] * W.rows + r] = v * gs;
+    }
+}
+
 /* MoE down for pair p: dn[p][r] = down[sel[p]] row r . act[p]. */
 __global__ void k_moe_down(DMat W, const int32_t *sel, const float *act, uint32_t ff, float *dn)
 {
@@ -1729,6 +1826,7 @@ struct InkGpu {
     bool     no_q_gemm; /* OC_INK_CUDA_NO_QGEMM=1: generic GEMM only */
     bool     no_mma;    /* OC_INK_CUDA_NO_MMA=1: skip k_mm */
     bool     no_split;  /* OC_INK_CUDA_NO_SPLIT=1: one-token kernels as for prefill */
+    bool     no_group;  /* OC_INK_CUDA_NO_GROUP=1: no expert-grouped small-batch MoE */
     /* xh holds half(xh_src) while xh_keep: callers set xh_keep around runs
      * of GEMMs whose shared input is not written in between */
     bool         xh_keep;
@@ -1748,6 +1846,7 @@ struct InkGpu {
     float   *cur, *inp_sa, *in3, *mixed, *q, *kx, *vx, *kxc, *vxc, *r, *gt, *sink, *kdyn, *vdyn, *o, *a, *ac;
     float   *xm, *msg, *cat, *gl, *gn, *fg, *prelude, *bank_out, *router, *wsel, *act, *dn, *comb, *part, *logits;
     int32_t *sel, *perm, *n_tiles;
+    int32_t *grp;       /* small-batch MoE groups: [P] order, [P] start, [P] count, [P] expert, n */
     Tile    *tiles;
     float   *gu;
     float   *pool[N_POOL], *pool_rs[N_POOL];
@@ -1888,6 +1987,8 @@ extern "C" OcError ink_gpu_new(const OcInklingModel *m, uint32_t n_ctx, uint32_t
         s->no_mma = nm && *nm == '1';
         const char *ns = getenv("OC_INK_CUDA_NO_SPLIT");
         s->no_split = ns && *ns == '1';
+        const char *ng2 = getenv("OC_INK_CUDA_NO_GROUP");
+        s->no_group = ng2 && *ng2 == '1';
     }
     for (uint32_t vi = 0; vi < m->n_visits && e == OC_OK; vi++) {
         const OcInkLayer *ly = &m->layers[m->visit_layer[vi]];
@@ -1913,7 +2014,7 @@ extern "C" OcError ink_gpu_new(const OcInklingModel *m, uint32_t n_ctx, uint32_t
         T(s->msg, OC_INK_N_CTRL * B * E * F); T(s->cat, 3 * B * 2 * E * F); T(s->gl, 3 * B * R * F);
         T(s->gn, 3 * B * E * F); T(s->fg, 3 * B * E * F);
         T(s->prelude, B * E * F); T(s->bank_out, B * E * F);
-        T(s->router, B * NE * F); T(s->dpos, 4); T(s->sel, P * 4); T(s->perm, P * 4); T(s->n_tiles, 4); T(s->tiles, (P / GM + NE + 1) * sizeof(Tile));
+        T(s->router, B * NE * F); T(s->dpos, 4); T(s->sel, P * 4); T(s->perm, P * 4); T(s->grp, (4 * MG_PAIRS + 1) * 4); T(s->n_tiles, 4); T(s->tiles, (P / GM + NE + 1) * sizeof(Tile));
         T(s->gu, P * 2 * FF * F); T(s->wsel, P * F); T(s->act, P * FF * F); T(s->dn, P * E * F);
         T(s->comb, B * E * F);
         s->xh_cap = P * FF > B * 4 * E ? P * FF : B * 4 * E;
@@ -2064,6 +2165,22 @@ static void d_moe(InkGpu *s, const DLayer *L, const float *x, uint32_t n, float 
         k_topk_w<<<n, 32, 0, s->st>>>(s->router, L->router_bias, NE, K, m->route_scale, s->sel, s->wsel);
     else
         k_topk<<<n, 256, 0, s->st>>>(s->router, L->router_bias, NE, K, m->route_scale, s->sel, s->wsel);
+    /* past 4 tokens the tensor-core grouped GEMM below is faster (L4) */
+    const bool group = n >= 2 && n <= MG_TOK && K <= 16 && !s->no_group;
+    if (group) {
+        /* xg borrows dn: gate_up has read it before down writes dn */
+        const uint32_t P = n * K;
+        k_moe_group<<<1, MG_PAIRS, 0, s->st>>>(s->sel, P, s->grp);
+        k_moe_gather<<<P, 256, 0, s->st>>>(x, E, s->grp, K, E, s->dn);
+        xh_end(s);
+        float *xg = s->dn;
+        k_moe_gate_up_g<MG_TOK><<<dim3(cdiv(FF, LIN_WARPS), P), 32 * LIN_WARPS, 0, s->st>>>(
+            L->gate_up, s->grp, xg, E, FF, s->act, m->situ_beta, m->situ_lbeta);
+        k_moe_down_g<MG_TOK><<<dim3(cdiv(E, LIN_WARPS), P), 32 * LIN_WARPS, 0, s->st>>>(L->down, s->grp, s->act, FF,
+                                                                                         s->dn);
+        k_combine<<<cdiv((size_t)n * E, 256), 256, 0, s->st>>>(s->dn, s->wsel, K, E, n, out);
+        return;
+    }
     if (s->tc && n >= GEMM_MIN / 2 && E % GK == 0 && FF % GK == 0) {
         const uint32_t P = n * K, max_tiles = P / GM + NE + 1;
         k_route_sort<<<1, 1024, 0, s->st>>>(s->sel, P, NE, s->perm, s->tiles, s->n_tiles);
@@ -2601,7 +2718,7 @@ __global__ void __launch_bounds__(1024) k_ds_pick1(const float *base, const floa
     }
     const float bv = sv[0];
     const float cm = cap > 0.0f ? cap * tanhf(bv / cap) : bv;
-    const float c = cap > 0.0f ? cap * tanhf(x / cap) : x;
+    const float c = cap > 0.0f && x > -INFINITY ? cap * tanhf(x / cap) : x;   /* -inf: outside the draft vocab */
     const float z = block_sum(v < V ? expf(c - cm) : 0.0f, sh);
     if (threadIdx.x == 0) part[blockIdx.x] = make_float4(bv, __uint_as_float(si[0]), cm, z);
 }
