@@ -29,7 +29,7 @@ extern "C" {
 #define GT_BF16  30u
 #define GT_NVFP4 40u
 #define N_POOL   16
-#define HMAX     32   /* calls of up to HMAX tokens keep every conv input */
+#define HMAX     INK_GPU_HIST_MAX   /* calls of up to HMAX tokens keep every conv input */
 #define HD       128  /* head_dim the attention kernels are written for */
 #define ATT_CHUNK 128 /* keys per attention split */
 #define LIN_WARPS 8   /* rows per linear block */
@@ -215,7 +215,9 @@ extern "C" OcError ink_gpu_model_load(OcInklingModel *m)
         return OC_ERR_OOM;
     }
     cudaDeviceProp prop;
-    cudaGetDeviceProperties(&prop, 0);
+    int dev = 0;
+    cudaGetDevice(&dev);
+    cudaGetDeviceProperties(&prop, dev);
     oc_log(OC_LOG_INFO, "inkling-cuda: %s, %.2f GB of weights in %zu buffers", prop.name, (double)g->bytes / 1e9,
            g->n_allocs);
     m->gpu = g;
@@ -513,14 +515,19 @@ __global__ void k_topk(const float *logits, const float *bias, uint32_t NE, uint
     __shared__ float probs[256];
     const uint32_t t = blockIdx.x, i = threadIdx.x;
     float score = -INFINITY;
-    if (i < NE) {
+    bool ok = i < NE;   /* in range and not picked yet */
+    probs[i] = 0.0f;
+    if (ok) {
         probs[i] = sigm(logits[(size_t)t * NE + i]);
         score = probs[i] + (bias ? bias[i] : 0.0f);
+        if (!(score > -INFINITY)) score = -INFINITY;   /* NaN: eligible, ranked last */
     }
     float sum = 0.0f;
     for (uint32_t k = 0; k < K; k++) {
-        sv[i] = score;
-        si[i] = (int)i;
+        /* ineligible slots carry index INT_MAX so a tie at -inf never
+         * re-picks an expert or picks one past NE */
+        sv[i] = ok ? score : -INFINITY;
+        si[i] = ok ? (int)i : 0x7fffffff;
         __syncthreads();
         for (uint32_t s = 128; s > 0; s >>= 1) {
             if (i < s) {
@@ -531,7 +538,7 @@ __global__ void k_topk(const float *logits, const float *bias, uint32_t NE, uint
         }
         const int best = si[0];
         __syncthreads();
-        if (i == (uint32_t)best) score = -INFINITY;
+        if (i == (uint32_t)best) ok = false;
         sum += probs[best];
         if (i == 0) {
             sel[t * K + k] = best;
@@ -551,19 +558,24 @@ __global__ void k_topk_w(const float *logits, const float *bias, uint32_t NE, ui
 {
     const uint32_t t = blockIdx.x, lane = threadIdx.x;
     float pr[8], sc[8];
+    bool ok[8];   /* in range and not picked yet */
 #pragma unroll
     for (int j = 0; j < 8; j++) {
         const uint32_t i = lane + 32u * j;
-        pr[j] = i < NE ? sigm(logits[(size_t)t * NE + i]) : 0.0f;
-        sc[j] = i < NE ? pr[j] + (bias ? bias[i] : 0.0f) : -INFINITY;
+        ok[j] = i < NE;
+        pr[j] = ok[j] ? sigm(logits[(size_t)t * NE + i]) : 0.0f;
+        sc[j] = ok[j] ? pr[j] + (bias ? bias[i] : 0.0f) : -INFINITY;
+        if (!(sc[j] > -INFINITY)) sc[j] = -INFINITY;   /* NaN: eligible, ranked last */
     }
     float sum = 0.0f, got[32];
     for (uint32_t k = 0; k < K; k++) {
+        /* every pick is an in-range expert, even when the scores are all
+         * -inf or NaN: those tie at -inf and go to the lowest index */
         float bv = -INFINITY;
         int bi = 0x7fffffff;
 #pragma unroll
         for (int j = 0; j < 8; j++)
-            if (sc[j] > bv) { bv = sc[j]; bi = (int)(lane + 32u * j); }
+            if (ok[j] && (sc[j] > bv || bi == 0x7fffffff)) { bv = sc[j]; bi = (int)(lane + 32u * j); }
         for (int o = 16; o > 0; o >>= 1) {
             const float ov = __shfl_xor_sync(0xffffffffu, bv, o);
             const int oi = __shfl_xor_sync(0xffffffffu, bi, o);
@@ -573,11 +585,11 @@ __global__ void k_topk_w(const float *logits, const float *bias, uint32_t NE, ui
         float p = 0.0f;
 #pragma unroll
         for (int j = 0; j < 8; j++)
-            if (lane == own && (uint32_t)bi == lane + 32u * j) { p = pr[j]; sc[j] = -INFINITY; }
+            if (lane == own && (uint32_t)bi == lane + 32u * j) { p = pr[j]; ok[j] = false; }
         p = __shfl_sync(0xffffffffu, p, own);
         sum += p;
         if (k < 32) got[k] = p;
-        if (lane == 0) sel[t * K + k] = bi;
+        if (lane == 0) sel[t * K + k] = bi < (int)NE ? bi : 0;
     }
     if (lane == 0) {
         if (sum < 1e-20f) sum = 1e-20f;
@@ -2220,8 +2232,17 @@ extern "C" OcError ink_gpu_forward(InkGpu *s, const uint32_t *tokens, size_t n_,
     const OcInklingModel *m = s->m;
     const uint32_t n = (uint32_t)n_, E = m->n_embd;
     if (n == 0 || n > s->B || pos0 + n > s->n_ctx) return OC_ERR_INVALID_ARG;
-    OcError e = commit(s, keep);
-    if (e != OC_OK) return e;
+    if (pos0 == 0) {
+        /* a fresh sequence (new session or oc_inkling_session_reset): no
+         * conv history from whatever ran before */
+        CK(cudaMemset2DAsync(s->hist, (size_t)s->vstride * sizeof(float), 0, 3 * (size_t)s->NC * sizeof(float),
+                             s->m->n_visits, s->st));
+        s->last_big = false;
+        s->last_n = 0;
+    } else {
+        const OcError e = commit(s, keep);
+        if (e != OC_OK) return e;
+    }
 
     for (uint32_t t = 0; t < n; t++) oc_inkling_embd_row(m, tokens[t], s->h_x + (size_t)t * E);
     const size_t V = m->n_vocab;
@@ -2358,13 +2379,14 @@ static OcError swa_window(InkGpu *s, float *buf, uint32_t pos, bool save)
 extern "C" OcError ink_gpu_save(InkGpu *s, uint32_t keep, uint32_t slot, uint32_t pos)
 {
     if (slot >= OC_INK_SAVE_SLOTS) return OC_ERR_INVALID_ARG;
-    OcError e = commit(s, keep);
-    if (e != OC_OK) return e;
     const OcInklingModel *m = s->m;
     const size_t row3 = 3 * (size_t)s->NC, F = sizeof(float);
     const size_t nsw = swa_visits(m), KV = (size_t)m->n_head_kv * HD;
+    /* allocate first: a failure must leave the pending commit unapplied */
     if (!s->saved[slot]) CK(cudaMalloc((void **)&s->saved[slot], m->n_visits * row3 * F));
     if (nsw && !s->saved_swa[slot]) CK(cudaMalloc((void **)&s->saved_swa[slot], nsw * 2 * m->n_swa * KV * F));
+    OcError e = commit(s, keep);
+    if (e != OC_OK) return e;
     CK(cudaMemcpy2DAsync(s->saved[slot], row3 * F, s->hist, (size_t)s->vstride * F, row3 * F, m->n_visits,
                          cudaMemcpyDeviceToDevice, s->st));
     if (nsw && (e = swa_window(s, s->saved_swa[slot], pos, true)) != OC_OK) return e;

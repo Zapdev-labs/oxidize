@@ -481,7 +481,7 @@ static const char *const GP_NAMES[GP__N] = { "depth_mix", "loop_ctrl", "norm+qua
 /* Conv history rows kept per visit beyond the 3 previous inputs: calls of
  * up to HMAX tokens keep every input and can be rolled back; larger calls
  * keep only their last three inputs. */
-#define HMAX 32
+#define HMAX INK_GPU_HIST_MAX
 
 /* Calls of up to MIX_SPLIT tokens run depth attention split over channels
  * (depth_mix_split.comp, 256 channels per workgroup). */
@@ -1128,7 +1128,9 @@ OcError ink_gpu_forward(InkGpu *s, const uint32_t *tokens, size_t n_, uint32_t p
     const uint32_t n = (uint32_t)n_, E = m->n_embd;
     if (n == 0 || n > s->B || nt > s->n_taps || (all_logits && n > INK_GPU_MAX_LOGITS)) return OC_ERR_INVALID_ARG;
     if (pos0 + n > s->n_ctx) return OC_ERR_INVALID_ARG;
-    if (keep && s->last_big) {
+    if (pos0 == 0) {
+        keep = 0;   /* a fresh sequence: whatever ran before is dropped */
+    } else if (keep && s->last_big) {
         if (keep != s->last_n) return OC_ERR_INVALID_ARG;   /* a large call cannot be rolled back */
         keep = 3;
     }

@@ -149,6 +149,10 @@ bool oc_ink_row_f32(uint32_t gtype, const uint8_t *row, size_t cols, float *out)
 void oc_inkling_embd_row(const OcInklingModel *m, uint32_t tok, float *out)
 {
     const OcInkMat *W = &m->embd;
+    if (tok >= W->rows) {
+        memset(out, 0, W->cols * sizeof(float));
+        return;
+    }
     const uint8_t *row = W->data + (size_t)tok * W->row_bytes;
     if (!oc_ink_row_f32(W->gtype, row, W->cols, out)) memcpy(out, row, W->cols * sizeof(float));
 }
@@ -293,7 +297,9 @@ static uint32_t mu32_layers(Ld *L, const char *key)
     uint32_t v = 0;
     if (oc_gguf_metadata_get_u32(meta(L->m), k, &v)) return v;
     const OcGgufMetadataValue *a = oc_gguf_metadata_get(meta(L->m), k);
-    if (a && a->type == OC_GGUF_MT_ARRAY && a->v.arr.len > 0) {
+    if (a && a->type == OC_GGUF_MT_ARRAY && a->v.arr.len != L->m->n_layer) {
+        oc_log(OC_LOG_ERROR, "inkling: per-layer %s has %zu entries for %u layers", k, (size_t)a->v.arr.len, L->m->n_layer);
+    } else if (a && a->type == OC_GGUF_MT_ARRAY && a->v.arr.len > 0) {
         for (size_t i = 0; i < a->v.arr.len; i++) {
             const OcGgufMetadataValue *e = &a->v.arr.values[i];
             const uint32_t x = e->type == OC_GGUF_MT_UINT32 ? e->v.u32
@@ -424,7 +430,7 @@ OcError oc_inkling_load(const char *path, OcInklingModel *m)
     m->softcap = mf32(&L, "final_logit_softcapping");
     if (L.err != OC_OK) goto fail;
     if (m->n_layer > OC_INK_MAX_LAYERS || m->n_conv != 4 || m->head_dim % 64 || m->n_embd % 64 ||
-        m->n_head % m->n_head_kv || m->n_expert_used > 16 || m->core_end > m->n_layer ||
+        m->n_head % m->n_head_kv || m->n_expert_used > 16 || m->n_expert_used > m->n_expert || m->core_end > m->n_layer ||
         m->core_start >= m->core_end || m->n_passes < 1 || m->n_rel > 64) {
         e = OC_ERR_MODEL;
         goto fail;
@@ -435,6 +441,12 @@ OcError oc_inkling_load(const char *path, OcInklingModel *m)
     for (uint32_t i = 0; i < m->n_layer; i++) m->layers[i].swa = pat->v.arr.values[i].v.b;
 
     /* visit schedule */
+    if ((uint64_t)m->core_start + (uint64_t)m->n_passes * (m->core_end - m->core_start) + (m->n_layer - m->core_end) >
+        OC_INK_MAX_VISITS) {
+        oc_log(OC_LOG_ERROR, "inkling: loop.count %u gives more than %d layer visits", m->n_passes, OC_INK_MAX_VISITS);
+        e = OC_ERR_MODEL;
+        goto fail;
+    }
     uint32_t v = 0;
     for (uint32_t il = 0; il < m->core_start; il++) { m->visit_layer[v] = (uint8_t)il; m->visit_pass[v++] = 0; }
     for (uint32_t p = 0; p < m->n_passes; p++)
@@ -812,6 +824,7 @@ OcError oc_inkling_session_restore(OcInklingSession *s, uint32_t slot)
 OcError oc_inkling_rollback(OcInklingSession *s, size_t n_keep)
 {
     if (n_keep > s->last_n || s->keep != s->last_n) return OC_ERR_INVALID_ARG;
+    if (s->gpu && s->last_n > INK_GPU_HIST_MAX && n_keep != 0 && n_keep != s->last_n) return OC_ERR_INVALID_ARG;
     s->keep = (uint32_t)n_keep;
     s->n_past = s->last_pos0 + (uint32_t)n_keep;
     s->last_n = (uint32_t)n_keep;

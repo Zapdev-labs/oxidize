@@ -10,6 +10,10 @@
 
 /* tokens per GPU forward call: CUDA prefill streams every expert's weights
  * once per call, so it takes bigger calls */
+/* GPU sessions keep every conv input of calls up to this many tokens; a
+ * larger call can only be kept whole or dropped (rolled back to 0) */
+#define INK_GPU_HIST_MAX   32
+
 #if defined(OC_CUDA) && !defined(OC_VULKAN)
 #define INK_GPU_MAX_BATCH  4096
 #else
