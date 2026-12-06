@@ -61,7 +61,7 @@ OcError oc_inkling_convert(const OcInklingConvertOptions *opt);
 
 /* One linear weight [rows x cols] or a stack of n_mat of them (experts). */
 typedef struct OcInkMat {
-    uint32_t       gtype;      /* ggml type: 40 NVFP4, 30 BF16, 0 F32 */
+    uint32_t       gtype;      /* ggml type: 40 NVFP4, 30 BF16, 8 Q8_0, 0 F32 */
     const uint8_t *data;
     size_t         rows, cols, n_mat;
     size_t         row_bytes, mat_bytes;
@@ -102,7 +102,8 @@ typedef struct OcInklingModel {
     uint32_t n_ctx_train;
     float    eps, qk_clip, rel_clip, log_alpha, situ_beta, situ_lbeta, route_scale, softcap;
 
-    const uint16_t *tok_embd;                     /* BF16 [n_vocab][n_embd]      */
+    const uint16_t *tok_embd;                     /* BF16 [n_vocab][n_embd], NULL if not BF16 */
+    OcInkMat        embd;                         /* token_embd in any loader type */
     const float    *tok_norm, *output_norm, *output_res_query;
     OcInkMat        output;
     OcInkLayer      layers[OC_INK_MAX_LAYERS];
@@ -117,6 +118,8 @@ typedef struct OcInklingModel {
 } OcInklingModel;
 
 OcError oc_inkling_load(const char *path, OcInklingModel *m);
+/* Row tok of the token embedding as f32 (before token_embd_norm). */
+void    oc_inkling_embd_row(const OcInklingModel *m, uint32_t tok, float *out);
 void    oc_inkling_free(OcInklingModel *m);
 bool    oc_inkling_gguf_is_inkling(const char *path);
 

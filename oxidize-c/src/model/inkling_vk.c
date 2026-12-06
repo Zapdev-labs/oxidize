@@ -375,7 +375,14 @@ static bool supported(const OcInklingModel *m)
                 if (ly->ctrl_gain[c].gtype != GT_BF16 || ly->ctrl_forget[c].gtype != GT_BF16 || ly->ctrl_down[c].gtype == GT_NVFP4)
                     return false;
         if (ly->router.gtype == GT_NVFP4 || ly->sink.gtype == GT_NVFP4) return false;
+        /* the shaders read NVFP4 experts and BF16/F32 small matrices only;
+         * llama.cpp GGUFs carry Q8_0 there */
+        if (ly->gate_up.gtype != GT_NVFP4 || ly->down.gtype != GT_NVFP4) return false;
+        const OcInkMat *small[] = { &ly->router, &ly->sink, &ly->k_conv_proj, &ly->v_conv_proj };
+        for (size_t i = 0; i < sizeof small / sizeof small[0]; i++)
+            if (small[i]->data && small[i]->gtype != GT_BF16 && small[i]->gtype != GT_F32) return false;
     }
+    if (!m->tok_embd) return false;
     return m->output.gtype == GT_NVFP4 || m->output.gtype == GT_BF16 || m->output.gtype == GT_F32;
 }
 
@@ -1477,7 +1484,7 @@ OcError ink_gpu_draft_forward(InkGpuDraft *gd, const float *h, uint32_t nb, uint
     return OC_OK;
 }
 
-#else /* !OC_VULKAN */
+#elif !defined(OC_CUDA) /* no GPU backend; OC_CUDA builds use inkling_cuda.cu */
 
 bool ink_gpu_compiled(void) { return false; }
 OcError ink_gpu_model_load(OcInklingModel *m) { (void)m; return OC_ERR_BACKEND; }

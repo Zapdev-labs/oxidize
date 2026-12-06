@@ -1,14 +1,20 @@
 /*
- * inkling_gpu.h — private interface between inkling.c and the Vulkan
- * forward in inkling_vk.c. Without OC_VULKAN every entry reports
- * OC_ERR_BACKEND.
+ * inkling_gpu.h — private interface between inkling.c and the GPU
+ * forward: inkling_vk.c (OC_VULKAN) or backends/inkling_cuda.cu (OC_CUDA).
+ * Without either every entry reports OC_ERR_BACKEND.
  */
 #ifndef OXIDIZE_INKLING_GPU_H
 #define OXIDIZE_INKLING_GPU_H
 
 #include "oxidize/inkling.h"
 
-#define INK_GPU_MAX_BATCH  1024  /* tokens per GPU forward call    */
+/* tokens per GPU forward call: CUDA prefill streams every expert's weights
+ * once per call, so it takes bigger calls */
+#if defined(OC_CUDA) && !defined(OC_VULKAN)
+#define INK_GPU_MAX_BATCH  4096
+#else
+#define INK_GPU_MAX_BATCH  1024
+#endif
 #define INK_GPU_MAX_LOGITS 32    /* rows of an all_logits GPU call */
 
 typedef struct InkGpu InkGpu;

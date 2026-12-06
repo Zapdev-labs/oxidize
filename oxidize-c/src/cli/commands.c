@@ -2582,7 +2582,7 @@ OcError oc_cli_run_inkling(OcCliContext *ctx)
     char *text = NULL, *file_text = NULL;
     if (ctx->gpu) {
         if (!oc_inkling_gpu_compiled()) {
-            cli_error("--gpu needs the Vulkan build (make vulkan)");
+            cli_error("--gpu needs a GPU build (make vulkan or make cuda)");
             e = OC_ERR_BACKEND;
             goto done;
         }

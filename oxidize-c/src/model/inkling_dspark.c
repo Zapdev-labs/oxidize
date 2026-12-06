@@ -609,7 +609,7 @@ OcError oc_inkling_spec_draft(OcInklingSpec *sp, uint32_t anchor, uint32_t n_max
     const uint32_t nb = n_max + 1;
 
     /* block input: normed anchor embedding, then mask embeddings */
-    for (size_t i = 0; i < E; i++) sp->h[i] = bf16f(m->tok_embd[(size_t)anchor * E + i]);
+    oc_inkling_embd_row(m, anchor, sp->h);
     rms_norm(sp->h, m->tok_norm, E, m->eps, sp->h);
     for (uint32_t t = 1; t < nb; t++) memcpy(sp->h + t * E, d->mask_embd, E * sizeof(float));
 
