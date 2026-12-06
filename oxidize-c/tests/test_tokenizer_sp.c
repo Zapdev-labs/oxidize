@@ -318,6 +318,32 @@ Test(tokenizer_sp, add_bos_default_true_for_sp)
               "explicit add_bos_token=true should be honored");
 }
 
+/* Llama 3 GGUFs (tokenizer.ggml.pre = "llama-bpe") usually omit
+ * add_bos_token; llama.cpp still prepends <|begin_of_text|>, and without it
+ * the model's output degrades into repetition. */
+Test(tokenizer_sp, add_bos_default_follows_bpe_pre_tokenizer)
+{
+    cr_assert(oc_tokenizer_pre_adds_bos("llama-bpe", 9));
+    cr_assert(oc_tokenizer_pre_adds_bos("llama3", 6));
+    cr_assert(oc_tokenizer_pre_adds_bos("tekken", 6));
+    cr_assert_not(oc_tokenizer_pre_adds_bos("qwen2", 5));
+    cr_assert_not(oc_tokenizer_pre_adds_bos("llama-bpe-x", 11));
+    cr_assert_not(oc_tokenizer_pre_adds_bos("llama", 5));
+    cr_assert_not(oc_tokenizer_pre_adds_bos(NULL, 0));
+
+    OcTokenizer tok;
+    memset(&tok, 0, sizeof(tok));
+    tok.kind = OC_TOK_KIND_BPE;
+    tok.pre_add_bos = true;
+    cr_assert(oc_tokenizer_add_bos_default(&tok),
+              "llama-bpe vocab without add_bos_token should add BOS");
+
+    tok.has_add_bos_token = true;
+    tok.add_bos_token = false;
+    cr_assert_not(oc_tokenizer_add_bos_default(&tok),
+                  "explicit add_bos_token=false beats the pre default");
+}
+
 /* ─── GGUF load (mirrors Rust `loads_sentencepiece_tokenizer...`) ────── */
 
 /* Build a synthetic GGUF buffer for a SentencePiece tokenizer. */

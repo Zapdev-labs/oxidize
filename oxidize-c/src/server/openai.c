@@ -584,7 +584,7 @@ static char *generate_completion_unlocked(OcOpenaiState *st,
     }
     uint32_t *ids = NULL;
     size_t n_ids = 0;
-    OcSpecialTokenPolicy pol = st->tokenizer->has_add_bos_token && st->tokenizer->add_bos_token
+    OcSpecialTokenPolicy pol = oc_tokenizer_add_bos_default(st->tokenizer)
         ? OC_TOK_ADD_BOS : OC_TOK_DEFAULT;
     if (oc_tokenizer_encode(st->tokenizer, prompt, pol, &ids, &n_ids) != OC_OK || n_ids == 0) {
         oc_llama_session_free(&sess);
@@ -948,7 +948,7 @@ static void handle_embeddings(OcOpenaiState *st, const OcHttpRequest *req,
 
     uint32_t *ids = NULL;
     size_t n_ids = 0;
-    OcSpecialTokenPolicy pol = st->tokenizer->has_add_bos_token && st->tokenizer->add_bos_token
+    OcSpecialTokenPolicy pol = oc_tokenizer_add_bos_default(st->tokenizer)
         ? OC_TOK_ADD_BOS : OC_TOK_DEFAULT;
     OcError e = oc_tokenizer_encode(st->tokenizer, input, pol, &ids, &n_ids);
     if (e != OC_OK || n_ids == 0) {

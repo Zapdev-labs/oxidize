@@ -163,6 +163,10 @@ typedef struct OcTokenizer {
      * models do not add BOS by default; SP models do). */
     bool add_bos_token;
     bool has_add_bos_token;
+    /* BOS default implied by `tokenizer.ggml.pre` when add_bos_token is
+     * absent (Llama 3's "llama-bpe" and friends; see
+     * oc_tokenizer_pre_adds_bos()). */
+    bool pre_add_bos;
     /* Extra end-of-generation ids besides `eos_id` (e.g. K2's
      * `<|ifm|im_end|>` turn terminator). See oc_tokenizer_is_eog(). */
     uint32_t eog_ids[OC_TOK_MAX_EOG];
@@ -452,9 +456,18 @@ bool oc_tokenizer_is_special(const OcTokenizer *t, uint32_t id);
 /* Whether `id` ends generation: the EOS id or one of `eog_ids`. */
 bool oc_tokenizer_is_eog(const OcTokenizer *t, uint32_t id);
 
-/* Whether a BOS token should be prepended by default for this tokenizer.
- * Mirrors Rust `LoadedTokenizer::add_bos_default()`. */
+/* Whether a BOS token should be prepended by default for this tokenizer:
+ * the explicit `tokenizer.ggml.add_bos_token` when present, else true for
+ * SentencePiece and for BPE vocabularies whose pre-tokenizer implies BOS
+ * (pre_add_bos), else false. This is the policy every encode of a user
+ * prompt should use. */
 bool oc_tokenizer_add_bos_default(const OcTokenizer *t);
+
+/* Whether a GGUF `tokenizer.ggml.pre` name implies a leading BOS when the
+ * file has no `tokenizer.ggml.add_bos_token`. Matches llama.cpp's vocab
+ * defaults: Llama 3 GGUFs ("llama-bpe") routinely omit the key, and the
+ * model degrades badly without its <|begin_of_text|> attention sink. */
+bool oc_tokenizer_pre_adds_bos(const char *pre, size_t len);
 
 #ifdef __cplusplus
 }

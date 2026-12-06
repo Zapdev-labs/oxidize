@@ -757,7 +757,7 @@ OcError oc_cli_run_bench(OcCliContext *ctx)
 
     uint32_t *ids = NULL;
     size_t n_ids = 0;
-    OcSpecialTokenPolicy pol = (tok.has_add_bos_token && tok.add_bos_token)
+    OcSpecialTokenPolicy pol = oc_tokenizer_add_bos_default(&tok)
         ? OC_TOK_ADD_BOS : OC_TOK_DEFAULT;
     e = oc_tokenizer_encode(&tok, prompt, pol, &ids, &n_ids);
     if (e != OC_OK || n_ids == 0) {
@@ -1437,7 +1437,7 @@ OcError oc_cli_run_tokenize(OcCliContext *ctx)
 
     OcSpecialTokenPolicy pol = ctx->tokens_no_special
         ? OC_TOK_DISALLOW_SPECIAL
-        : ((tok.has_add_bos_token && tok.add_bos_token)
+        : (oc_tokenizer_add_bos_default(&tok)
            ? OC_TOK_ADD_BOS : OC_TOK_DEFAULT);
 
     uint32_t *ids = NULL;

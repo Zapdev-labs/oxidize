@@ -1949,8 +1949,9 @@ bool oc_tokenizer_add_bos_default(const OcTokenizer *t)
     if (t->has_add_bos_token) {
         return t->add_bos_token;
     }
-    /* Rust default: only SentencePiece adds BOS. BPE does not. */
-    return t->kind == OC_TOK_KIND_SENTENCEPIECE;
+    /* SentencePiece adds BOS; BPE only when its pre-tokenizer says so. */
+    if (t->kind == OC_TOK_KIND_SENTENCEPIECE) return true;
+    return t->kind == OC_TOK_KIND_BPE && t->pre_add_bos;
 }
 
 /* ─── Free ────────────────────────────────────────────────────────────── */

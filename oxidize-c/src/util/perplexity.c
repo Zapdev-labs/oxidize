@@ -27,7 +27,7 @@ OcError oc_perplexity_evaluate(OcLlamaModel *model, OcTokenizer *tok,
     /* Tokenize the text. */
     uint32_t *ids = NULL;
     size_t n_ids = 0;
-    OcSpecialTokenPolicy pol = tok->has_add_bos_token && tok->add_bos_token
+    OcSpecialTokenPolicy pol = oc_tokenizer_add_bos_default(tok)
         ? OC_TOK_ADD_BOS : OC_TOK_DEFAULT;
     OcError e = oc_tokenizer_encode(tok, text, pol, &ids, &n_ids);
     if (e != OC_OK) return e;
