@@ -276,6 +276,7 @@ __device__ __forceinline__ void row_dot(const uint8_t *row, uint32_t gtype, uint
     const int lane = threadIdx.x & 31;
     if (gtype == GT_Q8_0) {
         const int sub = lane & 7;
+#pragma unroll 4
         for (uint32_t b = lane >> 3; b < cols / 32; b += 4) {
             const uint8_t *blk = row + (size_t)b * 34;
             const float d = __half2float(*(const __half *)blk);
@@ -293,16 +294,29 @@ __device__ __forceinline__ void row_dot(const uint8_t *row, uint32_t gtype, uint
         }
     } else if (gtype == GT_NVFP4) {
         const int sub = lane & 7, s = sub >> 1;
+#pragma unroll 4
         for (uint32_t b = lane >> 3; b < cols / 64; b += 4) {
             const uint8_t *blk = row + (size_t)b * 36;
-            const float sc = ue4m3(blk[s]);
+            /* e2m1 nibbles placed as fp16 bits are value * 2^-14 and the
+             * ue4m3 scale as fp16 bits is value * 2^-8, all exact, so
+             * sc * 2^22 undoes both: the same products and sums as the
+             * float table. */
+            const uint32_t sb = blk[s] & 0x7Fu;
+            const float sc = sb == 0x7Fu ? 0.0f : __half2float(__ushort_as_half((unsigned short)(sb << 7))) * 4194304.0f;
             const uint32_t w = *(const uint32_t *)(blk + 4 + sub * 4);
             const uint32_t xo = b * 64 + s * 16 + (sub & 1) * 4;
             float wl[4], wh[4];
-#pragma unroll
-            for (int k = 0; k < 4; k++) {
-                wl[k] = e2m1(w >> (8 * k), lut);
-                wh[k] = e2m1(w >> (8 * k + 4), lut);
+            {
+                const uint32_t v01 = __byte_perm(w, 0, 0x4140), v23 = __byte_perm(w, 0, 0x4342);
+                const uint32_t h01 = v01 >> 4, h23 = v23 >> 4;
+#define E2H(v) ((((v) & 0x00070007u) << 9) | (((v) & 0x00080008u) << 12))
+                const uint32_t a0 = E2H(v01), a1 = E2H(v23), c0 = E2H(h01), c1 = E2H(h23);
+#undef E2H
+                float2 f;
+                f = __half22float2(*(const __half2 *)&a0); wl[0] = f.x; wl[1] = f.y;
+                f = __half22float2(*(const __half2 *)&a1); wl[2] = f.x; wl[3] = f.y;
+                f = __half22float2(*(const __half2 *)&c0); wh[0] = f.x; wh[1] = f.y;
+                f = __half22float2(*(const __half2 *)&c1); wh[2] = f.x; wh[3] = f.y;
             }
 #pragma unroll
             for (int t = 0; t < NT; t++) {
@@ -372,6 +386,81 @@ __global__ void k_linear(DMat W, uint32_t mat, const float *x, uint32_t xs, uint
             y[(size_t)(t0 + t) * ys + r] = v;
         }
     }
+}
+/* One-token y[r] = W[mat] x for matrices with few rows: a block per row,
+ * its warps splitting the columns, reduced in a fixed order. */
+__global__ void k_linear_split(DMat W, uint32_t mat, const float *x, float *y, float cap)
+{
+    __shared__ float lut[16];
+    __shared__ float part[LIN_WARPS];
+    load_lut(lut);
+    const uint32_t r = blockIdx.x, w = threadIdx.x >> 5;
+    uint32_t unit, ub;
+    switch (W.gtype) {
+    case GT_Q8_0: unit = 32; ub = 34; break;
+    case GT_NVFP4: unit = 64; ub = 36; break;
+    case GT_BF16: unit = 64; ub = 128; break;
+    default: unit = 32; ub = 128; break;
+    }
+    const uint32_t nb = W.cols / unit, per = (nb + LIN_WARPS - 1) / LIN_WARPS;
+    const uint32_t b0 = min(nb, w * per), b1 = min(nb, b0 + per);
+    float acc[1] = { 0.0f };
+    if (b0 < b1)
+        row_dot<1>(W.a + (size_t)mat * W.mat_bytes + (size_t)r * W.row_bytes + (size_t)b0 * ub, W.gtype,
+                   (b1 - b0) * unit, x + (size_t)b0 * unit, 0, 1, acc, lut);
+    const float v = warp_sum(acc[0]);
+    if ((threadIdx.x & 31) == 0) part[w] = v;
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        float t = 0.0f;
+        for (int i = 0; i < LIN_WARPS; i++) t += part[i];
+        t *= W.scale ? W.scale[mat] : 1.0f;
+        if (cap > 0.0f) t = cap * tanhf(t / cap);
+        y[r] = t;
+    }
+}
+
+/* One-token y_j = W_j x_j for up to MJ matrices in one launch. Job j owns
+ * blocks from blk0[j]; each block does LIN_WARPS rows of one job with the
+ * same sums as k_linear<1>. */
+#define MJ 8
+struct LinJobs {
+    DMat         W[MJ];
+    const float *x[MJ];
+    float       *y[MJ];
+    uint32_t     blk0[MJ + 1];
+    uint32_t     n;
+};
+
+__global__ void k_linear_multi(LinJobs J)
+{
+    __shared__ float lut[16];
+    load_lut(lut);
+    uint32_t j = 0;
+    while (j + 1 < J.n && blockIdx.x >= J.blk0[j + 1]) j++;
+    const DMat &W = J.W[j];
+    const uint32_t r = (blockIdx.x - J.blk0[j]) * LIN_WARPS + (threadIdx.x >> 5);
+    if (r >= W.rows) return;
+    float acc[1] = { 0.0f };
+    row_dot<1>(W.a + (size_t)r * W.row_bytes, W.gtype, W.cols, J.x[j], 0, 1, acc, lut);
+    const float v = warp_sum(acc[0]);
+    if ((threadIdx.x & 31) == 0) J.y[j][r] = v * (W.scale ? W.scale[0] : 1.0f);
+}
+
+/* One-token loop controller update, row e of gain and forget:
+ * x[e] <- x[e] - tanh(f) x[e] + tanh(g) m[e]. Same sums as k_linear. */
+__global__ void k_ctrl_gf(DMat G, DMat F, const float *gl, float *x, const float *m)
+{
+    __shared__ float lut[16];
+    load_lut(lut);
+    const uint32_t e = blockIdx.x * LIN_WARPS + (threadIdx.x >> 5);
+    if (e >= G.rows) return;
+    float g[1] = { 0.0f }, f[1] = { 0.0f };
+    row_dot<1>(G.a + (size_t)e * G.row_bytes, G.gtype, G.cols, gl, 0, 1, g, lut);
+    row_dot<1>(F.a + (size_t)e * F.row_bytes, F.gtype, F.cols, gl, 0, 1, f, lut);
+    const float gv = warp_sum(g[0]) * (G.scale ? G.scale[0] : 1.0f);
+    const float fv = warp_sum(f[0]) * (F.scale ? F.scale[0] : 1.0f);
+    if ((threadIdx.x & 31) == 0) x[e] = x[e] - tanhf(fv) * x[e] + tanhf(gv) * m[e];
 }
 
 /* MoE gate_up for pair p = t * K + k: rows r and ff + r of expert sel[p],
@@ -455,6 +544,47 @@ __global__ void k_topk(const float *logits, const float *bias, uint32_t NE, uint
     }
 }
 
+/* k_topk for NE <= 256 with one warp per token: lane l holds experts
+ * l, l + 32, ... Same selection, ties and sums as k_topk. */
+__global__ void k_topk_w(const float *logits, const float *bias, uint32_t NE, uint32_t K, float rscale, int32_t *sel,
+                         float *wsel)
+{
+    const uint32_t t = blockIdx.x, lane = threadIdx.x;
+    float pr[8], sc[8];
+#pragma unroll
+    for (int j = 0; j < 8; j++) {
+        const uint32_t i = lane + 32u * j;
+        pr[j] = i < NE ? sigm(logits[(size_t)t * NE + i]) : 0.0f;
+        sc[j] = i < NE ? pr[j] + (bias ? bias[i] : 0.0f) : -INFINITY;
+    }
+    float sum = 0.0f, got[32];
+    for (uint32_t k = 0; k < K; k++) {
+        float bv = -INFINITY;
+        int bi = 0x7fffffff;
+#pragma unroll
+        for (int j = 0; j < 8; j++)
+            if (sc[j] > bv) { bv = sc[j]; bi = (int)(lane + 32u * j); }
+        for (int o = 16; o > 0; o >>= 1) {
+            const float ov = __shfl_xor_sync(0xffffffffu, bv, o);
+            const int oi = __shfl_xor_sync(0xffffffffu, bi, o);
+            if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; }
+        }
+        const uint32_t own = (uint32_t)bi & 31u;
+        float p = 0.0f;
+#pragma unroll
+        for (int j = 0; j < 8; j++)
+            if (lane == own && (uint32_t)bi == lane + 32u * j) { p = pr[j]; sc[j] = -INFINITY; }
+        p = __shfl_sync(0xffffffffu, p, own);
+        sum += p;
+        if (k < 32) got[k] = p;
+        if (lane == 0) sel[t * K + k] = bi;
+    }
+    if (lane == 0) {
+        if (sum < 1e-20f) sum = 1e-20f;
+        for (uint32_t k = 0; k < K && k < 32; k++) wsel[t * K + k] = got[k] / sum * rscale;
+    }
+}
+
 /* out[t][c] = sum_k wsel[t][k] * dn[t * K + k][c], in slot order. */
 __global__ void k_combine(const float *dn, const float *wsel, uint32_t K, uint32_t E, uint32_t n, float *out)
 {
@@ -467,7 +597,7 @@ __global__ void k_combine(const float *dn, const float *wsel, uint32_t K, uint32
 }
 
 /* Row RMS norm (weight w or none) of x [n][len] into y (may alias x). */
-__global__ void k_rmsnorm(const float *x, uint32_t xs, const float *w, float eps, float *y, uint32_t ys, uint32_t len)
+__global__ void __launch_bounds__(1024) k_rmsnorm(const float *x, uint32_t xs, const float *w, float eps, float *y, uint32_t ys, uint32_t len)
 {
     __shared__ float sh[32];
     const float *xr = x + (size_t)blockIdx.x * xs;
@@ -479,7 +609,7 @@ __global__ void k_rmsnorm(const float *x, uint32_t xs, const float *w, float eps
 }
 
 /* 1/rms of each row of x [n][len]. */
-__global__ void k_rstd(const float *x, uint32_t len, float eps, float *rs)
+__global__ void __launch_bounds__(1024) k_rstd(const float *x, uint32_t len, float eps, float *rs)
 {
     __shared__ float sh[32];
     const float *xr = x + (size_t)blockIdx.x * len;
@@ -505,7 +635,7 @@ struct MixSrc {
 /* out[(qi * n + t)][E] = softmax_k(q_qi . rms(src_k[t]) / sqrt E) mix of the
  * rms-normed sources. Block (qi, t): the queries of one token run side by
  * side, so the second one reads the token's sources from L2. */
-__global__ void k_mix(MixSrc S, const float *cur, uint32_t n, uint32_t E, const float *query, float *out)
+__global__ void __launch_bounds__(1024) k_mix(MixSrc S, const float *cur, uint32_t n, uint32_t E, const float *query, float *out)
 {
     __shared__ float part[32][N_POOL + 2];
     __shared__ float wk[N_POOL + 1];
@@ -529,22 +659,22 @@ __global__ void k_mix(MixSrc S, const float *cur, uint32_t n, uint32_t E, const 
         if (lane == 0) part[w][k] = v;
     }
     __syncthreads();
-    if (threadIdx.x == 0) {
-        float tot[N_POOL + 2];
-        for (int k = 0; k < N_POOL + 2; k++) {
-            tot[k] = 0.0f;
-            for (int i = 0; i < nw; i++) tot[k] += part[i][k];
-        }
+    if (w == 0) {
+        /* lane k owns source k (lane nb is cur) */
+        float tot = 0.0f;
+        if (lane < N_POOL + 2)
+            for (int i = 0; i < nw; i++) tot += part[i][lane];
+        const float tcur = __shfl_sync(0xffffffffu, tot, N_POOL), tss = __shfl_sync(0xffffffffu, tot, N_POOL + 1);
         const float inv = rsqrtf((float)E);
-        const float rcur = rsqrtf(tot[N_POOL + 1] / (float)E + 1e-6f);
-        float sc[N_POOL + 1], rs[N_POOL + 1], mx = -INFINITY, sum = 0.0f;
-        for (uint32_t k = 0; k < NS; k++) {
-            rs[k] = k < nb ? S.rs[k][t] : rcur;
-            sc[k] = (k < nb ? tot[k] : tot[N_POOL]) * rs[k] * inv;
-            mx = fmaxf(mx, sc[k]);
-        }
-        for (uint32_t k = 0; k < NS; k++) { sc[k] = expf(sc[k] - mx); sum += sc[k]; }
-        for (uint32_t k = 0; k < NS; k++) wk[k] = sc[k] / sum * rs[k];
+        const float rcur = rsqrtf(tss / (float)E + 1e-6f);
+        const bool on = (uint32_t)lane < NS;
+        const float rs = !on ? 0.0f : (uint32_t)lane < nb ? S.rs[lane][t] : rcur;
+        const float sc = on ? ((uint32_t)lane < nb ? tot : tcur) * rs * inv : -INFINITY;
+        const float mx = warp_max(sc);
+        const float ex = on ? expf(sc - mx) : 0.0f;
+        float sum = 0.0f; /* serial, in source order, like the reference */
+        for (uint32_t k = 0; k < NS; k++) sum += __shfl_sync(0xffffffffu, ex, k);
+        if (on) wk[lane] = ex / sum * rs;
     }
     __syncthreads();
     float *o = out + ((size_t)qi * n + t) * E;
@@ -556,7 +686,7 @@ __global__ void k_mix(MixSrc S, const float *cur, uint32_t n, uint32_t E, const 
 }
 
 /* cat[t] = [rms(cur[t]), rms(msg[t])] for the loop controllers. */
-__global__ void k_ctrl_cat(const float *cur, const float *msg, uint32_t E, float *cat)
+__global__ void __launch_bounds__(1024) k_ctrl_cat(const float *cur, const float *msg, uint32_t E, float *cat)
 {
     __shared__ float sh[32];
     const uint32_t t = blockIdx.x;
@@ -1461,22 +1591,26 @@ __global__ void __launch_bounds__(256, 2) k_mm(DMat W, const Tile *tiles, const 
                 hw[2 * i + 1] = *(const uint32_t *)&b;
             }
         } else if (GT == GT_Q8_0) {
-            float d;
             uint32_t q[8];
+            const uint32_t db = part == 0 ? wv[0] & 0xFFFFu : wv[0] >> 16;
             if (part == 0) {
-                d = __half2float(__ushort_as_half((unsigned short)(wv[0] & 0xFFFF)));
 #pragma unroll
                 for (int i = 0; i < 8; i++) q[i] = __byte_perm(wv[i], wv[i + 1], 0x5432);
             } else {
-                d = __half2float(__ushort_as_half((unsigned short)(wv[0] >> 16)));
 #pragma unroll
                 for (int i = 0; i < 8; i++) q[i] = wv[1 + i];
             }
+            /* int8 b -> fp16 exactly: bits 0x64xx with xx = b ^ 0x80 are
+             * 1024 + b + 128. d * b is then one fp16 rounding of the exact
+             * product, the same as rounding the f32 product. */
+            const uint32_t dd = db | (db << 16);
+            const __half2 d2 = *(const __half2 *)&dd, off = __float2half2_rn(1152.0f);
 #pragma unroll
             for (int i = 0; i < 8; i++) {
-                const int v = (int)q[i];
-                const __half2 a = __floats2half2_rn(d * (float)(int8_t)(v), d * (float)(int8_t)(v >> 8));
-                const __half2 b = __floats2half2_rn(d * (float)(int8_t)(v >> 16), d * (float)(int8_t)(v >> 24));
+                const uint32_t x = q[i] ^ 0x80808080u;
+                const uint32_t lo = __byte_perm(x, 0x64646464u, 0x4140u), hi = __byte_perm(x, 0x64646464u, 0x4342u);
+                const __half2 a = __hmul2(__hsub2(*(const __half2 *)&lo, off), d2);
+                const __half2 b = __hmul2(__hsub2(*(const __half2 *)&hi, off), d2);
                 hw[2 * i] = *(const uint32_t *)&a;
                 hw[2 * i + 1] = *(const uint32_t *)&b;
             }
@@ -1572,6 +1706,12 @@ struct InkGpu {
     bool     tca;       /* sm_80+: mma.sync attention for batches */
     bool     no_q_gemm; /* OC_INK_CUDA_NO_QGEMM=1: generic GEMM only */
     bool     no_mma;    /* OC_INK_CUDA_NO_MMA=1: skip k_mm */
+    bool     no_split;  /* OC_INK_CUDA_NO_SPLIT=1: one-token kernels as for prefill */
+    /* xh holds half(xh_src) while xh_keep: callers set xh_keep around runs
+     * of GEMMs whose shared input is not written in between */
+    bool         xh_keep;
+    const float *xh_src;
+    uint32_t     xh_xs, xh_rows, xh_cols;
     uint32_t n_sm;
     __half  *xh;        /* half activations for k_mm */
     size_t   xh_cap;
@@ -1632,7 +1772,10 @@ static void gemm_launch(InkGpu *s, const DMat &W, unsigned grid_y, int tm, const
     cudaStream_t st = s->st;
     const bool qt = W.gtype == GT_Q8_0 || W.gtype == GT_NVFP4;
     if (mm_ok(s, W, tm) && ((uintptr_t)x & 15) == 0 && xs % 4 == 0 && (size_t)xrows * W.cols <= s->xh_cap) {
-        k_tohalf<<<(unsigned)(((size_t)xrows * W.cols / 4 + 255) / 256), 256, 0, st>>>(x, xs, xrows, W.cols, s->xh);
+        if (!(s->xh_keep && s->xh_src == x && s->xh_xs == xs && s->xh_rows == xrows && s->xh_cols == W.cols)) {
+            k_tohalf<<<(unsigned)(((size_t)xrows * W.cols / 4 + 255) / 256), 256, 0, st>>>(x, xs, xrows, W.cols, s->xh);
+            s->xh_src = x; s->xh_xs = xs; s->xh_rows = xrows; s->xh_cols = W.cols;
+        }
         mm_launch(s, W, grid_y, tiles, n_tiles, dense_n, perm, xdiv, y, ys, cap);
         return;
     }
@@ -1708,6 +1851,8 @@ extern "C" OcError ink_gpu_new(const OcInklingModel *m, uint32_t n_ctx, uint32_t
         s->no_q_gemm = nq && *nq == '1';
         const char *nm = getenv("OC_INK_CUDA_NO_MMA");
         s->no_mma = nm && *nm == '1';
+        const char *ns = getenv("OC_INK_CUDA_NO_SPLIT");
+        s->no_split = ns && *ns == '1';
     }
     for (uint32_t vi = 0; vi < m->n_visits && e == OC_OK; vi++) {
         const OcInkLayer *ly = &m->layers[m->visit_layer[vi]];
@@ -1778,7 +1923,10 @@ static void d_linear(InkGpu *s, const DMat *W, uint32_t mat, const float *x, uin
         gemm_launch(s, *W, 0, s->no_q_gemm ? -1 : (n >= 512 ? 128 : 64), NULL, NULL, n, NULL, 1, x, xs, n, y, ys, cap);
         return;
     }
-    if (n == 1) {
+    const uint32_t unit = W->gtype == GT_Q8_0 ? 32 : W->gtype == GT_F32 ? 32 : 64;
+    if (n == 1 && W->rows <= 512 && W->cols % unit == 0 && W->cols >= 8 * unit && !s->no_split) {
+        k_linear_split<<<W->rows, blk, 0, s->st>>>(*W, mat, x, y, cap);
+    } else if (n == 1) {
         k_linear<1><<<dim3(cdiv(W->rows, LIN_WARPS), 1), blk, 0, s->st>>>(*W, mat, x, xs, n, y, ys, cap);
     } else if (n <= 4) {
         k_linear<4><<<dim3(cdiv(W->rows, LIN_WARPS), 1), blk, 0, s->st>>>(*W, mat, x, xs, n, y, ys, cap);
@@ -1787,10 +1935,25 @@ static void d_linear(InkGpu *s, const DMat *W, uint32_t mat, const float *x, uin
     }
 }
 
+static void lj_add(LinJobs *J, const DMat *W, const float *x, float *y)
+{
+    if (!W->a) return;
+    J->W[J->n] = *W;
+    J->x[J->n] = x;
+    J->y[J->n] = y;
+    J->blk0[J->n + 1] = J->blk0[J->n] + cdiv(W->rows, LIN_WARPS);
+    J->n++;
+}
+
+/* Between xh_begin and xh_end, GEMMs that read the same unchanged input
+ * convert it to half once. */
+static void xh_begin(InkGpu *s) { s->xh_keep = true; s->xh_src = NULL; }
+static void xh_end(InkGpu *s) { s->xh_keep = false; s->xh_src = NULL; }
+
 static void d_norm(InkGpu *s, const float *x, uint32_t xs, const float *w, float eps, float *y, uint32_t ys,
                    uint32_t len, uint32_t n)
 {
-    k_rmsnorm<<<n, 256, 0, s->st>>>(x, xs, w, eps, y, ys, len);
+    k_rmsnorm<<<n, n < 16 ? 1024 : 256, 0, s->st>>>(x, xs, w, eps, y, ys, len);
 }
 
 static void d_copy(InkGpu *s, float *dst, const float *src, size_t nf)
@@ -1811,7 +1974,7 @@ static void d_mix(InkGpu *s, float *const *blk, float *const *rs, uint32_t n_blk
     memset(&S, 0, sizeof S);
     for (uint32_t k = 0; k < n_blk; k++) { S.blk[k] = blk[k]; S.rs[k] = rs[k]; }
     S.n_blk = n_blk;
-    k_mix<<<dim3(nq, n), 256, 0, s->st>>>(S, cur, n, s->m->n_embd, query, out);
+    k_mix<<<dim3(nq, n), n * nq <= 8 ? 1024 : 256, 0, s->st>>>(S, cur, n, s->m->n_embd, query, out);
 }
 
 static void push_block(InkGpu *s, GBlocks *bl, const float *x, uint32_t n)
@@ -1819,7 +1982,7 @@ static void push_block(InkGpu *s, GBlocks *bl, const float *x, uint32_t n)
     const uint32_t E = s->m->n_embd;
     const int i = bl->pool_next++;
     d_copy(s, s->pool[i], x, (size_t)n * E);
-    k_rstd<<<n, 256, 0, s->st>>>(x, E, 1e-6f, s->pool_rs[i]);
+    k_rstd<<<n, n < 16 ? 1024 : 256, 0, s->st>>>(x, E, 1e-6f, s->pool_rs[i]);
     bl->blk[bl->n_blk] = s->pool[i];
     bl->rs[bl->n_blk++] = s->pool_rs[i];
 }
@@ -1832,8 +1995,13 @@ static void d_ctrl(InkGpu *s, const DLayer *L, const int *ctrl, int nc, float *c
     const size_t BE = (size_t)s->B * E;
     for (int k = 0; k < nc; k++) {
         float *cat = s->cat + (size_t)k * s->B * 2 * E, *gl = s->gl + (size_t)k * s->B * R;
-        k_ctrl_cat<<<n, 256, 0, s->st>>>(cur[k], msg[k], E, cat);
+        k_ctrl_cat<<<n, n < 16 ? 1024 : 256, 0, s->st>>>(cur[k], msg[k], E, cat);
         d_linear(s, &L->cdown[ctrl[k]], 0, cat, 2 * E, n, gl, R);
+        if (n == 1 && !s->no_split && L->cgain[ctrl[k]].a && L->cforget[ctrl[k]].a) {
+            k_ctrl_gf<<<cdiv(E, LIN_WARPS), 32 * LIN_WARPS, 0, s->st>>>(L->cgain[ctrl[k]], L->cforget[ctrl[k]], gl,
+                                                                       cur[k], msg[k]);
+            continue;
+        }
         d_linear(s, &L->cgain[ctrl[k]], 0, gl, R, n, s->gn + k * BE, E);
         d_linear(s, &L->cforget[ctrl[k]], 0, gl, R, n, s->fg + k * BE, E);
         k_ctrl_mix<<<cdiv((size_t)n * E, 256), 256, 0, s->st>>>(cur[k], s->gn + k * BE, s->fg + k * BE, msg[k],
@@ -1855,16 +2023,22 @@ static void d_moe(InkGpu *s, const DLayer *L, const float *x, uint32_t n, float 
 {
     const OcInklingModel *m = s->m;
     const uint32_t E = m->n_embd, NE = m->n_expert, K = m->n_expert_used, FF = m->n_ff_exp;
+    xh_begin(s);
     d_linear(s, &L->router, 0, x, E, n, s->router, NE);
-    k_topk<<<n, 256, 0, s->st>>>(s->router, L->router_bias, NE, K, m->route_scale, s->sel, s->wsel);
+    if (NE <= 256 && K <= 32)
+        k_topk_w<<<n, 32, 0, s->st>>>(s->router, L->router_bias, NE, K, m->route_scale, s->sel, s->wsel);
+    else
+        k_topk<<<n, 256, 0, s->st>>>(s->router, L->router_bias, NE, K, m->route_scale, s->sel, s->wsel);
     if (s->tc && n >= GEMM_MIN / 2 && E % GK == 0 && FF % GK == 0) {
         const uint32_t P = n * K, max_tiles = P / GM + NE + 1;
         k_route_sort<<<1, 1024, 0, s->st>>>(s->sel, P, NE, s->perm, s->tiles, s->n_tiles);
         gemm_launch(s, L->gate_up, max_tiles, s->no_q_gemm ? -1 : 64, s->tiles, s->n_tiles, 0, s->perm, K, x, E, n,
                     s->gu, 2 * FF, 0.0f);
+        xh_end(s);
         if (!s->no_q_gemm && mm_ok(s, L->down, 64) && (size_t)P * FF <= s->xh_cap && FF % 2 == 0) {
             k_situ_h<<<cdiv((size_t)P * FF / 2, 256), 256, 0, s->st>>>(s->gu, FF, (size_t)P * FF, m->situ_beta,
                                                                       m->situ_lbeta, s->xh);
+            s->xh_src = NULL;
             mm_launch(s, L->down, max_tiles, s->tiles, s->n_tiles, 0, s->perm, 1, s->dn, E, 0.0f);
             k_combine<<<cdiv((size_t)n * E, 256), 256, 0, s->st>>>(s->dn, s->wsel, K, E, n, out);
             return;
@@ -1876,6 +2050,7 @@ static void d_moe(InkGpu *s, const DLayer *L, const float *x, uint32_t n, float 
         k_combine<<<cdiv((size_t)n * E, 256), 256, 0, s->st>>>(s->dn, s->wsel, K, E, n, out);
         return;
     }
+    xh_end(s);
     k_moe_gate_up<<<dim3(cdiv(FF, LIN_WARPS), n * K), 32 * LIN_WARPS, 0, s->st>>>(L->gate_up, s->sel, K, x, E, FF,
                                                                                    s->act, m->situ_beta, m->situ_lbeta);
     k_moe_down<<<dim3(cdiv(E, LIN_WARPS), n * K), 32 * LIN_WARPS, 0, s->st>>>(L->down, s->sel, s->act, FF, s->dn);
@@ -1949,16 +2124,35 @@ static void visit(InkGpu *s, uint32_t vi, uint32_t il, uint32_t n, uint32_t pos0
         d_norm(s, in[2], E, L->v_inp_norm, m->eps, in[2], E, E, n);
     }
     const float *kin = shared ? in[0] : in[1], *vin = shared ? in[0] : in[2];
-    d_linear(s, &L->wq, 0, in[0], E, n, s->q, QD);
-    d_linear(s, &L->wr, 0, in[0], E, n, s->r, NH * m->n_rel);
-    d_linear(s, &L->wgate, 0, in[0], E, n, s->gt, QD);
-    d_linear(s, &L->sink, 0, in[0], E, n, s->sink, NH);
-    d_linear(s, &L->wk, 0, kin, E, n, s->kx, KV);
-    d_linear(s, &L->wv, 0, vin, E, n, s->vx, KV);
+    if (n == 1 && !s->no_split) {
+        LinJobs J;
+        memset(&J, 0, sizeof J);
+        lj_add(&J, &L->wq, in[0], s->q);
+        lj_add(&J, &L->wr, in[0], s->r);
+        lj_add(&J, &L->wgate, in[0], s->gt);
+        lj_add(&J, &L->sink, in[0], s->sink);
+        lj_add(&J, &L->wk, kin, s->kx);
+        lj_add(&J, &L->wv, vin, s->vx);
+        if (!ly->swa) {
+            lj_add(&J, &L->kcp, kin, s->kdyn);
+            lj_add(&J, &L->vcp, vin, s->vdyn);
+        }
+        k_linear_multi<<<J.blk0[J.n], 32 * LIN_WARPS, 0, s->st>>>(J);
+    } else {
+        /* grouped by input so each input is converted to half once */
+        xh_begin(s);
+        d_linear(s, &L->wq, 0, in[0], E, n, s->q, QD);
+        d_linear(s, &L->wr, 0, in[0], E, n, s->r, NH * m->n_rel);
+        d_linear(s, &L->wgate, 0, in[0], E, n, s->gt, QD);
+        d_linear(s, &L->sink, 0, in[0], E, n, s->sink, NH);
+        d_linear(s, &L->wk, 0, kin, E, n, s->kx, KV);
+        if (!ly->swa) d_linear(s, &L->kcp, 0, kin, E, n, s->kdyn, NKV * 4);
+        d_linear(s, &L->wv, 0, vin, E, n, s->vx, KV);
+        if (!ly->swa) d_linear(s, &L->vcp, 0, vin, E, n, s->vdyn, NKV * 4);
+        xh_end(s);
+    }
     const float *kdyn = NULL, *vdyn = NULL;
     if (!ly->swa) {
-        d_linear(s, &L->kcp, 0, kin, E, n, s->kdyn, NKV * 4);
-        d_linear(s, &L->vcp, 0, vin, E, n, s->vdyn, NKV * 4);
         kdyn = s->kdyn;
         vdyn = s->vdyn;
     }
