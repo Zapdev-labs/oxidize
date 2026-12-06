@@ -430,7 +430,7 @@ OcError oc_inkling_load(const char *path, OcInklingModel *m)
     m->softcap = mf32(&L, "final_logit_softcapping");
     if (L.err != OC_OK) goto fail;
     if (m->n_layer > OC_INK_MAX_LAYERS || m->n_conv != 4 || m->head_dim % 64 || m->n_embd % 64 ||
-        m->n_head % m->n_head_kv || m->n_expert_used > 16 || m->n_expert_used > m->n_expert || m->core_end > m->n_layer ||
+        m->n_head % m->n_head_kv || !m->n_expert_used || m->n_expert_used > 16 || m->n_expert_used > m->n_expert || m->core_end > m->n_layer ||
         m->core_start >= m->core_end || m->n_passes < 1 || m->n_rel > 64) {
         e = OC_ERR_MODEL;
         goto fail;

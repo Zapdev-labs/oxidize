@@ -19,6 +19,16 @@
 #include <stdlib.h>
 #include <string.h>
 
+/* __CUDA_ARCH__ of the image the driver actually picked for this file: the
+ * SASS for this card, or the PTX it JIT-compiled (whose tensor-core bodies are
+ * compiled out below sm_70/sm_80). ptxVersion cannot tell the two apart. */
+static __global__ void k_arch_probe(int *out)
+{
+#ifdef __CUDA_ARCH__
+    *out = __CUDA_ARCH__;
+#endif
+}
+
 extern "C" {
 #include "../model/inkling_gpu.h"
 #include "oxidize/log.h"
@@ -1855,8 +1865,16 @@ extern "C" OcError ink_gpu_new(const OcInklingModel *m, uint32_t n_ctx, uint32_t
         /* the tensor-core bodies exist only in code built for sm_70+/sm_80+:
          * a PTX-only build JIT-run on a newer card has empty stubs there, so
          * gate on the arch this file's kernels were compiled for as well */
-        cudaFuncAttributes fa;
-        const int built = cudaFuncGetAttributes(&fa, k_topk) == cudaSuccess ? fa.ptxVersion : 0;
+        int built = 0, *d_arch = NULL;
+        if (cudaMalloc((void **)&d_arch, sizeof(int)) == cudaSuccess) {
+            k_arch_probe<<<1, 1, 0, s->st>>>(d_arch);
+            if (cudaMemcpyAsync(&built, d_arch, sizeof(int), cudaMemcpyDeviceToHost, s->st) != cudaSuccess ||
+                cudaStreamSynchronize(s->st) != cudaSuccess)
+                built = 0;
+            cudaFree(d_arch);
+        }
+        (void)cudaGetLastError();
+        built /= 10;   /* __CUDA_ARCH__ 890 -> 89 */
         const char *ng = getenv("OC_INK_CUDA_NO_GEMM");
         s->tc = major >= 7 && built >= 70 && !(ng && *ng == '1');
         const char *na = getenv("OC_INK_CUDA_NO_TC_ATTN");
@@ -2714,6 +2732,7 @@ extern "C" OcError ink_gpu_draft_new(InkGpu *s, const OcInklingDraft *d, uint32_
     if (e != OC_OK) {
         oc_log(OC_LOG_ERROR, "inkling-cuda: cannot place the drafter on the GPU");
         ink_gpu_draft_free(gd);
+        (void)cudaGetLastError();   /* the failed cudaMalloc must not fail the next target forward */
         return e;
     }
     gd->h_tok = (uint32_t *)(gd->h_in + (NB + 1) * E);

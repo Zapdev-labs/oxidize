@@ -267,8 +267,16 @@ OcError oc_inkling_draft_load(const char *path, const OcInklingModel *target, Oc
     for (uint32_t i = 0; i < d->n_targets; i++) {
         const OcGgufMetadataValue *x = &tl->v.arr.values[i];
         if (x->type != OC_GGUF_MT_UINT32 && x->type != OC_GGUF_MT_INT32) { e = OC_ERR_FORMAT; goto fail; }
-        d->target_layers[i] = x->type == OC_GGUF_MT_UINT32 ? (int32_t)x->v.u32 : x->v.i32;
+        const int64_t id = x->type == OC_GGUF_MT_UINT32 ? (int64_t)x->v.u32 : (int64_t)x->v.i32;
+        if (id < 0 || id > (int64_t)target->n_visits) {   /* n_visits = final normed state */
+            oc_log(OC_LOG_ERROR, "inkling-draft: target layer %lld outside 0..%u", (long long)id, target->n_visits);
+            e = OC_ERR_FORMAT;
+            goto fail;
+        }
+        d->target_layers[i] = (int32_t)id;
     }
+    for (uint32_t i = 0; i < d->n_layer; i++)
+        if (pat->v.arr.values[i].type != OC_GGUF_MT_BOOL) { e = OC_ERR_FORMAT; goto fail; }
 
     char n[128];
     for (uint32_t i = 0; i < d->n_layer && e == OC_OK; i++) {

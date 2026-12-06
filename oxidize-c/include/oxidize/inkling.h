@@ -141,7 +141,9 @@ const OcInklingModel *oc_inkling_session_model(const OcInklingSession *s);
 /* Run n tokens (n <= oc_inkling_session_max_batch(s): OC_INK_MAX_BATCH on
  * the CPU, up to 4096 on a GPU session) at the next positions. With
  * all_logits, logits receives n rows of n_vocab; otherwise only the last
- * token's row. logits may be NULL. */
+ * token's row. logits may be NULL. A Vulkan session returns
+ * OC_ERR_INVALID_ARG for all_logits calls of more than 32 tokens; split
+ * those (CUDA and CPU sessions accept the full batch). */
 OcError oc_inkling_forward(OcInklingSession *s, const uint32_t *tokens, size_t n,
                            float *logits, bool all_logits);
 
