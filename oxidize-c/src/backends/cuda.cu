@@ -806,16 +806,6 @@ static OcError cuda_matvec(const OcCudaWeight *w, const float *d_x,
     return cuda_matvec_on(w, d_x, d_out, block, NULL);
 }
 
-static OcError cuda_wait_compute(OcCudaContext *ctx)
-{
-    for (int i = 0; i < 3; i++) {
-        if (!ctx->compute_streams[i]) continue;
-        OC_CUDA_CHECK(cudaStreamSynchronize(
-            (cudaStream_t)ctx->compute_streams[i]));
-    }
-    return OC_OK;
-}
-
 /* Expert-indexed matvec: same dispatch as cuda_matvec, but the stacked expert
  * tensor is offset on the device by the routed expert id in slot `slot`.
  * `rows` is the per-expert row count, not the stacked total. */
@@ -950,8 +940,7 @@ static OcError cuda_qwen35_recurrent(OcCudaContext *ctx, uint32_t l,
                                      uint32_t block)
 {
     OcError e = cuda_matvec_on(&ctx->d_attn_qkv[l], ctx->d_normed,
-                               ctx->d_qwen35_qkv, block,
-                               ctx->compute_streams[0]);
+                       ctx->d_qwen35_qkv, block, ctx->compute_streams[0]);
     if (e != OC_OK) return e;
     e = cuda_matvec_on(&ctx->d_attn_gate[l], ctx->d_normed,
                        ctx->d_qwen35_gate, block, ctx->compute_streams[1]);
@@ -961,8 +950,6 @@ static OcError cuda_qwen35_recurrent(OcCudaContext *ctx, uint32_t l,
     if (e != OC_OK) return e;
     e = cuda_matvec_on(&ctx->d_ssm_alpha[l], ctx->d_normed,
                        ctx->d_qwen35_alpha, block, ctx->compute_streams[0]);
-    if (e != OC_OK) return e;
-    e = cuda_wait_compute(ctx);
     if (e != OC_OK) return e;
 
     uint32_t rec_i = 0;
@@ -1003,16 +990,13 @@ static OcError cuda_qwen35_full_attn(OcCudaContext *ctx, uint32_t l,
     const uint32_t n_head = ctx->n_head;
     const float eps = ctx->rms_norm_eps;
     OcError e = cuda_matvec_on(&ctx->d_attn_q[l], ctx->d_normed,
-                               ctx->d_qwen35_qkv, block,
-                               ctx->compute_streams[0]);
+                       ctx->d_qwen35_qkv, block, ctx->compute_streams[0]);
     if (e != OC_OK) return e;
     e = cuda_matvec_on(&ctx->d_attn_k[l], ctx->d_normed, ctx->d_k, block,
                        ctx->compute_streams[1]);
     if (e != OC_OK) return e;
     e = cuda_matvec_on(&ctx->d_attn_v[l], ctx->d_normed, ctx->d_v, block,
                        ctx->compute_streams[2]);
-    if (e != OC_OK) return e;
-    e = cuda_wait_compute(ctx);
     if (e != OC_OK) return e;
 
     if (!oc_cuda_qwen35_unpack_qgate(ctx->d_qwen35_qkv, ctx->d_q,
@@ -1182,9 +1166,16 @@ OcError oc_cuda_init(OcCudaContext *ctx, const OcLlamaModel *model)
         }
     }
 
+    /* Independent GEMVs (Q/K/V, FFN gate/up) fan out onto these streams. They
+     * are deliberately blocking streams: the legacy default stream orders
+     * against them in both directions, so a fan-out waits for the RMSNorm
+     * that produced its input, and the next default-stream kernel waits for
+     * all of them, with no events or host syncs. Non-blocking streams skip
+     * that barrier and raced the norm (garbage on f32-fallback quants such
+     * as Q3_K). The streams still overlap each other. */
     for (int i = 0; i < 3; i++) {
         cudaStream_t s = NULL;
-        if (cudaStreamCreateWithFlags(&s, cudaStreamNonBlocking) == cudaSuccess)
+        if (cudaStreamCreateWithFlags(&s, cudaStreamDefault) == cudaSuccess)
             ctx->compute_streams[i] = (void *)s;
     }
 
@@ -1672,16 +1663,13 @@ OcError oc_cuda_forward(OcCudaContext *ctx, uint32_t token, uint32_t pos,
         /* Q/K/V projections. */
         {
             OcError e = cuda_matvec_on(&ctx->d_attn_q[l], ctx->d_normed,
-                                       ctx->d_q, block,
-                                       ctx->compute_streams[0]);
+                               ctx->d_q, block, ctx->compute_streams[0]);
             if (e != OC_OK) return e;
             e = cuda_matvec_on(&ctx->d_attn_k[l], ctx->d_normed, ctx->d_k,
                                block, ctx->compute_streams[1]);
             if (e != OC_OK) return e;
             e = cuda_matvec_on(&ctx->d_attn_v[l], ctx->d_normed, ctx->d_v,
                                block, ctx->compute_streams[2]);
-            if (e != OC_OK) return e;
-            e = cuda_wait_compute(ctx);
             if (e != OC_OK) return e;
         }
 
@@ -1814,14 +1802,12 @@ OcError oc_cuda_forward(OcCudaContext *ctx, uint32_t token, uint32_t pos,
         /* FFN: gate, up, SwiGLU, down. */
         {
             OcError e = cuda_matvec_on(&ctx->d_ffn_gate[l], ctx->d_normed,
-                                       ctx->d_ffn_gate_buf, block,
-                                       ctx->compute_streams[0]);
+                               ctx->d_ffn_gate_buf, block,
+                               ctx->compute_streams[0]);
             if (e != OC_OK) return e;
             e = cuda_matvec_on(&ctx->d_ffn_up[l], ctx->d_normed,
                                ctx->d_ffn_up_buf, block,
                                ctx->compute_streams[1]);
-            if (e != OC_OK) return e;
-            e = cuda_wait_compute(ctx);
             if (e != OC_OK) return e;
         }
         if (ctx->uses_geglu) {

@@ -183,7 +183,8 @@ typedef struct OcCudaContext {
      * logged only. The fast path's graph is driven by oc_cuda_fast_decode. */
     bool cuda_graphs;
     bool persistent_decode_kernels;
-    /* Non-blocking streams for independent GEMVs (Q/K/V or FFN gate/up). */
+    /* Blocking streams for independent GEMVs (Q/K/V or FFN gate/up); the
+     * legacy default stream orders them against the surrounding kernels. */
     void *compute_streams[3];
     /* ── Fast path (cuda_fast.cu) ──────────────────────────────────────────
      * Device-resident decode state: a small struct {token,pos,step} lives on

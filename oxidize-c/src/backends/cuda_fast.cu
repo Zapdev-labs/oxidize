@@ -43,6 +43,7 @@
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 #include <stdint.h>
+#include <stdlib.h>
 #include <string.h>
 
 #define FAST_BLOCK         256u
@@ -1039,6 +1040,13 @@ static bool fast_model_ok(const OcCudaContext *ctx)
 extern "C" void oc_cuda_fast_attach(OcCudaContext *ctx)
 {
     if (!ctx || !ctx->initialized || ctx->fast_ok) return;
+    /* OC_CUDA_NO_FAST=1 keeps the generic per-token forward, which is the
+     * reference the fast path is checked against when output looks off. */
+    const char *no_fast = getenv("OC_CUDA_NO_FAST");
+    if (no_fast && no_fast[0] && strcmp(no_fast, "0") != 0) {
+        oc_log(OC_LOG_INFO, "cuda: fast path disabled by OC_CUDA_NO_FAST");
+        return;
+    }
     if (!fast_model_ok(ctx)) return;
 
     const uint32_t T = FAST_BATCH;
