@@ -249,20 +249,24 @@ OcError oc_inkling_draft_load(const char *path, const OcInklingModel *target, Oc
     if (!du32_opt(map, "markov_rank", &d->rank)) d->rank = (uint32_t)w1->dims[0];
     if (!du32_opt(map, "vocab_size", &d->n_vocab)) d->n_vocab = target->n_vocab;
     if (d->n_layer > 4 || d->n_embd != target->n_embd || d->n_vocab != target->n_vocab ||
-        d->block_size > DS_MAX_BLOCK || d->rank != 256 || d->head_dim % 2) {
+        d->block_size > DS_MAX_BLOCK || d->rank != 256 || d->head_dim == 0 || d->head_dim % 2 || !d->n_head ||
+        !d->n_head_kv || d->n_head % d->n_head_kv) {
         oc_log(OC_LOG_ERROR, "inkling-draft: drafter does not match the target model");
         e = OC_ERR_MODEL;
         goto fail;
     }
     const OcGgufMetadataValue *tl = dmeta(map, "target_layers");
+    if (!tl) tl = dmeta(map, "target_layer_ids");
     const OcGgufMetadataValue *pat = dmeta(map, "attention.sliding_window_pattern");
-    if (!tl || tl->v.arr.len == 0 || tl->v.arr.len > OC_INK_MAX_TAPS || !pat || pat->v.arr.len != d->n_layer) {
+    if (!tl || tl->type != OC_GGUF_MT_ARRAY || tl->v.arr.len == 0 || tl->v.arr.len > OC_INK_MAX_TAPS || !pat ||
+        pat->type != OC_GGUF_MT_ARRAY || pat->v.arr.len != d->n_layer) {
         e = OC_ERR_FORMAT;
         goto fail;
     }
     d->n_targets = (uint32_t)tl->v.arr.len;
     for (uint32_t i = 0; i < d->n_targets; i++) {
         const OcGgufMetadataValue *x = &tl->v.arr.values[i];
+        if (x->type != OC_GGUF_MT_UINT32 && x->type != OC_GGUF_MT_INT32) { e = OC_ERR_FORMAT; goto fail; }
         d->target_layers[i] = x->type == OC_GGUF_MT_UINT32 ? (int32_t)x->v.u32 : x->v.i32;
     }
 
@@ -303,6 +307,7 @@ OcError oc_inkling_draft_load(const char *path, const OcInklingModel *target, Oc
     const OcGgufTensorInfo *me = oc_gguf_map_tensor_get(map, "mask_embd.weight");
     if (!me || me->dims[0] != E) { e = OC_ERR_FORMAT; goto fail; }
     d->n_mask = me->n_dims > 1 ? (uint32_t)me->dims[1] : 1;
+    if (d->n_mask == 0 || (me->n_dims > 1 && me->dims[1] > UINT32_MAX)) { e = OC_ERR_FORMAT; goto fail; }
     if (me->ggml_type == GT_F32) {
         d->mask_embd = (const float *)oc_gguf_map_tensor_data(map, me);
     } else if (!(d->mask_embd = d->own_mask = rows_f32(map, me, d->n_mask, E))) {

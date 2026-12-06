@@ -138,13 +138,14 @@ void    oc_inkling_session_reset(OcInklingSession *s);
 uint32_t oc_inkling_session_pos(const OcInklingSession *s);
 const OcInklingModel *oc_inkling_session_model(const OcInklingSession *s);
 
-/* Run n tokens (n <= OC_INK_MAX_BATCH) at the next positions. With
+/* Run n tokens (n <= oc_inkling_session_max_batch(s): OC_INK_MAX_BATCH on
+ * the CPU, up to 4096 on a GPU session) at the next positions. With
  * all_logits, logits receives n rows of n_vocab; otherwise only the last
  * token's row. logits may be NULL. */
 OcError oc_inkling_forward(OcInklingSession *s, const uint32_t *tokens, size_t n,
                            float *logits, bool all_logits);
 
-/* Prefill any number of tokens in OC_INK_MAX_BATCH chunks; last logits out. */
+/* Prefill any number of tokens in max_batch chunks; last logits out. */
 OcError oc_inkling_prefill(OcInklingSession *s, const uint32_t *tokens, size_t n, float *logits);
 
 /* Drop the tail of the most recent forward call, keeping its first n_keep

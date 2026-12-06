@@ -264,7 +264,18 @@ avx512: clean oxidize-c
 
 # CUDA build (for Modal L40S). NVCC compiles .cu files; cuda_stub.c excluded.
 CUDA_LIB_SRCS := $(filter-out src/backends/cuda_stub.c,$(LIB_SRCS))
-CUDA_LIB_OBJS := $(CUDA_LIB_SRCS:.c=.o)
+# Own suffix, like the Vulkan objects: OC_CUDA changes what backend.c and the
+# Inkling files compile to, so `make` then `make cuda` must not reuse the
+# CPU build's objects (that links the non-CUDA ink_gpu_* stubs twice).
+CUDA_LIB_OBJS := $(CUDA_LIB_SRCS:.c=.cuda.o)
+
+src/%.cuda.o: src/%.c
+	$(CC) $(CPPFLAGS) $(CFLAGS) $(DEPFLAGS) -c -o $@ $<
+
+src/compute/oxk_avx2.cuda.o: src/compute/oxk_avx2.c
+	$(CC) $(CPPFLAGS) $(CFLAGS) -O3 $(OXK_AVX2_FLAGS) $(DEPFLAGS) -c -o $@ $<
+
+-include $(CUDA_LIB_OBJS:.o=.d)
 # bench_mma.cu is a standalone tool with its own main() — built ad hoc, not
 # linked into oxidize-c.
 CUDA_SRCS := $(filter-out src/backends/bench_mma.cu,$(wildcard src/backends/*.cu))
@@ -280,7 +291,8 @@ NVCC ?= $(shell command -v nvcc 2>/dev/null || echo $(CUDA_HOME)/bin/nvcc)
 # with several toolkits never compiles with one and links another. A distro
 # nvcc in /usr/bin has no sibling lib64 with libcudart; fall back to
 # $(CUDA_HOME) there. Override with CUDA_LIBDIR=... if both guesses miss.
-NVCC_TOOLKIT := $(patsubst %/bin/nvcc,%,$(realpath $(NVCC)))
+# realpath does not search PATH, so resolve a bare `NVCC=nvcc` first.
+NVCC_TOOLKIT := $(patsubst %/bin/nvcc,%,$(realpath $(firstword $(shell command -v $(NVCC) 2>/dev/null) $(NVCC))))
 CUDA_LIBDIR ?= $(or $(patsubst %/,%,$(dir $(firstword $(wildcard \
                    $(NVCC_TOOLKIT)/lib64/libcudart.so \
                    $(NVCC_TOOLKIT)/targets/*/lib/libcudart.so)))),$(CUDA_HOME)/lib64)
@@ -389,7 +401,7 @@ oc-vkbench: scripts/oc_vkbench.c $(VK_LIB_OBJS) | $(VK_SPV)
 clean:
 	rm -f $(LIB_OBJS) $(BIN_OBJS) $(ALL_SAN_OBJS) \
 	      $(TEST_SRCS:.c=.o) $(TEST_SRCS:.c=.d) \
-	      $(CUDA_OBJS) $(CUDA_FLAGS_STAMP) \
+	      $(CUDA_OBJS) $(CUDA_FLAGS_STAMP) $(CUDA_LIB_OBJS) $(CUDA_LIB_OBJS:.o=.d) \
 	      $(VK_LIB_OBJS) $(VK_LIB_OBJS:.o=.d) $(VK_SPV) oc-vkbench \
 	      $(DEP_FILES) \
 	      oxidize-c oc-tokenize oc-eval test_runner test_runner.* liboxidize-c.a

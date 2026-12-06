@@ -379,8 +379,12 @@ static bool supported(const OcInklingModel *m)
          * llama.cpp GGUFs carry Q8_0 there */
         if (ly->gate_up.gtype != GT_NVFP4 || ly->down.gtype != GT_NVFP4) return false;
         const OcInkMat *small[] = { &ly->router, &ly->sink, &ly->k_conv_proj, &ly->v_conv_proj };
-        for (size_t i = 0; i < sizeof small / sizeof small[0]; i++)
-            if (small[i]->data && small[i]->gtype != GT_BF16 && small[i]->gtype != GT_F32) return false;
+        for (size_t i = 0; i < sizeof small / sizeof small[0]; i++) {
+            const uint32_t t = small[i]->gtype;
+            /* the K/V conv projections get quantized activations, so NVFP4 works there too */
+            const bool nvfp4_ok = i >= 2 && t == GT_NVFP4;
+            if (small[i]->data && t != GT_BF16 && t != GT_F32 && !nvfp4_ok) return false;
+        }
     }
     if (!m->tok_embd) return false;
     return m->output.gtype == GT_NVFP4 || m->output.gtype == GT_BF16 || m->output.gtype == GT_F32;

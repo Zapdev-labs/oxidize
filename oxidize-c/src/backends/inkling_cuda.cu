@@ -1852,10 +1852,15 @@ extern "C" OcError ink_gpu_new(const OcInklingModel *m, uint32_t n_ctx, uint32_t
         int dev = 0, major = 0;
         cudaGetDevice(&dev);
         cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev);
+        /* the tensor-core bodies exist only in code built for sm_70+/sm_80+:
+         * a PTX-only build JIT-run on a newer card has empty stubs there, so
+         * gate on the arch this file's kernels were compiled for as well */
+        cudaFuncAttributes fa;
+        const int built = cudaFuncGetAttributes(&fa, k_topk) == cudaSuccess ? fa.ptxVersion : 0;
         const char *ng = getenv("OC_INK_CUDA_NO_GEMM");
-        s->tc = major >= 7 && !(ng && *ng == '1');
+        s->tc = major >= 7 && built >= 70 && !(ng && *ng == '1');
         const char *na = getenv("OC_INK_CUDA_NO_TC_ATTN");
-        s->tca = major >= 8 && !(na && *na == '1');
+        s->tca = major >= 8 && built >= 80 && !(na && *na == '1');
         int nsm = 0;
         cudaDeviceGetAttribute(&nsm, cudaDevAttrMultiProcessorCount, dev);
         s->n_sm = nsm > 0 ? (uint32_t)nsm : 1;
@@ -2063,9 +2068,17 @@ static void d_moe(InkGpu *s, const DLayer *L, const float *x, uint32_t n, float 
         return;
     }
     xh_end(s);
-    k_moe_gate_up<<<dim3(cdiv(FF, LIN_WARPS), n * K), 32 * LIN_WARPS, 0, s->st>>>(L->gate_up, s->sel, K, x, E, FF,
-                                                                                   s->act, m->situ_beta, m->situ_lbeta);
-    k_moe_down<<<dim3(cdiv(E, LIN_WARPS), n * K), 32 * LIN_WARPS, 0, s->st>>>(L->down, s->sel, s->act, FF, s->dn);
+    /* grid.y caps at 65535 pairs per launch; chunks hold whole tokens */
+    const uint32_t chunk = 65535u / K * K;
+    for (uint32_t p0 = 0; p0 < n * K; p0 += chunk) {
+        const uint32_t np = n * K - p0 < chunk ? n * K - p0 : chunk;
+        k_moe_gate_up<<<dim3(cdiv(FF, LIN_WARPS), np), 32 * LIN_WARPS, 0, s->st>>>(
+            L->gate_up, s->sel + p0, K, x + (size_t)(p0 / K) * E, E, FF, s->act + (size_t)p0 * FF, m->situ_beta,
+            m->situ_lbeta);
+        k_moe_down<<<dim3(cdiv(E, LIN_WARPS), np), 32 * LIN_WARPS, 0, s->st>>>(L->down, s->sel + p0,
+                                                                               s->act + (size_t)p0 * FF, FF,
+                                                                               s->dn + (size_t)p0 * E);
+    }
     k_combine<<<cdiv((size_t)n * E, 256), 256, 0, s->st>>>(s->dn, s->wsel, K, E, n, out);
 }
 
@@ -2632,7 +2645,7 @@ extern "C" OcError ink_gpu_draft_new(InkGpu *s, const OcInklingDraft *d, uint32_
 {
     *out = NULL;
     if (d->head_dim != HD || d->n_targets != s->n_taps || d->n_targets > 4 || d->block_size > DS_NB ||
-        d->n_layer > 4 || d->n_embd != s->m->n_embd || d->n_head % d->n_head_kv || d->rank > 1024 || d->rank % 64 ||
+        d->n_layer > 4 || d->n_embd != s->m->n_embd || !d->n_head_kv || d->n_head % d->n_head_kv || d->rank > 1024 || d->rank % 64 ||
         d->n_vocab != s->m->n_vocab || n_ctx > s->n_ctx)
         return OC_ERR_MODEL;
     InkGpuDraft *gd = (InkGpuDraft *)calloc(1, sizeof *gd);
@@ -2715,7 +2728,7 @@ extern "C" OcError ink_gpu_draft_inject(InkGpuDraft *gd, uint32_t n, uint32_t po
     InkGpu *s = gd->s;
     const OcInklingDraft *d = gd->d;
     if (n == 0) return OC_OK;
-    if (n > s->B || pos0 + n > gd->n_ctx) return OC_ERR_INVALID_ARG;
+    if (n > s->B || pos0 > gd->n_ctx || n > gd->n_ctx - pos0) return OC_ERR_INVALID_ARG;
     const uint32_t E = d->n_embd, KV = d->n_head_kv * HD, NT = d->n_targets;
     for (uint32_t t0 = 0; t0 < n; t0 += DS_IC) {
         const uint32_t c = n - t0 < DS_IC ? n - t0 : DS_IC, p0 = pos0 + t0;
@@ -2744,7 +2757,7 @@ extern "C" OcError ink_gpu_draft_forward(InkGpuDraft *gd, const float *h, uint32
     const OcInklingDraft *d = gd->d;
     const uint32_t E = d->n_embd, NH = d->n_head, NKV = d->n_head_kv, QD = NH * HD, KV = NKV * HD, FF = d->n_ff;
     const uint32_t V = d->n_vocab, R = d->rank, NJ = 2 * R + 2 * E;
-    if (nb < 2 || nb > DS_NB || pos0 > gd->n_ctx) return OC_ERR_INVALID_ARG;
+    if (nb < 2 || nb > DS_NB || pos0 > gd->n_ctx || nb > gd->n_ctx - pos0) return OC_ERR_INVALID_ARG;
     cudaStream_t st = s->st;
     memcpy(gd->h_in, h, (size_t)nb * E * sizeof(float));
     memcpy(gd->h_in + (size_t)DS_NB * E, frnn, (size_t)E * sizeof(float));
