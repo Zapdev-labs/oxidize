@@ -271,6 +271,32 @@ __global__ void k_matvec_f16(const __half *W, size_t rows, size_t cols,
     if (lane == 0u) out[row] = sum;
 }
 
+/* Expert-indexed 16-bit matvec for stacked MoE tensors: rows of expert
+ * expert_sel[slot], laid out like oc_cuda_mmq_matvec_expert(). MMQ has no
+ * F16/BF16 case, so without this an F16/BF16 MoE model loaded fine and then
+ * failed on the first forward. */
+template <bool BF16>
+__global__ void k_matvec_expert_16(const uint16_t *W, size_t rows, size_t cols,
+                                   const uint32_t *expert_sel, uint32_t slot,
+                                   const float *x, float *out)
+{
+    const uint32_t lane = threadIdx.x & 31u;
+    const size_t row = (size_t)blockIdx.x * OC_CUDA_MV_WARPS + (threadIdx.x >> 5);
+    if (row >= rows) return;
+
+    const uint16_t *wrow = W + ((size_t)expert_sel[slot] * rows + row) * cols;
+    float sum = 0.0f;
+    for (size_t c = lane; c < cols; c += 32u) {
+        const float w = BF16 ? oc_bf16_to_f32(wrow[c])
+                             : __half2float(__ushort_as_half(wrow[c]));
+        sum += w * x[c];
+    }
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1)
+        sum += __shfl_down_sync(0xffffffffu, sum, off);
+    if (lane == 0u) out[row] = sum;
+}
+
 /* Embedding row lookup for 16-bit tables (BF16 or F16), widened to f32. */
 __global__ void k_embed_lookup_16(const uint16_t *embeddings, uint32_t token,
                                   size_t n_embd, int is_bf16, float *out)
@@ -824,6 +850,18 @@ static OcError cuda_matvec_expert(const OcCudaWeight *w, const float *d_x,
          * large f32 upload — correct, but the packed path is the real one. */
         (void)block;
         return OC_ERR_BACKEND;
+    }
+    if (w->qtype == OC_QUANT_BF16 || w->qtype == OC_QUANT_F16) {
+        const uint32_t grid =
+            (uint32_t)((rows + OC_CUDA_MV_WARPS - 1u) / OC_CUDA_MV_WARPS);
+        if (w->qtype == OC_QUANT_BF16)
+            k_matvec_expert_16<true><<<grid, OC_CUDA_MV_WARPS * 32u>>>(
+                (const uint16_t *)w->data, rows, w->cols, d_sel, slot, d_x, d_out);
+        else
+            k_matvec_expert_16<false><<<grid, OC_CUDA_MV_WARPS * 32u>>>(
+                (const uint16_t *)w->data, rows, w->cols, d_sel, slot, d_x, d_out);
+        OC_CUDA_CHECK(cudaGetLastError());
+        return OC_OK;
     }
     if (!oc_cuda_mmq_matvec_expert(w->qtype, w->data, d_x, d_out, rows,
                                    w->cols, d_sel, slot, NULL))

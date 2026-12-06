@@ -276,6 +276,14 @@ CUDA_HOME ?= /usr/local/cuda
 # Prefer nvcc on PATH, else the toolkit's own copy: stock CUDA installs (and
 # Colab/Kaggle images) do not put $(CUDA_HOME)/bin on PATH.
 NVCC ?= $(shell command -v nvcc 2>/dev/null || echo $(CUDA_HOME)/bin/nvcc)
+# Link libcudart from the toolkit that owns the selected nvcc, so a machine
+# with several toolkits never compiles with one and links another. A distro
+# nvcc in /usr/bin has no sibling lib64 with libcudart; fall back to
+# $(CUDA_HOME) there. Override with CUDA_LIBDIR=... if both guesses miss.
+NVCC_TOOLKIT := $(patsubst %/bin/nvcc,%,$(realpath $(NVCC)))
+CUDA_LIBDIR ?= $(or $(patsubst %/,%,$(dir $(firstword $(wildcard \
+                   $(NVCC_TOOLKIT)/lib64/libcudart.so \
+                   $(NVCC_TOOLKIT)/targets/*/lib/libcudart.so)))),$(CUDA_HOME)/lib64)
 
 # Target architectures. Without -gencode, nvcc emits its default arch only, so
 # every kernel is JIT-recompiled at load on a modern card and sm_61+
@@ -321,7 +329,7 @@ cuda: NVCC_FLAGS := -O2 -Iinclude -DOC_CUDA $(NVCC_GENCODE) \
 # Linking the executable non-PIE is the right side to fix: it costs only ASLR
 # on the binary itself, whereas rebuilding every C object as -fPIE just to
 # accommodate the device stubs would apply to the CPU build too.
-cuda: LDFLAGS := -lm -lpthread -L$(CUDA_HOME)/lib64 -lcudart -lstdc++ -no-pie
+cuda: LDFLAGS := -lm -lpthread -L$(CUDA_LIBDIR) -lcudart -lstdc++ -no-pie
 cuda: cuda-check-archs $(CUDA_LIB_OBJS) $(CUDA_OBJS) $(BIN_OBJS)
 	gcc $(CPPFLAGS) $(CFLAGS) -no-pie -o oxidize-c $(CUDA_LIB_OBJS) $(CUDA_OBJS) $(BIN_OBJS) $(LDFLAGS)
 
@@ -333,9 +341,20 @@ cuda-check-archs:
 		echo "  nvcc supports: $(NVCC_SUPPORTED_ARCHS)" >&2; \
 		exit 2; \
 	fi
-	@echo "make cuda: building for sm_$(CUDA_ARCHS_BUILD) with $(NVCC)"
+	@echo "make cuda: building for sm_$(CUDA_ARCHS_BUILD) with $(NVCC), libcudart from $(CUDA_LIBDIR)"
 
-%.cuo: %.cu
+# Device objects depend on the exact nvcc command line, so changing
+# CUDA_ARCHS or switching toolkits rebuilds them. The stamp is rewritten only
+# when that command line changes, which keeps incremental builds incremental.
+# The arch check is order-only so `make cuda -j` validates before any nvcc
+# starts, without the always-run phony target forcing rebuilds.
+CUDA_FLAGS_STAMP := src/backends/.cuda_flags
+$(CUDA_FLAGS_STAMP): FORCE | cuda-check-archs
+	@echo '$(NVCC) $(NVCC_FLAGS)' | cmp -s - $@ || echo '$(NVCC) $(NVCC_FLAGS)' > $@
+
+$(CUDA_OBJS): | cuda-check-archs
+
+%.cuo: %.cu $(CUDA_FLAGS_STAMP)
 	$(NVCC) $(NVCC_FLAGS) -c -o $@ $<
 
 # Vulkan build (OC_VULKAN). Compute shaders are compiled by glslc into SPIR-V
@@ -370,9 +389,10 @@ oc-vkbench: scripts/oc_vkbench.c $(VK_LIB_OBJS) | $(VK_SPV)
 clean:
 	rm -f $(LIB_OBJS) $(BIN_OBJS) $(ALL_SAN_OBJS) \
 	      $(TEST_SRCS:.c=.o) $(TEST_SRCS:.c=.d) \
-	      $(CUDA_OBJS) \
+	      $(CUDA_OBJS) $(CUDA_FLAGS_STAMP) \
 	      $(VK_LIB_OBJS) $(VK_LIB_OBJS:.o=.d) $(VK_SPV) oc-vkbench \
 	      $(DEP_FILES) \
 	      oxidize-c oc-tokenize oc-eval test_runner test_runner.* liboxidize-c.a
 
-.PHONY: build lib test lint clean avx512 cuda vulkan manual-tests
+.PHONY: build lib test lint clean avx512 cuda cuda-check-archs vulkan manual-tests FORCE
+FORCE:

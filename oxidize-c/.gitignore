@@ -19,3 +19,6 @@ llama-tokenize-ref
 *.swp
 *~
 .DS_Store
+# CUDA device objects and the nvcc command-line stamp
+*.cuo
+/src/backends/.cuda_flags
