@@ -12,6 +12,7 @@
 
 #include "inkling_gpu.h"
 #include "oxidize/log.h"
+#include "oxidize/mxfp4.h"
 #include "oxidize/nvfp4.h"
 #include "oxidize/parallel.h"
 
@@ -21,8 +22,12 @@
 #include <string.h>
 
 #define GT_F32   0u
+#define GT_Q8_0  8u
 #define GT_BF16  30u
+#define GT_MXFP4 39u
 #define GT_NVFP4 40u
+
+static inline bool is_qact_type(uint32_t gt) { return gt == GT_NVFP4 || gt == GT_MXFP4 || gt == GT_Q8_0; }
 
 /* ─── profiler (OC_INK_PROF=1) ─────────────────────────────────────────── */
 
@@ -113,6 +118,10 @@ static void lin_rows(size_t b, size_t e, size_t tid, void *u)
         if (W->gtype == GT_NVFP4) {
             float gs = W->scale ? W->scale[g->mat] : 1.0f;
             oc_nvfp4_gemm_rows(base, W->cols, r0, r1, gs, g->acts, j->n, g->y, g->y_stride);
+        } else if (W->gtype == GT_MXFP4) {
+            oc_mxfp4_gemm_rows(base, W->cols, r0, r1, g->acts, j->n, g->y, g->y_stride);
+        } else if (W->gtype == GT_Q8_0) {
+            oc_q8_0_gemm_rows(base, W->cols, r0, r1, g->acts, j->n, g->y, g->y_stride);
         } else {
             for (size_t r = r0; r < r1; r++) {
                 const uint8_t *row = base + r * W->row_bytes;
@@ -181,7 +190,7 @@ static void quant_acts(ActBuf *a, const float *x, size_t x_stride, size_t n, siz
 static void linear(const OcInkMat *W, size_t mat, const float *x, size_t x_stride, size_t n,
                    float *y, size_t y_stride, ActBuf *ab)
 {
-    if (W->gtype == GT_NVFP4) quant_acts(ab, x, x_stride, n, W->cols);
+    if (is_qact_type(W->gtype)) quant_acts(ab, x, x_stride, n, W->cols);
     LinJob j = { .n = n };
     lin_add(&j, W, mat, x, x_stride, ab->acts, y, y_stride);
     lin_run(&j);
@@ -201,11 +210,17 @@ static uint32_t mu32(Ld *L, const char *key, bool required)
     uint32_t v = 0;
     char k[128];
     snprintf(k, sizeof k, "inkling2_loop.%s", key);
-    if (!oc_gguf_metadata_get_u32(meta(L->m), k, &v) && required) {
+    if (oc_gguf_metadata_get_u32(meta(L->m), k, &v)) return v;
+    const OcGgufMetadataValue *mv = oc_gguf_metadata_get(meta(L->m), k);
+    if (mv && mv->type == OC_GGUF_MT_ARRAY && mv->v.arr.len > 0) {
+        if (mv->v.arr.elem_type == OC_GGUF_MT_UINT32) return mv->v.arr.values[0].v.u32;
+        if (mv->v.arr.elem_type == OC_GGUF_MT_INT32) return (uint32_t)mv->v.arr.values[0].v.i32;
+    }
+    if (required) {
         oc_log(OC_LOG_ERROR, "inkling: missing metadata %s", k);
         L->err = OC_ERR_FORMAT;
     }
-    return v;
+    return 0;
 }
 
 static float mf32(Ld *L, const char *key)
@@ -231,7 +246,9 @@ static bool load_mat(const OcGgufMmappedFile *map, const char *name, OcInkMat *o
     out->rows = ti->n_dims > 1 ? (size_t)ti->dims[1] : 1;
     out->n_mat = ti->n_dims > 2 ? (size_t)ti->dims[2] : 1;
     out->row_bytes = out->gtype == GT_NVFP4 ? oc_nvfp4_row_bytes(out->cols)
-                   : out->gtype == GT_BF16 ? out->cols * 2 : out->cols * 4;
+                   : out->gtype == GT_MXFP4 ? oc_mxfp4_row_bytes(out->cols)
+                   : out->gtype == GT_Q8_0  ? oc_q8_0_row_bytes(out->cols)
+                   : out->gtype == GT_BF16  ? out->cols * 2 : out->cols * 4;
     out->mat_bytes = out->row_bytes * out->rows;
     if (out->gtype == GT_NVFP4) {
         char sn[160];
@@ -240,7 +257,8 @@ static bool load_mat(const OcGgufMmappedFile *map, const char *name, OcInkMat *o
         const OcGgufTensorInfo *si = oc_gguf_map_tensor_get(map, sn);
         out->scale = si ? (const float *)oc_gguf_map_tensor_data(map, si) : NULL;
     }
-    return out->gtype == GT_NVFP4 || out->gtype == GT_BF16 || out->gtype == GT_F32;
+    return out->gtype == GT_NVFP4 || out->gtype == GT_MXFP4 || out->gtype == GT_Q8_0 ||
+           out->gtype == GT_BF16 || out->gtype == GT_F32;
 }
 
 OcError oc_ink_load_mat(const OcGgufMmappedFile *map, const char *name, OcInkMat *out, bool required);
@@ -339,11 +357,12 @@ OcError oc_inkling_load(const char *path, OcInklingModel *m)
     m->n_visits = v;
 
     const OcGgufTensorInfo *te = oc_gguf_map_tensor_get(&m->map, "token_embd.weight");
-    if (!te || te->ggml_type != GT_BF16 || te->dims[0] != m->n_embd || te->dims[1] < m->n_vocab) {
+    if (!te || (te->ggml_type != GT_BF16 && te->ggml_type != GT_Q8_0) || te->dims[0] != m->n_embd || te->dims[1] < m->n_vocab) {
         e = OC_ERR_FORMAT;
         goto fail;
     }
     m->tok_embd = (const uint16_t *)oc_gguf_map_tensor_data(&m->map, te);
+    m->tok_embd_type = te->ggml_type;
     m->tok_norm = f32_tensor(&L, "token_embd_norm.weight", true);
     m->output_norm = f32_tensor(&L, "output_norm.weight", true);
     m->output_res_query = f32_tensor(&L, "output_res_query.weight", true);
@@ -420,7 +439,8 @@ OcError oc_inkling_load(const char *path, OcInklingModel *m)
         }
         if (L.err == OC_OK && (ly->gate_up.rows != 2 * m->n_ff_exp || ly->gate_up.cols != m->n_embd ||
                                ly->down.cols != m->n_ff_exp || ly->gate_up.n_mat != m->n_expert ||
-                               ly->gate_up.gtype != GT_NVFP4 || ly->down.gtype != GT_NVFP4)) {
+                               (ly->gate_up.gtype != GT_NVFP4 && ly->gate_up.gtype != GT_MXFP4) ||
+                               (ly->down.gtype != GT_NVFP4 && ly->down.gtype != GT_MXFP4))) {
             oc_log(OC_LOG_ERROR, "inkling: layer %u expert tensors have unexpected shape or type", i);
             L.err = OC_ERR_FORMAT;
         }
@@ -987,12 +1007,20 @@ static void moe_items(size_t b, size_t e, size_t tid, void *u)
         const float gs = j->W->scale ? j->W->scale[ex] : 1.0f;
         float *out = j->out + (size_t)first * j->out_stride;
         if (!j->act) {
-            oc_nvfp4_gemm_rows(w, j->W->cols, r0, r1, gs, j->acts + first, (size_t)cnt, out, j->out_stride);
+            if (j->W->gtype == GT_MXFP4)
+                oc_mxfp4_gemm_rows(w, j->W->cols, r0, r1, j->acts + first, (size_t)cnt, out, j->out_stride);
+            else
+                oc_nvfp4_gemm_rows(w, j->W->cols, r0, r1, gs, j->acts + first, (size_t)cnt, out, j->out_stride);
             continue;
         }
         if (r1 > j->ff) r1 = j->ff;
-        oc_nvfp4_gemm_rows(w, j->W->cols, r0, r1, gs, j->acts + first, (size_t)cnt, out, j->out_stride);
-        oc_nvfp4_gemm_rows(w, j->W->cols, j->ff + r0, j->ff + r1, gs, j->acts + first, (size_t)cnt, out, j->out_stride);
+        if (j->W->gtype == GT_MXFP4) {
+            oc_mxfp4_gemm_rows(w, j->W->cols, r0, r1, j->acts + first, (size_t)cnt, out, j->out_stride);
+            oc_mxfp4_gemm_rows(w, j->W->cols, j->ff + r0, j->ff + r1, j->acts + first, (size_t)cnt, out, j->out_stride);
+        } else {
+            oc_nvfp4_gemm_rows(w, j->W->cols, r0, r1, gs, j->acts + first, (size_t)cnt, out, j->out_stride);
+            oc_nvfp4_gemm_rows(w, j->W->cols, j->ff + r0, j->ff + r1, gs, j->acts + first, (size_t)cnt, out, j->out_stride);
+        }
         for (int32_t p = 0; p < cnt; p++) {
             const float *gu = out + (size_t)p * j->out_stride;
             ink_situ(gu + r0, gu + j->ff + r0, j->act + (size_t)(first + p) * j->ff + r0, r1 - r0, j->beta, j->lbeta);
@@ -1237,9 +1265,14 @@ OcError oc_inkling_forward(OcInklingSession *s, const uint32_t *tokens, size_t n
     const uint32_t pos0 = s->n_past;
 
     for (size_t t = 0; t < n; t++) {
-        const uint16_t *row = m->tok_embd + (size_t)tokens[t] * E;
         float *x = s->cur + t * E;
-        for (size_t i = 0; i < E; i++) x[i] = ink_bf16f(row[i]);
+        if (m->tok_embd_type == GT_Q8_0) {
+            const uint8_t *row = (const uint8_t *)m->tok_embd + (size_t)tokens[t] * oc_q8_0_row_bytes(E);
+            oc_q8_0_dequant_row(row, E, x);
+        } else {
+            const uint16_t *row = m->tok_embd + (size_t)tokens[t] * E;
+            for (size_t i = 0; i < E; i++) x[i] = ink_bf16f(row[i]);
+        }
         ink_rms_norm(x, m->tok_norm, E, m->eps, x);
     }
 
@@ -1287,7 +1320,7 @@ OcError oc_inkling_forward(OcInklingSession *s, const uint32_t *tokens, size_t n
 
     if (logits) {
         const size_t t0 = all_logits ? 0 : n - 1, nl = all_logits ? n : 1;
-        if (m->output.gtype == GT_NVFP4) quant_acts(&s->ab, s->xm + t0 * E, E, nl, E);
+        if (is_qact_type(m->output.gtype)) quant_acts(&s->ab, s->xm + t0 * E, E, nl, E);
         LinJob oj = { .n = nl };
         lin_add(&oj, &m->output, 0, s->xm + t0 * E, E, s->ab.acts, logits, m->n_vocab);
         if (m->softcap > 0.0f) {

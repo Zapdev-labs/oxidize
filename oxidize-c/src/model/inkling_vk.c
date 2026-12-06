@@ -13,6 +13,7 @@
 #ifdef OC_VULKAN
 
 #include "oxidize/log.h"
+#include "oxidize/mxfp4.h"
 #include "oxidize/nvfp4.h"
 #include "oxidize/vk.h"
 
@@ -22,7 +23,9 @@
 #include <string.h>
 
 #define GT_F32   0u
+#define GT_Q8_0  8u
 #define GT_BF16  30u
+#define GT_MXFP4 39u
 #define GT_NVFP4 40u
 #define N_POOL   16
 #define ATTN_ROWS 64  /* query rows (token x head) per attn.comp workgroup */
@@ -41,6 +44,18 @@ static const uint32_t SPV_MM[] =
     ;
 static const uint32_t SPV_MV[] =
 #include "../backends/vk_shaders/nvfp4_mv.spv.h"
+    ;
+static const uint32_t SPV_MX_MM[] =
+#include "../backends/vk_shaders/mxfp4_mm.spv.h"
+    ;
+static const uint32_t SPV_MX_MV[] =
+#include "../backends/vk_shaders/mxfp4_mv.spv.h"
+    ;
+static const uint32_t SPV_Q8_MM[] =
+#include "../backends/vk_shaders/q8_0_mm.spv.h"
+    ;
+static const uint32_t SPV_Q8_MV[] =
+#include "../backends/vk_shaders/q8_0_mv.spv.h"
     ;
 static const uint32_t SPV_NORM[] =
 #include "../backends/vk_shaders/rmsnorm.spv.h"
@@ -197,7 +212,7 @@ typedef struct {
     GLayer    L[OC_INK_MAX_LAYERS];
     GMat      output;
     uint64_t  output_norm, output_res_query;
-    OcVkPipe *quant, *mm, *mv[9], *mv_situ[9], *norm, *ew, *mix, *ctrl, *lin, *lint, *conv, *commit, *qk, *attn, *topk, *group, *comb, *normq, *route, *cdown, *mixs, *dsrope, *dsattn, *attnd, *acomb, *walkj, *walkg, *walkp;
+    OcVkPipe *quant, *mm, *mv[9], *mv_situ[9], *mx_mm, *mx_mv[9], *mx_mv_situ[9], *q8_mm, *q8_mv[9], *q8_mv_situ[9], *norm, *ew, *mix, *ctrl, *lin, *lint, *conv, *commit, *qk, *attn, *topk, *group, *comb, *normq, *route, *cdown, *mixs, *dsrope, *dsattn, *attnd, *acomb, *walkj, *walkg, *walkp;
 } GModel;
 
 /* First-fit placement with fixed chunk capacity, identical in both passes. */
@@ -228,12 +243,18 @@ static void up_mat(GModel *g, const OcInkMat *W, GMat *o)
     o->rows = (uint32_t)W->rows;
     o->cols = (uint32_t)W->cols;
     o->n_mat = (uint32_t)W->n_mat;
-    o->mat_bytes = W->mat_bytes;
-    uint8_t *dst = place(g, W->mat_bytes * W->n_mat, &o->a);
+    const size_t mb = W->gtype == GT_MXFP4 ? oc_mxfp4_planar_bytes(W->rows, W->cols)
+                    : W->gtype == GT_Q8_0  ? oc_q8_0_planar_bytes(W->rows, W->cols)
+                    : W->mat_bytes;
+    o->mat_bytes = mb;
+    uint8_t *dst = place(g, mb * W->n_mat, &o->a);
     if (dst) {
         for (size_t i = 0; i < W->n_mat; i++) {
-            if (W->gtype == GT_NVFP4) oc_nvfp4_planar(W->data + i * W->mat_bytes, W->rows, W->cols, dst + i * W->mat_bytes);
-            else memcpy(dst + i * W->mat_bytes, W->data + i * W->mat_bytes, W->mat_bytes);
+            const uint8_t *src = W->data + i * W->mat_bytes;
+            if (W->gtype == GT_NVFP4) oc_nvfp4_planar(src, W->rows, W->cols, dst + i * mb);
+            else if (W->gtype == GT_MXFP4) oc_mxfp4_planar(src, W->rows, W->cols, dst + i * mb);
+            else if (W->gtype == GT_Q8_0) oc_q8_0_planar(src, W->rows, W->cols, dst + i * mb);
+            else memcpy(dst + i * mb, src, mb);
         }
     }
     if (W->scale) {
@@ -242,21 +263,31 @@ static void up_mat(GModel *g, const OcInkMat *W, GMat *o)
     }
 }
 
-/* BF16 [rows][cols] uploaded transposed to [cols][rows]. */
+/* BF16 or F32 [rows][cols] uploaded transposed as BF16 [cols][rows]. */
 static void up_bf16_t(GModel *g, const OcInkMat *W, GMat *o)
 {
     memset(o, 0, sizeof *o);
     if (!W->data) return;
-    o->gtype = W->gtype;
+    o->gtype = GT_BF16;
     o->rows = (uint32_t)W->cols;
     o->cols = (uint32_t)W->rows;
     o->n_mat = 1;
     o->mat_bytes = W->rows * W->cols * 2;
     uint16_t *dst = (uint16_t *)place(g, o->mat_bytes, &o->a);
     if (!dst) return;
-    const uint16_t *src = (const uint16_t *)W->data;
-    for (size_t r = 0; r < W->rows; r++)
-        for (size_t c = 0; c < W->cols; c++) dst[c * W->rows + r] = src[r * W->cols + c];
+    if (W->gtype == GT_F32) {
+        const float *src = (const float *)W->data;
+        for (size_t r = 0; r < W->rows; r++)
+            for (size_t c = 0; c < W->cols; c++) {
+                uint32_t u;
+                memcpy(&u, &src[r * W->cols + c], 4);
+                dst[c * W->rows + r] = (uint16_t)((u + 0x7FFFu + ((u >> 16) & 1u)) >> 16);
+            }
+    } else {
+        const uint16_t *src = (const uint16_t *)W->data;
+        for (size_t r = 0; r < W->rows; r++)
+            for (size_t c = 0; c < W->cols; c++) dst[c * W->rows + r] = src[r * W->cols + c];
+    }
 }
 
 static uint64_t up_raw(GModel *g, const void *x, size_t bytes)
@@ -317,7 +348,7 @@ static void upload(GModel *g, const OcInklingModel *m)
  * kernel kill other processes to make room. */
 static bool ram_ok(const OcVk *vk, size_t bytes, const char *what)
 {
-    if (!oc_vk_info(vk)->integrated) return true;
+    if (!oc_vk_info(vk)->integrated || getenv("OC_VK_ALLOW_SWAP")) return true;
     FILE *f = fopen("/proc/meminfo", "r");
     if (!f) return true;
     char line[128];
@@ -325,7 +356,9 @@ static bool ram_ok(const OcVk *vk, size_t bytes, const char *what)
     while (fgets(line, sizeof line, f))
         if (sscanf(line, "MemAvailable: %llu kB", &kb) == 1) break;
     fclose(f);
-    const double avail = (double)kb * 1024.0, need = (double)bytes + (double)(1u << 30);
+    const double vram = (double)oc_vk_info(vk)->heap_device;
+    const double host_need = (double)bytes > vram ? (double)bytes - vram : 0.0;
+    const double avail = (double)kb * 1024.0, need = host_need + (double)(512u << 20);
     if (kb == 0 || need <= avail) return true;
     oc_log(OC_LOG_ERROR, "inkling-gpu: %s needs %.2f GB but only %.2f GB of RAM is available (1 GB is kept free)", what,
            (double)bytes / 1e9, avail / 1e9);
@@ -356,6 +389,8 @@ static OcError gmodel_alloc(GModel *g, const char *what)
     return OC_OK;
 }
 
+static bool is_qmat(uint32_t gt) { return gt == GT_NVFP4 || gt == GT_MXFP4 || gt == GT_Q8_0; }
+
 static bool supported(const OcInklingModel *m)
 {
     if (m->head_dim != 128 || m->n_head / m->n_head_kv > 4 || m->n_rel > 16 || m->n_expert > 256 ||
@@ -364,24 +399,30 @@ static bool supported(const OcInklingModel *m)
         const OcInkLayer *ly = &m->layers[il];
         const OcInkMat *mats[] = { &ly->wq, &ly->wk, &ly->wv, &ly->wo, &ly->wgate, &ly->wr };
         for (size_t i = 0; i < sizeof mats / sizeof mats[0]; i++)
-            if (mats[i]->gtype != GT_NVFP4 || mats[i]->cols > 4096) return false;
+            if (!is_qmat(mats[i]->gtype) || mats[i]->cols > 4096) return false;
         if (ly->down.cols > 4096) return false;
         if (ly->msg_query)
             for (int c = 0; c < OC_INK_N_CTRL; c++)
-                if (ly->ctrl_gain[c].gtype != GT_BF16 || ly->ctrl_forget[c].gtype != GT_BF16 || ly->ctrl_down[c].gtype == GT_NVFP4)
+                if ((ly->ctrl_gain[c].gtype != GT_BF16 && ly->ctrl_gain[c].gtype != GT_F32) ||
+                    (ly->ctrl_forget[c].gtype != GT_BF16 && ly->ctrl_forget[c].gtype != GT_F32) ||
+                    is_qmat(ly->ctrl_down[c].gtype))
                     return false;
-        if (ly->router.gtype == GT_NVFP4 || ly->sink.gtype == GT_NVFP4) return false;
+        if (is_qmat(ly->router.gtype)) return false;
     }
-    return m->output.gtype == GT_NVFP4 || m->output.gtype == GT_BF16 || m->output.gtype == GT_F32;
+    return is_qmat(m->output.gtype) || m->output.gtype == GT_BF16 || m->output.gtype == GT_F32;
 }
 
 static void gmodel_free(GModel *g)
 {
     if (!g) return;
-    OcVkPipe *pp[] = { g->quant, g->mm, g->norm, g->ew, g->mix, g->ctrl, g->lin, g->lint, g->conv, g->commit, g->qk, g->attn,
+    OcVkPipe *pp[] = { g->quant, g->mm, g->mx_mm, g->q8_mm, g->norm, g->ew, g->mix, g->ctrl, g->lin, g->lint, g->conv, g->commit, g->qk, g->attn,
                        g->topk, g->group, g->comb, g->normq, g->route, g->cdown, g->mixs, g->dsrope, g->dsattn, g->attnd, g->acomb, g->walkj, g->walkg, g->walkp };
     for (size_t i = 0; i < sizeof pp / sizeof pp[0]; i++) oc_vk_pipe_free(g->vk, pp[i]);
-    for (int i = 1; i <= 8; i++) { oc_vk_pipe_free(g->vk, g->mv[i]); oc_vk_pipe_free(g->vk, g->mv_situ[i]); }
+    for (int i = 1; i <= 8; i++) {
+        oc_vk_pipe_free(g->vk, g->mv[i]); oc_vk_pipe_free(g->vk, g->mv_situ[i]);
+        oc_vk_pipe_free(g->vk, g->mx_mv[i]); oc_vk_pipe_free(g->vk, g->mx_mv_situ[i]);
+        oc_vk_pipe_free(g->vk, g->q8_mv[i]); oc_vk_pipe_free(g->vk, g->q8_mv_situ[i]);
+    }
     for (uint32_t i = 0; i < MAX_CHUNK; i++) if (g->chunk[i].impl) oc_vk_buf_free(g->vk, &g->chunk[i]);
     oc_vk_free(g->vk);
     free(g);
@@ -411,6 +452,8 @@ OcError ink_gpu_model_load(OcInklingModel *m)
 #define PIPE(dst, spv, push) do { if (e == OC_OK) e = oc_vk_pipe_new(g->vk, spv, sizeof spv, sizeof(push), NULL, 0, &(dst)); } while (0)
     PIPE(g->quant, SPV_QUANT, QuantPush);
     PIPE(g->mm, SPV_MM, MmPush);
+    PIPE(g->mx_mm, SPV_MX_MM, MmPush);
+    PIPE(g->q8_mm, SPV_Q8_MM, MmPush);
     PIPE(g->norm, SPV_NORM, NormPush);
     PIPE(g->ew, SPV_EW, EwPush);
     PIPE(g->mix, SPV_MIX, MixPush);
@@ -440,6 +483,10 @@ OcError ink_gpu_model_load(OcInklingModel *m)
         const uint32_t s0[2] = { nv, 0 }, s1[2] = { nv, 1 };
         e = oc_vk_pipe_new(g->vk, SPV_MV, sizeof SPV_MV, sizeof(MmPush), s0, 2, &g->mv[nv]);
         if (e == OC_OK) e = oc_vk_pipe_new(g->vk, SPV_MV, sizeof SPV_MV, sizeof(MmPush), s1, 2, &g->mv_situ[nv]);
+        if (e == OC_OK) e = oc_vk_pipe_new(g->vk, SPV_MX_MV, sizeof SPV_MX_MV, sizeof(MmPush), s0, 2, &g->mx_mv[nv]);
+        if (e == OC_OK) e = oc_vk_pipe_new(g->vk, SPV_MX_MV, sizeof SPV_MX_MV, sizeof(MmPush), s1, 2, &g->mx_mv_situ[nv]);
+        if (e == OC_OK) e = oc_vk_pipe_new(g->vk, SPV_Q8_MV, sizeof SPV_Q8_MV, sizeof(MmPush), s0, 2, &g->q8_mv[nv]);
+        if (e == OC_OK) e = oc_vk_pipe_new(g->vk, SPV_Q8_MV, sizeof SPV_Q8_MV, sizeof(MmPush), s1, 2, &g->q8_mv_situ[nv]);
     }
     if (e != OC_OK) goto fail;
     size_t total = 0;
@@ -568,9 +615,11 @@ OcError ink_gpu_new(const OcInklingModel *m, uint32_t n_ctx, uint32_t n_taps, In
         uint32_t cap = ly->swa ? m->n_swa + (uint32_t)B : n_ctx;
         if (cap > n_ctx) cap = n_ctx;
         s->cap[vi] = cap;
-        e = oc_vk_buf_new(s->vk, 2 * (size_t)cap * KV * F, OC_VK_MEM_DEVICE, &s->kv[vi]);
+        const size_t kv_bytes = (size_t)cap * KV + 2 * (size_t)cap * m->n_head_kv * F;
+        e = oc_vk_buf_new(s->vk, kv_bytes, OC_VK_MEM_DEVICE, &s->kv[vi]);
+        if (e != OC_OK) e = oc_vk_buf_new(s->vk, kv_bytes, OC_VK_MEM_STREAM, &s->kv[vi]);
         s->kc[vi] = s->kv[vi].addr;
-        s->vc[vi] = s->kv[vi].addr + (size_t)cap * KV * F;
+        s->vc[vi] = s->kv[vi].addr + (size_t)cap * (KV / 2);
     }
     if (e == OC_OK) e = oc_vk_buf_new(s->vk, (size_t)m->n_visits * s->vstride * F, OC_VK_MEM_DEVICE, &s->hist);
     if (e == OC_OK) e = oc_vk_buf_new(s->vk, 64, OC_VK_MEM_DEVICE, &s->ind);
@@ -595,8 +644,11 @@ OcError ink_gpu_new(const OcInklingModel *m, uint32_t n_ctx, uint32_t n_taps, In
         T(s->aqo, B * (QD > E ? QD : E)); T(s->ado, B * (QD > E ? QD : E) / 64 * F);
         T(s->aqp, P * FF); T(s->adp, P * FF / 64 * F);
 #undef T
-        if (pass == 0) e = ram_ok(s->vk, off, "the session's activations") ? oc_vk_buf_new(s->vk, off, OC_VK_MEM_DEVICE, &s->dev)
-                                                                          : OC_ERR_OOM;
+        if (pass == 0) {
+            if (!ram_ok(s->vk, off, "the session's activations")) e = OC_ERR_OOM;
+            else if ((e = oc_vk_buf_new(s->vk, off, OC_VK_MEM_DEVICE, &s->dev)) != OC_OK)
+                e = oc_vk_buf_new(s->vk, off, OC_VK_MEM_STREAM, &s->dev);
+        }
     }
 
     s->args_cap = 256 * 1024;
@@ -727,12 +779,18 @@ static void d_normq_mix(InkGpu *s, uint64_t x, uint64_t y, uint64_t w, uint32_t 
 static void d_linear(InkGpu *s, const GMat *W, uint64_t x, uint32_t xs, uint64_t aq, uint64_t ad, uint32_t n,
                      uint64_t y, uint32_t ys, float cap)
 {
-    if (W->gtype == GT_NVFP4) {
+    if (is_qmat(W->gtype)) {
         const MmPush p = { .w = W->a, .gscale = W->scale, .aq = aq, .ad = ad, .y = y, .mat_bytes = W->mat_bytes,
                            .rows = W->rows, .cols = W->cols, .n = n, .y_stride = ys, .aq_stride = W->cols,
                            .ad_stride = W->cols / 64, .post = cap > 0.0f ? POST_SOFTCAP : POST_NONE, .cap = cap };
-        if (n <= 8) oc_vk_dispatch(s->vk, s->g->mv[n], &p, cdiv(W->rows, 32), 1, 1);
-        else oc_vk_dispatch(s->vk, s->g->mm, &p, cdiv(W->rows, 64), cdiv(n, 128), 1);
+        const OcVkPipe *mvp = W->gtype == GT_MXFP4 ? s->g->mx_mv[n <= 8 ? n : 1]
+                            : W->gtype == GT_Q8_0  ? s->g->q8_mv[n <= 8 ? n : 1]
+                            : s->g->mv[n <= 8 ? n : 1];
+        const OcVkPipe *mmp = W->gtype == GT_MXFP4 ? s->g->mx_mm
+                            : W->gtype == GT_Q8_0  ? s->g->q8_mm
+                            : s->g->mm;
+        if (n <= 8) oc_vk_dispatch(s->vk, mvp, &p, cdiv(W->rows, 32), 1, 1);
+        else oc_vk_dispatch(s->vk, mmp, &p, cdiv(W->rows, 64), cdiv(n, 128), 1);
         return;
     }
     if (n > 8) {
@@ -836,9 +894,11 @@ static void d_moe(InkGpu *s, const OcInkLayer *ly, const GLayer *L, uint64_t x, 
                   .items = s->items, .cidx = s->pair_tok, .y = s->act, .mat_bytes = L->gate_up.mat_bytes,
                   .rows = 2 * FF, .cols = E, .y_stride = FF, .aq_stride = E, .ad_stride = E / 64,
                   .post = POST_SITU, .ff = FF, .beta = m->situ_beta, .lbeta = m->situ_lbeta };
-    if (n > 8) oc_vk_dispatch_indirect(s->vk, s->g->mm, &gu, &s->ind, 0);
+    const OcVkPipe *gu_mm = L->gate_up.gtype == GT_MXFP4 ? s->g->mx_mm : s->g->mm;
+    const OcVkPipe *gu_mv = L->gate_up.gtype == GT_MXFP4 ? s->g->mx_mv_situ[nv] : s->g->mv_situ[nv];
+    if (n > 8) oc_vk_dispatch_indirect(s->vk, gu_mm, &gu, &s->ind, 0);
     gu.items = s->items_s;
-    oc_vk_dispatch_indirect(s->vk, s->g->mv_situ[nv], &gu, &s->ind, 24);
+    oc_vk_dispatch_indirect(s->vk, gu_mv, &gu, &s->ind, 24);
     BAR();
     mark(s, GP_GATEUP);
     d_quant(s, s->act, n * K, FF, FF, s->aqp, s->adp);
@@ -846,9 +906,11 @@ static void d_moe(InkGpu *s, const OcInkLayer *ly, const GLayer *L, uint64_t x, 
     MmPush dn = { .w = L->down.a, .gscale = L->down.scale, .aq = s->aqp, .ad = s->adp, .items = s->items,
                   .y = s->dn, .mat_bytes = L->down.mat_bytes, .rows = E, .cols = FF, .y_stride = E,
                   .aq_stride = FF, .ad_stride = FF / 64 };
-    if (n > 8) oc_vk_dispatch_indirect(s->vk, s->g->mm, &dn, &s->ind, 12);
+    const OcVkPipe *dn_mm = L->down.gtype == GT_MXFP4 ? s->g->mx_mm : s->g->mm;
+    const OcVkPipe *dn_mv = L->down.gtype == GT_MXFP4 ? s->g->mx_mv[nv] : s->g->mv[nv];
+    if (n > 8) oc_vk_dispatch_indirect(s->vk, dn_mm, &dn, &s->ind, 12);
     dn.items = s->items_s;
-    oc_vk_dispatch_indirect(s->vk, s->g->mv[nv], &dn, &s->ind, 36);
+    oc_vk_dispatch_indirect(s->vk, dn_mv, &dn, &s->ind, 36);
     BAR();
     mark(s, GP_DOWN);
     const CombPush cp = { s->dn, out, s->wsel, s->pair_of, n, E, K, 0 };
@@ -1004,15 +1066,20 @@ OcError ink_gpu_forward(InkGpu *s, const uint32_t *tokens, size_t n_, uint32_t p
     }
 
     for (uint32_t t = 0; t < n; t++) {
-        const uint16_t *row = m->tok_embd + (size_t)tokens[t] * E;
         float *x = s->h_x + (size_t)t * E;
         double ss = 0.0;
-        for (uint32_t i = 0; i < E; i++) {
-            const uint32_t b = (uint32_t)row[i] << 16;
-            float f;
-            memcpy(&f, &b, 4);
-            x[i] = f;
-            ss += (double)f * f;
+        if (m->tok_embd_type == GT_Q8_0) {
+            oc_q8_0_dequant_row((const uint8_t *)m->tok_embd + (size_t)tokens[t] * oc_q8_0_row_bytes(E), E, x);
+            for (uint32_t i = 0; i < E; i++) ss += (double)x[i] * x[i];
+        } else {
+            const uint16_t *row = m->tok_embd + (size_t)tokens[t] * E;
+            for (uint32_t i = 0; i < E; i++) {
+                const uint32_t b = (uint32_t)row[i] << 16;
+                float f;
+                memcpy(&f, &b, 4);
+                x[i] = f;
+                ss += (double)f * f;
+            }
         }
         const float r = 1.0f / sqrtf((float)ss / (float)E + m->eps);
         for (uint32_t i = 0; i < E; i++) x[i] = x[i] * r * m->tok_norm[i];
@@ -1161,7 +1228,23 @@ static void up_draft(GModel *g, const OcInklingDraft *d, InkGpuDraft *gd)
     up_mat(g, &wm, &gd->w2m);
     gd->rnn_b = up_f32(g, d->rnn_proj_b, 3 * R);
     gd->w2_b = up_f32(g, d->w2_b, V);
-    gd->w1 = up_raw(g, d->markov_w1, V * R * sizeof(uint16_t));
+    if (d->markov_w1_type == GT_Q8_0) {
+        uint16_t *dst = (uint16_t *)place(g, V * R * sizeof(uint16_t), &gd->w1);
+        if (dst) {
+            float tmp[256];
+            const size_t rb = oc_q8_0_row_bytes(R);
+            for (size_t v = 0; v < V; v++) {
+                oc_q8_0_dequant_row((const uint8_t *)d->markov_w1 + v * rb, R, tmp);
+                for (size_t r = 0; r < R; r++) {
+                    uint32_t u;
+                    memcpy(&u, &tmp[r], 4);
+                    dst[v * R + r] = (uint16_t)((u + 0x7FFFu + ((u >> 16) & 1u)) >> 16);
+                }
+            }
+        }
+    } else {
+        gd->w1 = up_raw(g, d->markov_w1, V * R * sizeof(uint16_t));
+    }
     float inv[64];
     for (size_t i = 0; i < HD / 2; i++) inv[i] = powf(d->rope_base, -2.0f * (float)i / (float)HD);
     gd->rope_inv = up_f32(g, inv, HD / 2);
@@ -1205,10 +1288,11 @@ OcError ink_gpu_draft_new(InkGpu *s, const OcInklingDraft *d, uint32_t n_ctx, In
     const size_t E = d->n_embd, KV = (size_t)d->n_head_kv * 128, QD = (size_t)d->n_head * 128, FF = d->n_ff;
     const size_t B = s->B, NB = DS_NB, V = d->n_vocab, R = d->rank, F = sizeof(float);
     for (uint32_t l = 0; l < d->n_layer && e == OC_OK; l++) {
-        uint32_t cap = d->layers[l].swa ? d->n_swa + 64 : n_ctx;
+        uint32_t cap = d->layers[l].swa ? d->n_swa + 64 : (n_ctx > 8192 ? 8192 : n_ctx);
         if (cap > n_ctx) cap = n_ctx;
         gd->cap[l] = cap;
         e = oc_vk_buf_new(s->vk, 2 * (size_t)cap * KV * F, OC_VK_MEM_DEVICE, &gd->kv[l]);
+        if (e != OC_OK) e = oc_vk_buf_new(s->vk, 2 * (size_t)cap * KV * F, OC_VK_MEM_STREAM, &gd->kv[l]);
         gd->kc[l] = gd->kv[l].addr;
         gd->vc[l] = gd->kv[l].addr + (size_t)cap * KV * F;
     }
@@ -1223,7 +1307,10 @@ OcError ink_gpu_draft_new(InkGpu *s, const OcInklingDraft *d, uint32_t n_ctx, In
         T(gd->base, (NB - 1) * V * F); T(gd->st, R * F); T(gd->joint, (2 * R + 2 * E) * F); T(gd->jo, 3 * R * F);
         T(gd->mq, R); T(gd->md, R / 64 * F); T(gd->bias, V * F); T(gd->part, (V + 1023) / 1024 * 4 * F);
 #undef T
-        if (pass == 0) e = oc_vk_buf_new(s->vk, off, OC_VK_MEM_DEVICE, &gd->dev);
+        if (pass == 0) {
+            if ((e = oc_vk_buf_new(s->vk, off, OC_VK_MEM_DEVICE, &gd->dev)) != OC_OK)
+                e = oc_vk_buf_new(s->vk, off, OC_VK_MEM_STREAM, &gd->dev);
+        }
     }
     const size_t hi = NB * E * F, hf = E * F;
     if (e == OC_OK) e = oc_vk_buf_new(s->vk, hi + hf + 2 * NB * 4, OC_VK_MEM_HOST, &gd->host);

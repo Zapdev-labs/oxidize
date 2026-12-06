@@ -47,6 +47,23 @@ shared float rr[QHM][16];
 shared float rt[16][DSPAN];
 shared float ms[QHM], ls[QHM], cs[QHM];
 
+const float RQ4_C[16] = float[16](
+    -0.241530, -0.182876, -0.143012, -0.111033, -0.083297, -0.058053, -0.034304, -0.011349,
+     0.011349,  0.034304,  0.058053,  0.083297,  0.111033,  0.143012,  0.182876,  0.241530
+);
+
+/* RotorQuant (PlanarQuant 4-bit) decode: centroid lookup + inverse 2D Givens + norm. */
+vec4 rq4_dec(uint w, uint sh, uint ld, float nrm)
+{
+    const uint v = w >> sh;
+    const float x0 = RQ4_C[v & 0xFu], x1 = RQ4_C[(v >> 4) & 0xFu];
+    const float x2 = RQ4_C[(v >> 8) & 0xFu], x3 = RQ4_C[(v >> 12) & 0xFu];
+    const float a0 = float(ld * 2u) * 2.39996323, a1 = float(ld * 2u + 1u) * 2.39996323;
+    const float c0 = cos(a0), s0 = sin(a0), c1 = cos(a1), s1 = sin(a1);
+    return vec4(c0 * x0 + s0 * x1, -s0 * x0 + c0 * x1,
+                c1 * x2 + s1 * x3, -s1 * x2 + c1 * x3) * nrm;
+}
+
 void main()
 {
     const uint tid = gl_LocalInvocationID.x;
@@ -59,7 +76,11 @@ void main()
     const uint t0 = gl_WorkGroupID.x * tq_n, g = gl_WorkGroupID.y;
     const uint QH = tq_n * grp, QD = p.NH * HD, KV = p.NKV * HD;
     const uint nt = min(tq_n, p.n - t0);
-    FV4 Qv = FV4(p.q), Kv = FV4(p.K), Vv = FV4(p.V);
+    FV4 Qv = FV4(p.q);
+    U32 Kv = U32(p.K), Vv = U32(p.V);
+    const uint64_t kv_half = uint64_t(p.cap) * (KV / 2u);
+    F32 Ksc = F32(p.V + kv_half);
+    F32 Vsc = F32(p.V + kv_half + uint64_t(p.cap) * p.NKV * 4u);
     F32 RT = F32(p.relT);
 
     for (uint i = tid; i < QHM * 32u; i += 256u) {
@@ -88,8 +109,9 @@ void main()
         const uint j = jb + lk + 8u * i;
         kreg[i] = vec4(0.0); vreg[i] = vec4(0.0);
         if (j < je) {
-            const uint pk = klo + j, slot = p.swa != 0u ? pk % p.cap : pk, b4 = (slot * KV + g * HD) / 4u + ld;
-            kreg[i] = Kv.v[b4]; vreg[i] = Vv.v[b4];
+            const uint pk = klo + j, slot = p.swa != 0u ? pk % p.cap : pk, b8 = (slot * KV + g * HD) / 8u + (ld >> 1), sh = (ld & 1u) * 16u;
+            const uint si = slot * p.NKV + g;
+            kreg[i] = rq4_dec(Kv.v[b8], sh, ld, Ksc.v[si]); vreg[i] = rq4_dec(Vv.v[b8], sh, ld, Vsc.v[si]);
         }
     }
     [[unroll]] for (uint i = 0; i < RTPT; i++) {
@@ -122,8 +144,9 @@ void main()
                 const uint j = j0 + KC + lk + 8u * i;
                 kreg[i] = vec4(0.0); vreg[i] = vec4(0.0);
                 if (j < je) {
-                    const uint pk = klo + j, slot = p.swa != 0u ? pk % p.cap : pk, b4 = (slot * KV + g * HD) / 4u + ld;
-                    kreg[i] = Kv.v[b4]; vreg[i] = Vv.v[b4];
+                    const uint pk = klo + j, slot = p.swa != 0u ? pk % p.cap : pk, b8 = (slot * KV + g * HD) / 8u + (ld >> 1), sh = (ld & 1u) * 16u;
+                    const uint si = slot * p.NKV + g;
+                    kreg[i] = rq4_dec(Kv.v[b8], sh, ld, Ksc.v[si]); vreg[i] = rq4_dec(Vv.v[b8], sh, ld, Vsc.v[si]);
                 }
             }
             [[unroll]] for (uint i = 0; i < RTPT; i++) {

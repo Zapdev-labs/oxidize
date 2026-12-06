@@ -51,6 +51,26 @@ uvec4 e2m1_sub(uint w0, uint w1)
                  e2m1x4((w0 >> 4) & 0x0F0F0F0Fu), e2m1x4((w1 >> 4) & 0x0F0F0F0Fu));
 }
 
+/* Half of an E8M0 exponent byte (matches ggml_e8m0_to_fp32_half). */
+float e8m0h(uint e)
+{
+    e &= 0xFFu;
+    return uintBitsToFloat(e < 2u ? (0x00200000u << e) : ((e - 1u) << 23));
+}
+
+/* One 32-value MXFP4 block (16 bytes = uvec4): low nibbles = 0..15, high = 16..31. */
+uvec4 e2m1_mx_lo(uvec4 q)
+{
+    return uvec4(e2m1x4(q.x & 0x0F0F0F0Fu), e2m1x4(q.y & 0x0F0F0F0Fu),
+                 e2m1x4(q.z & 0x0F0F0F0Fu), e2m1x4(q.w & 0x0F0F0F0Fu));
+}
+
+uvec4 e2m1_mx_hi(uvec4 q)
+{
+    return uvec4(e2m1x4((q.x >> 4) & 0x0F0F0F0Fu), e2m1x4((q.y >> 4) & 0x0F0F0F0Fu),
+                 e2m1x4((q.z >> 4) & 0x0F0F0F0Fu), e2m1x4((q.w >> 4) & 0x0F0F0F0Fu));
+}
+
 int dot4(uint a, uint b) { return dotPacked4x8EXT(int(a), int(b)); }
 
 int dot16(uvec4 a, uvec4 b) { return dot4(a.x, b.x) + dot4(a.y, b.y) + dot4(a.z, b.z) + dot4(a.w, b.w); }

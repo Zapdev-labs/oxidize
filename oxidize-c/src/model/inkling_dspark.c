@@ -19,6 +19,7 @@
 #include "inkling_gpu.h"
 #include "inkling_simd.h"
 #include "oxidize/log.h"
+#include "oxidize/mxfp4.h"
 #include "oxidize/nvfp4.h"
 #include "oxidize/parallel.h"
 
@@ -29,8 +30,12 @@
 #include <time.h>
 
 #define GT_F32   0u
+#define GT_Q8_0  8u
 #define GT_BF16  30u
+#define GT_MXFP4 39u
 #define GT_NVFP4 40u
+
+static inline bool is_qact_type(uint32_t gt) { return gt == GT_NVFP4 || gt == GT_MXFP4 || gt == GT_Q8_0; }
 
 #define DS_MAX_BLOCK 16
 #define DS_FRNN_RING 64
@@ -121,6 +126,10 @@ static void lm_row(const OcInkMat *U, size_t v, float *out)
         oc_nvfp4_dequant_row(row, U->cols, out);
         const float s = U->scale ? U->scale[0] : 1.0f;
         for (size_t i = 0; i < U->cols; i++) out[i] *= s;
+    } else if (U->gtype == GT_MXFP4) {
+        oc_mxfp4_dequant_row(row, U->cols, out);
+    } else if (U->gtype == GT_Q8_0) {
+        oc_q8_0_dequant_row(row, U->cols, out);
     } else if (U->gtype == GT_BF16) {
         for (size_t i = 0; i < U->cols; i++) out[i] = bf16f(((const uint16_t *)row)[i]);
     } else {
@@ -197,7 +206,7 @@ OcError oc_inkling_draft_load(const char *path, const OcInklingModel *target, Oc
     d->eps = df32(map, "attention.layer_norm_rms_epsilon", &e);
     d->rope_base = df32(map, "rope.freq_base", &e);
     if (e != OC_OK) goto fail;
-    if (d->n_layer > 4 || d->n_embd != target->n_embd || d->n_vocab != target->n_vocab ||
+    if (d->n_layer > 4 || d->n_embd != target->n_embd || d->n_vocab > target->n_vocab ||
         d->block_size > DS_MAX_BLOCK || d->rank != 256 || d->head_dim % 2) {
         oc_log(OC_LOG_ERROR, "inkling-draft: drafter does not match the target model");
         e = OC_ERR_MODEL;
@@ -243,8 +252,9 @@ OcError oc_inkling_draft_load(const char *path, const OcInklingModel *target, Oc
     d->rnn_proj = f32t(map, "markov_rnn_proj.weight", &e);
     d->rnn_proj_b = f32t(map, "markov_rnn_proj.bias", &e);
     const OcGgufTensorInfo *w1 = oc_gguf_map_tensor_get(map, "markov_w1.weight");
-    if (!w1 || w1->ggml_type != GT_BF16 || w1->dims[0] != d->rank) { e = OC_ERR_FORMAT; goto fail; }
+    if (!w1 || (w1->ggml_type != GT_BF16 && w1->ggml_type != GT_Q8_0) || w1->dims[0] != d->rank) { e = OC_ERR_FORMAT; goto fail; }
     d->markov_w1 = (const uint16_t *)oc_gguf_map_tensor_data(map, w1);
+    d->markov_w1_type = w1->ggml_type;
     if (e == OC_OK) e = fold_markov(d, target);
     if (e == OC_OK) return OC_OK;
 fail:
@@ -286,6 +296,14 @@ static void d_rows(size_t b, size_t e, size_t tid, void *u)
         oc_nvfp4_gemm_rows(W->data, W->cols, r0, r1, W->scale ? W->scale[0] : 1.0f, j->acts, j->n, j->y, j->y_stride);
         return;
     }
+    if (W->gtype == GT_MXFP4) {
+        oc_mxfp4_gemm_rows(W->data, W->cols, r0, r1, j->acts, j->n, j->y, j->y_stride);
+        return;
+    }
+    if (W->gtype == GT_Q8_0) {
+        oc_q8_0_gemm_rows(W->data, W->cols, r0, r1, j->acts, j->n, j->y, j->y_stride);
+        return;
+    }
     for (size_t r = r0; r < r1; r++)
         for (size_t t = 0; t < j->n; t++) {
             const float *x = j->x + t * j->x_stride;
@@ -308,7 +326,7 @@ typedef struct {
 
 static void dlinear(DAct *a, const OcInkMat *W, const float *x, size_t x_stride, size_t n, float *y, size_t y_stride)
 {
-    if (W->gtype == GT_NVFP4) {
+    if (is_qact_type(W->gtype)) {
         for (size_t t = 0; t < n; t++) {
             a->acts[t].q = a->q + t * a->cols;
             a->acts[t].d = a->d + t * (a->cols / 64);
@@ -583,7 +601,7 @@ static void draft_block_cpu(OcInklingSpec *sp, const OcInklingModel *m, uint32_t
             acts[t].q = sp->act.q + t * sp->act.cols;
             acts[t].d = sp->act.d + t * (sp->act.cols / 64);
         }
-        if (m->output.gtype == GT_NVFP4)
+        if (is_qact_type(m->output.gtype))
             for (uint32_t t = 0; t < n_max; t++) oc_nvfp4_quantize_act(sp->xn + (t + 1) * E, E, acts[t]);
         DJob j = { &m->output, sp->xn + E, E, acts, n_max, sp->base, V };
         oc_parallel_for((m->output.rows + 15) / 16, d_rows, &j);
@@ -609,7 +627,11 @@ OcError oc_inkling_spec_draft(OcInklingSpec *sp, uint32_t anchor, uint32_t n_max
     const uint32_t nb = n_max + 1;
 
     /* block input: normed anchor embedding, then mask embeddings */
-    for (size_t i = 0; i < E; i++) sp->h[i] = bf16f(m->tok_embd[(size_t)anchor * E + i]);
+    if (m->tok_embd_type == GT_Q8_0) {
+        oc_q8_0_dequant_row((const uint8_t *)m->tok_embd + (size_t)anchor * oc_q8_0_row_bytes(E), E, sp->h);
+    } else {
+        for (size_t i = 0; i < E; i++) sp->h[i] = bf16f(m->tok_embd[(size_t)anchor * E + i]);
+    }
     rms_norm(sp->h, m->tok_norm, E, m->eps, sp->h);
     for (uint32_t t = 1; t < nb; t++) memcpy(sp->h + t * E, d->mask_embd, E * sizeof(float));
 
@@ -642,7 +664,11 @@ OcError oc_inkling_spec_draft(OcInklingSpec *sp, uint32_t anchor, uint32_t n_max
     const float cap = m->softcap;
     for (uint32_t i = 1; i <= n_max; i++) {
         memcpy(joint, state, R * sizeof(float));
-        for (size_t r = 0; r < R; r++) joint[R + r] = bf16f(d->markov_w1[(size_t)prev * R + r]);
+        if (d->markov_w1_type == GT_Q8_0) {
+            oc_q8_0_dequant_row((const uint8_t *)d->markov_w1 + (size_t)prev * oc_q8_0_row_bytes(R), R, joint + R);
+        } else {
+            for (size_t r = 0; r < R; r++) joint[R + r] = bf16f(d->markov_w1[(size_t)prev * R + r]);
+        }
         memcpy(joint + 2 * R, sp->xn + i * E, E * sizeof(float));
         memcpy(joint + 2 * R + E, frnn, E * sizeof(float));
         const OcInkMat rp = { GT_F32, (const uint8_t *)d->rnn_proj, 3 * R, 2 * R + 2 * E, 1,

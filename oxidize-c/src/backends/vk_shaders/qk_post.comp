@@ -4,6 +4,7 @@
  * and the KV cache write of KV head h - NH. head_dim must be 128. */
 #include "common.glsl"
 #extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
 layout(local_size_x = 128) in;
 layout(push_constant) uniform P {
     uint64_t q, r, kx, vx, qclip, rclip, Kc, Vc;
@@ -23,12 +24,40 @@ float wg_sum(float v)
     return t;
 }
 
+float wg_max(float v)
+{
+    v = subgroupMax(v);
+    if (subgroupElect()) red_s[gl_SubgroupID] = v;
+    barrier();
+    float t = 0.0;
+    for (uint i = 0; i < gl_NumSubgroups; i++) t = max(t, red_s[i]);
+    barrier();
+    return t;
+}
+
 /* x *= min(thr / (|x| + 1e-6), 1) * mul */
 float clip(float x, bool on, float thr, float mul)
 {
     const float nrm = sqrt(wg_sum(on ? x * x : 0.0)) + 1e-6;
     float f = min(thr / nrm, 1.0) * mul;
     return f != 1.0 ? x * f : x;
+}
+
+/* 16-level Lloyd-Max centroids for N(0, 1/128) (RotorQuant 4-bit). */
+const float RQ4_C[16] = float[16](
+    -0.241530, -0.182876, -0.143012, -0.111033, -0.083297, -0.058053, -0.034304, -0.011349,
+     0.011349,  0.034304,  0.058053,  0.083297,  0.111033,  0.143012,  0.182876,  0.241530
+);
+
+uint rq4_quant(float x)
+{
+    uint idx = 0u;
+    float best = abs(x - RQ4_C[0]);
+    [[unroll]] for (uint i = 1u; i < 16u; i++) {
+        float dist = abs(x - RQ4_C[i]);
+        if (dist < best) { best = dist; idx = i; }
+    }
+    return idx;
 }
 
 void main()
@@ -56,6 +85,40 @@ void main()
     const float k = clip(F32(p.kx).v[ki], true, p.qk_clip, 1.0);
     const float v = F32(p.vx).v[ki];
     const float vr = 1.0 / sqrt(wg_sum(v * v) / float(HD) + p.eps);
-    F32(p.Kc).v[slot * KV + g * HD + d] = k;
-    F32(p.Vc).v[slot * KV + g * HD + d] = v * vr;
+    const float vn = v * vr;
+    /* RotorQuant (PlanarQuant 4-bit): normalize, 2D Givens rotate, Lloyd-Max quantize. */
+    const float knrm = sqrt(wg_sum(k * k));
+    const float vnrm = sqrt(wg_sum(vn * vn));
+    const float ku = knrm > 1e-12 ? k / knrm : 0.0;
+    const float vu = vnrm > 1e-12 ? vn / vnrm : 0.0;
+    const float ang = float(d >> 1) * 2.39996323;
+    const float cs = cos(ang), sn = sin(ang);
+    const bool odd = (d & 1u) != 0u;
+    const float ku_p = subgroupShuffleXor(ku, 1u);
+    const float vu_p = subgroupShuffleXor(vu, 1u);
+    const float kr = odd ? (sn * ku_p + cs * ku) : (cs * ku - sn * ku_p);
+    const float vr_ = odd ? (sn * vu_p + cs * vu) : (cs * vu - sn * vu_p);
+    const uint kq = rq4_quant(kr);
+    const uint vq = rq4_quant(vr_);
+    const uint lane = gl_SubgroupInvocationID;
+    const uint kpack = kq
+        | (subgroupShuffle(kq, lane + 1u) << 4)  | (subgroupShuffle(kq, lane + 2u) << 8)
+        | (subgroupShuffle(kq, lane + 3u) << 12) | (subgroupShuffle(kq, lane + 4u) << 16)
+        | (subgroupShuffle(kq, lane + 5u) << 20) | (subgroupShuffle(kq, lane + 6u) << 24)
+        | (subgroupShuffle(kq, lane + 7u) << 28);
+    const uint vpack = vq
+        | (subgroupShuffle(vq, lane + 1u) << 4)  | (subgroupShuffle(vq, lane + 2u) << 8)
+        | (subgroupShuffle(vq, lane + 3u) << 12) | (subgroupShuffle(vq, lane + 4u) << 16)
+        | (subgroupShuffle(vq, lane + 5u) << 20) | (subgroupShuffle(vq, lane + 6u) << 24)
+        | (subgroupShuffle(vq, lane + 7u) << 28);
+    if ((d & 7u) == 0u) {
+        const uint b8 = (slot * KV + g * HD) / 8u + (d >> 3);
+        U32(p.Kc).v[b8] = kpack;
+        U32(p.Vc).v[b8] = vpack;
+    }
+    if (d == 0u) {
+        const uint64_t kv_half = uint64_t(p.cap) * (KV / 2u);
+        F32(p.Vc + kv_half).v[slot * p.NKV + g] = knrm;
+        F32(p.Vc + kv_half + uint64_t(p.cap) * p.NKV * 4u).v[slot * p.NKV + g] = vnrm;
+    }
 }

@@ -102,7 +102,8 @@ typedef struct OcInklingModel {
     uint32_t n_ctx_train;
     float    eps, qk_clip, rel_clip, log_alpha, situ_beta, situ_lbeta, route_scale, softcap;
 
-    const uint16_t *tok_embd;                     /* BF16 [n_vocab][n_embd]      */
+    const uint16_t *tok_embd;                     /* BF16 or Q8_0 [n_vocab][n_embd] */
+    uint32_t        tok_embd_type;                /* 30 BF16 or 8 Q8_0              */
     const float    *tok_norm, *output_norm, *output_res_query;
     OcInkMat        output;
     OcInkLayer      layers[OC_INK_MAX_LAYERS];
@@ -183,7 +184,8 @@ typedef struct OcInklingDraft {
     OcInkDraftLayer layers[4];
     const float *output_norm, *mask_embd, *markov_ctx_mix, *markov_ctx_norm;
     const float *hidden_out, *hidden_out_b, *rnn_proj, *rnn_proj_b;   /* F32 */
-    const uint16_t *markov_w1;                                         /* BF16 [n_vocab][rank] */
+    const uint16_t *markov_w1;                                         /* BF16 or Q8_0 [n_vocab][rank] */
+    uint32_t        markov_w1_type;                                    /* 30 BF16 or 8 Q8_0            */
     /* owned, built at load: the Markov bias table folded through the
      * target lm head, w2 = lm_head . hidden_out as NVFP4 [n_vocab][rank]
      * (global scale w2_scale) and w2_b = lm_head . hidden_out_b */

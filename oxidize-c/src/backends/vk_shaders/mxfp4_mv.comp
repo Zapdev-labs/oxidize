@@ -1,0 +1,102 @@
+#version 460
+/* MXFP4 x int8 matvec for up to NV columns (decode / small verify).
+ * Planar MXFP4 layout (oc_mxfp4_planar): per matrix, rows * nb macro-blocks
+ * of 32 nibble bytes (two 32-value MXFP4 blocks = 64 values), followed by
+ * rows * nb uint16 E8M0 scale pairs (packed as uint32 per 2 macro-blocks,
+ * or 1 uint32 per macro-block padded to 2 bytes). We store 1 uint32 per
+ * macro-block with e0 in bits 0..7 and e1 in bits 8..15 for 4-byte aligned
+ * scalar loads. */
+#include "common.glsl"
+#extension GL_KHR_shader_subgroup_clustered : require
+layout(constant_id = 0) const uint NV = 1u;
+layout(constant_id = 1) const uint SITU = 0u;
+const uint KMAX = NV > 2u ? 2048u : 4096u;
+const uint KB = KMAX / 64u;
+layout(local_size_x = 256) in;
+MM_PUSH
+
+shared uvec4 Aq[NV * KMAX / 16u];
+shared float Ad[NV * KB];
+
+void block_dot(uvec4 q0, uvec4 q1, uint sw, uint lb, uint count, inout float acc[NV])
+{
+    const float s0 = e8m0h(sw);
+    const float s1 = e8m0h(sw >> 8);
+    const uvec4 w0 = e2m1_mx_lo(q0), w1 = e2m1_mx_hi(q0);
+    const uvec4 w2 = e2m1_mx_lo(q1), w3 = e2m1_mx_hi(q1);
+    [[unroll]] for (uint c = 0; c < NV; c++) {
+        if (c < count) {
+            const uint a = (c * KB + lb) * 4u;
+            const float bs = float(dot16(w0, Aq[a]) + dot16(w1, Aq[a + 1u])) * s0 +
+                             float(dot16(w2, Aq[a + 2u]) + dot16(w3, Aq[a + 3u])) * s1;
+            acc[c] += bs * Ad[c * KB + lb];
+        }
+    }
+}
+
+void row_dot(UV4 WQ, U32 WS, uint row, uint nb, uint b0, uint b1, uint lane, uint count, inout float acc[NV])
+{
+    uint b = b0 + lane;
+    for (; b + 8u < b1; b += 16u) {
+        const uint bi = row * nb + b, bj = bi + 8u;
+        const uvec4 q0 = WQ.v[bi * 2u], q1 = WQ.v[bi * 2u + 1u], r0 = WQ.v[bj * 2u], r1 = WQ.v[bj * 2u + 1u];
+        const uint si = WS.v[bi], sj = WS.v[bj];
+        block_dot(q0, q1, si, b - b0, count, acc);
+        block_dot(r0, r1, sj, b + 8u - b0, count, acc);
+    }
+    if (b < b1) {
+        const uint bi = row * nb + b;
+        block_dot(WQ.v[bi * 2u], WQ.v[bi * 2u + 1u], WS.v[bi], b - b0, count, acc);
+    }
+}
+
+void main()
+{
+    const uint tid = gl_LocalInvocationID.x, lane = tid & 7u;
+    uint mat = 0u, first = 0u, count = p.n;
+    if (p.items != 0) {
+        const ivec4 it = IV4(p.items).v[gl_WorkGroupID.y];
+        mat = uint(it.x); first = uint(it.y); count = uint(it.z);
+    }
+    count = min(count, NV);
+    const uint nb = p.cols / 64u;
+    const uint64_t wbase = p.w + uint64_t(mat) * p.mat_bytes;
+    UV4 WQ = UV4(wbase);
+    U32 WS = U32(wbase + uint64_t(p.rows) * nb * 32u);
+    const uint row = gl_WorkGroupID.x * 32u + (tid >> 3);
+    const bool ok = row < (SITU != 0u ? p.ff : p.rows);
+    float acc[NV], acc2[NV];
+    [[unroll]] for (uint c = 0; c < NV; c++) { acc[c] = 0.0; acc2[c] = 0.0; }
+    for (uint c0 = 0; c0 < nb; c0 += KB) {
+        const uint cn = min(KB, nb - c0);
+        if (c0 > 0u) barrier();
+        for (uint i = tid; i < count * cn * 4u; i += 256u) {
+            const uint c = i / (cn * 4u), r = i % (cn * 4u);
+            const uint arow = p.cidx != 0 ? uint(I32(p.cidx).v[first + c]) : first + c;
+            Aq[c * KB * 4u + r] = UV4(p.aq).v[arow * (p.aq_stride / 16u) + c0 * 4u + r];
+        }
+        for (uint i = tid; i < count * cn; i += 256u) {
+            const uint c = i / cn, b = i % cn;
+            const uint arow = p.cidx != 0 ? uint(I32(p.cidx).v[first + c]) : first + c;
+            Ad[c * KB + b] = F32(p.ad).v[arow * p.ad_stride + c0 + b];
+        }
+        barrier();
+        if (ok) {
+            row_dot(WQ, WS, row, nb, c0, c0 + cn, lane, count, acc);
+            if (SITU != 0u) row_dot(WQ, WS, p.ff + row, nb, c0, c0 + cn, lane, count, acc2);
+        }
+    }
+    [[unroll]] for (uint c = 0; c < NV; c++) {
+        acc[c] = subgroupClusteredAdd(acc[c], 8u);
+        if (SITU != 0u) acc2[c] = subgroupClusteredAdd(acc2[c], 8u);
+    }
+    if (!ok || lane != 0u) return;
+    F32 Y = F32(p.y);
+    [[unroll]] for (uint c = 0; c < NV; c++) {
+        if (c >= count) break;
+        float v = acc[c];
+        if (SITU != 0u) v = situ(v, acc2[c], p.beta, p.lbeta);
+        else if (p.post == POST_SOFTCAP) v = p.cap * tanh_s(v / p.cap);
+        Y.v[(first + c) * p.y_stride + row] = v;
+    }
+}
