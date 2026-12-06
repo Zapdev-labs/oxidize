@@ -286,7 +286,8 @@ __global__ void k_embed_lookup_16(const uint16_t *embeddings, uint32_t token,
  * per head. Frequency ladder uses rope_dim, matching oc_apply_rope_f32. */
 __global__ void k_apply_rope(float *q, size_t head_dim, size_t rope_dim,
                               int64_t pos, float theta, uint32_t n_heads,
-                              float yarn_factor, uint32_t yarn_orig_ctx)
+                              float yarn_factor, uint32_t yarn_orig_ctx,
+                              bool norm_pairs)
 {
     size_t head = blockIdx.x;
     if (head >= n_heads) return;
@@ -315,8 +316,8 @@ __global__ void k_apply_rope(float *q, size_t head_dim, size_t rope_dim,
         float angle = (float)pos * freq;
         if (yarn) {
             if (pos == 0) {
-                hq[i] *= mscale;
-                hq[half + i] *= mscale;
+                hq[norm_pairs ? 2 * i : i] *= mscale;
+                hq[norm_pairs ? 2 * i + 1 : half + i] *= mscale;
                 continue;
             }
             float theta_extrap = (float)pos * freq;
@@ -328,10 +329,13 @@ __global__ void k_apply_rope(float *q, size_t head_dim, size_t rope_dim,
         }
         float c = cosf(angle) * mscale;
         float s = sinf(angle) * mscale;
-        float x0 = hq[i];
-        float x1 = hq[half + i];
-        hq[i] = x0 * c - x1 * s;
-        hq[half + i] = x0 * s + x1 * c;
+        /* NeoX pairs (i, i + half); NORM pairs (2i, 2i + 1). */
+        const size_t i0 = norm_pairs ? 2 * i : i;
+        const size_t i1 = norm_pairs ? 2 * i + 1 : half + i;
+        float x0 = hq[i0];
+        float x1 = hq[i1];
+        hq[i0] = x0 * c - x1 * s;
+        hq[i1] = x0 * s + x1 * c;
     }
 }
 
@@ -1134,6 +1138,18 @@ OcError oc_cuda_init(OcCudaContext *ctx, const OcLlamaModel *model)
         return OC_ERR_BACKEND;
     }
 
+    /* The fused per-head QK-norm + RoPE kernel only rotates NeoX halves. */
+    if (model->cfg.rope_norm_pairs) {
+        for (uint32_t l = 0; l < model->cfg.n_layer; l++) {
+            if (model->layers[l].attn_q_norm ||
+                model->layers[l].attn_k_norm) {
+                oc_log(OC_LOG_WARN, "cuda: adjacent-pair RoPE with per-head "
+                       "QK norm is CPU-only");
+                return OC_ERR_BACKEND;
+            }
+        }
+    }
+
     {
         int n_dev = 0, dev = 0;
         cudaError_t ce = cudaGetDeviceCount(&n_dev);
@@ -1194,6 +1210,7 @@ OcError oc_cuda_init(OcCudaContext *ctx, const OcLlamaModel *model)
     ctx->norm_scale = c->norm_scale;
     ctx->yarn_factor = c->yarn_factor;
     ctx->yarn_orig_ctx = c->yarn_orig_ctx;
+    ctx->rope_norm_pairs = c->rope_norm_pairs;
     ctx->uses_geglu = c->uses_geglu;
     ctx->num_experts = c->num_experts;
     ctx->num_experts_per_tok = c->num_experts_per_tok;
@@ -1705,7 +1722,7 @@ OcError oc_cuda_forward(OcCudaContext *ctx, uint32_t token, uint32_t pos,
         } else {
             k_apply_rope<<<n_head, block>>>(
                 ctx->d_q, hd_l, rd_l, pos, rth_l, n_head,
-                ctx->yarn_factor, ctx->yarn_orig_ctx);
+                ctx->yarn_factor, ctx->yarn_orig_ctx, ctx->rope_norm_pairs);
             OC_CUDA_CHECK(cudaGetLastError());
         }
         if (ctx->d_attn_k_norm[l] != NULL) {
@@ -1717,7 +1734,7 @@ OcError oc_cuda_forward(OcCudaContext *ctx, uint32_t token, uint32_t pos,
         } else {
             k_apply_rope<<<nkv_l, block>>>(
                 ctx->d_k, hd_l, rd_l, pos, rth_l, nkv_l,
-                ctx->yarn_factor, ctx->yarn_orig_ctx);
+                ctx->yarn_factor, ctx->yarn_orig_ctx, ctx->rope_norm_pairs);
             OC_CUDA_CHECK(cudaGetLastError());
         }
 

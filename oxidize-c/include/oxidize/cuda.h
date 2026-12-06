@@ -111,6 +111,8 @@ typedef struct OcCudaContext {
     float rope_theta, rms_norm_eps, norm_scale;
     float yarn_factor;
     uint32_t yarn_orig_ctx;
+    /* RoPE rotates adjacent pairs (llama.cpp NORM) instead of NeoX halves. */
+    bool rope_norm_pairs;
     bool uses_geglu;
     /* ── Gemma 4 dual-geometry attention ──────────────────────────────────
      *

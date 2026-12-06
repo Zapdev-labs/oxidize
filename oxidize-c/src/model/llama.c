@@ -273,6 +273,16 @@ static bool is_longcat_arch(const char *arch)
          strcmp(arch, "longcatflash") == 0);
 }
 
+/* llama.cpp's convert_hf_to_gguf permutes the Q/K rows of "llama" GGUFs so
+ * RoPE rotates adjacent pairs. Rotating them as NeoX halves instead still
+ * produces fluent-looking text, just from a much worse model. Unpermuted HF
+ * checkpoints (the EXL3 directory loader) never come through parse_config
+ * and keep the half split. */
+bool oc_llama_arch_rope_norm_pairs(const char *arch)
+{
+    return arch != NULL && strcmp(arch, "llama") == 0;
+}
+
 static OcError parse_config(const OcGgufFile *f, const char *arch_str,
                             OcLlamaConfig *cfg)
 {
@@ -359,7 +369,7 @@ static OcError parse_config(const OcGgufFile *f, const char *arch_str,
     cfg->rope_swa_only = false;
     cfg->post_norm_eps = 0.0f;
     cfg->logit_scale = 0.0f;
-    cfg->rope_norm_pairs = false;
+    cfg->rope_norm_pairs = oc_llama_arch_rope_norm_pairs(arch_str);
     cfg->attn_gate_kind = OC_ATTN_GATE_SIGMOID;
     cfg->is_k2 = false;
     cfg->norm_groups = 1;

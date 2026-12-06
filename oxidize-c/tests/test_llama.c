@@ -51,6 +51,18 @@ Test(llama, qwen4_exp_text_reaches_config_validation)
     cr_assert_eq(remove(path), 0);
 }
 
+/* llama.cpp's converter permutes Q/K for "llama", so those GGUFs rotate
+ * adjacent pairs; Qwen GGUFs are stored unpermuted and rotate NeoX halves.
+ * Getting this wrong still yields fluent text, just from a much worse model. */
+Test(llama, rope_mode_follows_gguf_architecture)
+{
+    cr_assert(oc_llama_arch_rope_norm_pairs("llama"));
+    cr_assert_not(oc_llama_arch_rope_norm_pairs("qwen2"));
+    cr_assert_not(oc_llama_arch_rope_norm_pairs("qwen3"));
+    cr_assert_not(oc_llama_arch_rope_norm_pairs("gemma4"));
+    cr_assert_not(oc_llama_arch_rope_norm_pairs(NULL));
+}
+
 /* ─── RMSNorm ────────────────────────────────────────────────────────────
  * x=[3,4,0], w=[1,1,1], eps=1e-5.
  * ss = 9+16+0 = 25; mean = 25/3; inv_rms = 1/sqrt(25/3 + eps).

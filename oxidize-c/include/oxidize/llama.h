@@ -720,6 +720,11 @@ OcError oc_llama_load_exl3(OcLlamaModel *model, const char *path);
 
 OcError oc_llama_load_flags(const char *path, unsigned flags, OcLlamaModel *out);
 
+/* Whether a GGUF of this `general.architecture` rotates adjacent RoPE pairs
+ * (llama.cpp LLAMA_ROPE_TYPE_NORM) rather than NeoX halves. Arch-specific
+ * config may still override it (Muse Glimmer). */
+bool oc_llama_arch_rope_norm_pairs(const char *arch);
+
 OcError oc_llama_enable_expert_stream(OcLlamaModel *model,
                                       const OcExpertStreamConfig *cfg);
 
