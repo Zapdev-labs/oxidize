@@ -215,8 +215,7 @@ static bool parse_value_flag(OcCliArgs *a, const char *arg, const char *val,
     else if (match(arg, "--quantize"))     { a->quantize_input = val; *consumed_val = true; }
     else if (match(arg, "--output"))       { a->quantize_output = val; *consumed_val = true; }
     else if (match(arg, "--quant-type"))   { a->quantize_type = val; *consumed_val = true; }
-    else if (match(arg, "--backend"))       { a->backend = val; *consumed_val = true; }
-    else if (match(arg, "--min-p"))         { a->min_p = (float)atof(val); *consumed_val = true; }
+    else if (match(arg, "--backend"))       { a->backend = val; *consumed_val = true; }    else if (match(arg, "--min-p"))         { a->min_p = (float)atof(val); *consumed_val = true; }
     else if (match(arg, "--mirostat-tau"))  { a->mirostat_tau = (float)atof(val); *consumed_val = true; }
     else if (match(arg, "--mirostat-eta"))  { a->mirostat_eta = (float)atof(val); *consumed_val = true; }
     else if (match(arg, "--bench-iters"))   { a->bench_iterations = val[0] == '-' ? 0 : atoi(val); *consumed_val = true; }
@@ -268,6 +267,7 @@ void oc_cli_parse_args(int argc, char **argv, OcCliArgs *a)
         if (match(arg, "--help") || match(arg, "-h"))    { a->show_help = true; continue; }
         if (match(arg, "--version"))         { a->show_version = true; continue; }
         if (match(arg, "--stream-experts"))  { a->stream_experts = true; continue; }
+        if (match(arg, "--gpu"))             { a->gpu = true; continue; }
         if (match(arg, "--prerouter-prefetch")) { a->prerouter_prefetch = true; continue; }
 
         bool consumed_val = false;

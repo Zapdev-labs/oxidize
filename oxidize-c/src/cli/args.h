@@ -53,6 +53,8 @@ typedef struct OcCliArgs {
     bool       stream;
     /* Wrap --prompt as one user turn with the GGUF's chat template. */
     bool       chat;
+    /* --gpu: offload to the GPU where the architecture has a path. */
+    bool       gpu;
     /* Backend selection. */
     const char *backend;         /* "cpu" (default) or "cuda"             */
     /* Benchmark mode. */

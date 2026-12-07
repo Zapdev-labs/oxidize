@@ -25,8 +25,9 @@ attention, PLE n-gram table, MTP head). Test file: `Cyber-Frost-35B-Q4_K_M.gguf`
 - Per-token phase split (same box): recurrent attention 1.56 s (30 layers),
   output mix + lm_head 1.34 s, MoE 0.74-0.89 s (40 layers), full attention
   0.36 s (10 layers), PLE 0.05 s, hyper-connections 0.05 s.
-- `--gpu` is a no-op for qwen4exp: the Vulkan backend currently only serves the
-  Inkling architecture. A qwen4exp Vulkan path is greenfield but can reuse the
+- `--gpu` had no effect on qwen4exp: the Vulkan backend only served the
+  Inkling architecture. A prototype now offloads the output head to Vulkan
+  behind `--gpu` (section 7.5); the full path is greenfield but can reuse the
   runtime, the grouped-MoE scaffolding, and the NVFP4 matvec/matmul shaders.
 - Biggest levers, in order: fit the working set in memory (quant + residency),
   speculative decoding to amortize weight reads (MTP is already 1.6 tok/step at
@@ -52,6 +53,11 @@ Measured with `oc-vkbench` (Vulkan) and a pthread streaming kernel (CPU) on the 
 | fp16 / int8 / dp4a | yes | packed fp16 ~2x fp32; dp4a ~13 TOPS |
 | Cooperative matrix | not usable on RDNA2 | extension listing on the 680M comes from RADV's llvmpipe device; llama.cpp reports "matrix cores: none" |
 | Timestamp period | 10 ns | |
+
+Note: the `dih@192.168.1.15` 680M currently runs at 200-400 MHz (its power level
+is "manual", root-only sysfs), so it measures only 10.5 GB/s in `oc-vkbench`.
+GPU numbers in this report come from the full-clock 680M unless the .15 box is
+named.
 
 Decode is far below the machine balance point (roughly 55 FLOP/byte), so every
 decision follows bandwidth, not FLOPs.
@@ -273,6 +279,27 @@ GPU + CPU remainder:
 | 2 | + dense projections, HC, shared experts | 8-10 |
 | 3 | + MoE and GDN on GPU, 1 submit | 15-21 |
 | 4 | + MTP batched verify | 25-40 effective |
+
+### 7.5 Prototype built and validated
+
+`qwen4_vk.c` + `kquant_mv.comp` (Q6_K x f32 GEMV) offload the lm_head behind
+`--gpu`; the weights are repacked once into 16-byte-aligned blocks and stay
+resident in a Vulkan buffer.
+
+- Correctness: `OC_Q4E_GPU_CHECK=1` runs both heads and compares. After fixing
+  the qh byte offset, top-1 agrees and the GPU value equals the exact-f32 dot
+  (16.0320) against the CPU's int8-quantized reference (16.1626); max|diff| over
+  248k logits is 0.44, which is the CPU path's activation quantization error.
+- Speed on .15: GPU head 45 ms vs CPU head 12 ms (warm page cache) and vs
+  ~1300 ms when the box was memory-starved (the CPU head re-reads 417 MB from
+  disk; the Vulkan buffer stays resident).
+- The .15 iGPU currently runs at 200-400 MHz (root-only sysfs power level), so
+  it delivers 10.5 GB/s in `oc-vkbench`, and the head kernel already saturates
+  that. On a full-clock 680M (64.9 GB/s measured on the other box) the same
+  kernel is expected at ~8 ms including dispatch and readback.
+- Lesson recorded: 16-bit buffer-reference loads over 2-byte-aligned Q6_K blocks
+  were not reliable; the 16-byte-aligned repack plus 32-bit word loads is the
+  layout to keep.
 
 ## 8. QSA (sparse attention) implementation map
 

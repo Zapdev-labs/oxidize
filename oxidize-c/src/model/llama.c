@@ -14,6 +14,7 @@
  * mirror Rust's `x.iter().map(|v| v*v).sum::<f32>()`.
  */
 #include "oxidize/llama.h"
+#include "oxidize/qwen4_vk.h"
 #include "qwen35_delta_internal.h"
 #include "oxidize/exl3_overlay.h"
 #include "oxidize/exl3.h"
@@ -3229,6 +3230,8 @@ static void rope_table_free(OcLlamaSession *s);
 void oc_llama_session_free(OcLlamaSession *sess)
 {
     if (sess == NULL) return;
+    oc_q4_vk_free((OcQ4Gpu *)sess->q4gpu);
+    sess->q4gpu = NULL;
     free(sess->kv_k); free(sess->kv_v);
     free(sess->kv_k_q); free(sess->kv_v_q);
     free(sess->kv_k_scale); free(sess->kv_v_scale);
@@ -5812,7 +5815,43 @@ static OcError forward_qwen4exp(OcLlamaSession *s, uint32_t token,
         memcpy(s->last_hidden, s->normed, D * sizeof(float));
     s->last_token = token;
     if (logits_out != NULL) {
-        matvec(&m->output, s->normed, logits_out, s->dequant_temp);
+        bool gpu_head = false;
+        if (s->q4gpu != NULL)
+            gpu_head = oc_q4_vk_lm_head((OcQ4Gpu *)s->q4gpu, s->normed,
+                                       logits_out) == OC_OK;
+        if (!gpu_head)
+            matvec(&m->output, s->normed, logits_out, s->dequant_temp);
+        if (gpu_head && getenv("OC_Q4E_GPU_CHECK") != NULL) {
+            /* A/B against the CPU head: max abs diff and top-1 agreement. */
+            float *ref = malloc(m->output.rows * sizeof(float));
+            if (ref != NULL) {
+                matvec(&m->output, s->normed, ref, s->dequant_temp);
+                double maxd = 0.0;
+                size_t top_cpu = 0, top_gpu = 0;
+                float vcpu = -INFINITY, vgpu = -INFINITY;
+                for (size_t i = 0; i < m->output.rows; i++) {
+                    const double d = fabs((double)ref[i] - logits_out[i]);
+                    if (d > maxd) maxd = d;
+                    if (ref[i] > vcpu) { vcpu = ref[i]; top_cpu = i; }
+                    if (logits_out[i] > vgpu) { vgpu = logits_out[i]; top_gpu = i; }
+                }
+                fprintf(stderr,
+                        "[q4e-gpu-check] max|diff|=%.6g top1 cpu=%zu(%.4f) gpu=%zu(%.4f) %s\n",
+                        maxd, top_cpu, vcpu, top_gpu, vgpu,
+                        top_cpu == top_gpu ? "OK" : "MISMATCH");
+                const char *dump = getenv("OC_Q4E_GPU_CHECK_FILE");
+                if (dump != NULL) {
+                    FILE *fp = fopen(dump, "ab");
+                    if (fp != NULL) {
+                        fwrite(ref, sizeof(float), m->output.rows, fp);
+                        fwrite(logits_out, sizeof(float), m->output.rows, fp);
+                        fwrite(s->normed, sizeof(float), m->cfg.n_embd, fp);
+                        fclose(fp);
+                    }
+                }
+                free(ref);
+            }
+        }
         if (c->logit_scale > 0.0f && c->logit_scale != 1.0f) {
             for (size_t i = 0; i < c->vocab_size; i++)
                 logits_out[i] *= c->logit_scale;

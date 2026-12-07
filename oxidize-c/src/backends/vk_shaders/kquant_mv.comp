@@ -1,0 +1,86 @@
+#version 460
+/* K-quant x f32 matvec for decode (one token). One 64-lane wave per output
+ * row: lane l covers 32 weights of superblock l/8, split across the 8 lanes
+ * of its group. Q6_K only for now.
+ *
+ * Weights are repacked at upload into 16-byte-aligned 224-byte blocks
+ * (ql[128] | qh[64] | scales[16] | d[2] | pad[14]), so every field is a
+ * 4-byte-aligned word and the shader never needs 16-bit loads. */
+#include "common.glsl"
+#extension GL_KHR_shader_subgroup_clustered : require
+
+layout(local_size_x = 256) in;
+
+layout(push_constant) uniform P {
+    uint64_t w, a, y;
+    uint rows, n_super, row_bytes, pad;
+} p;
+
+const uint Q6K_BLOCK = 224u;   /* padded block stride */
+
+shared float red[4][8];
+shared float xs[2048];   /* the activation, staged once per workgroup */
+
+void main()
+{
+    const uint tid = gl_LocalInvocationID.x;
+    const uint wave = tid >> 6, lane = tid & 63u;
+    const uint row = gl_WorkGroupID.x * 4u + wave;
+    const bool live = row < p.rows;
+
+    /* Stage the activation: the weight loop reads each value once per row,
+     * and scalar global reads of host memory are the measured bottleneck. */
+    for (uint t = tid; t < 512u; t += 256u) {
+        const vec4 v = FV4(p.a).v[t];
+        xs[t * 4u] = v.x; xs[t * 4u + 1u] = v.y;
+        xs[t * 4u + 2u] = v.z; xs[t * 4u + 3u] = v.w;
+    }
+    barrier();
+
+    const uint j = lane & 7u;                /* 32-value slice of a block */
+    const uint ql_base = 64u * (j >> 2) + 32u * (j & 1u);
+    const uint qh_base = 128u + 32u * (j >> 2);   /* qh follows ql */
+    const uint nib = ((j >> 1) & 1u) * 4u;   /* low or high ql nibble */
+    const uint qhs = 2u * (j & 3u);          /* qh bit pair */
+
+    float acc = 0.0;
+    for (uint b = lane >> 3; b < p.n_super; b += 8u) {
+        if (!live) break;
+        const uint64_t base = p.w + uint64_t(row) * p.row_bytes +
+                              uint64_t(b) * Q6K_BLOCK;
+        U32 W = U32(base);
+        /* scales: 16 int8 at byte 192 -> words 48..51; lane j owns bytes
+         * 2j and 2j+1 */
+        const uint scw = W.v[48u + (j >> 1)];
+        const int s0 = int(int8_t((scw >> ((j & 1u) * 16u)) & 0xFFu));
+        const int s1 = int(int8_t((scw >> ((j & 1u) * 16u + 8u)) & 0xFFu));
+        /* d: f16 at byte 208 -> low half of word 52 */
+        const float d = unpackHalf2x16(W.v[52u]).x;
+        const uint abase = b * 256u + j * 32u;
+        for (uint i4 = 0u; i4 < 8u; i4++) {
+            const uint qlw = W.v[(ql_base >> 2) + i4];
+            const uint qhw = W.v[(qh_base >> 2) + i4];
+            [[unroll]] for (uint h = 0u; h < 4u; h++) {
+                const uint qb = (qlw >> (8u * h)) & 0xFFu;
+                const uint hb = (qhw >> (8u * h)) & 0xFFu;
+                const uint q = ((qb >> nib) & 0xFu) |
+                               (((hb >> qhs) & 3u) << 4);
+                const uint e = i4 * 4u + h;
+                const float sc = float(e < 16u ? s0 : s1);
+                acc += d * sc * float(int(q) - 32) *
+                       xs[abase + e];
+            }
+        }
+    }
+    acc = subgroupClusteredAdd(acc, 8u);
+    /* Group leaders stage one partial per (row, 8-lane group); the first
+     * threads of the workgroup finish the sum. Subgroup-size independent. */
+    if ((lane & 7u) == 0u) red[wave][lane >> 3] = acc;
+    barrier();
+    if (tid < 4u) {
+        float v = 0.0;
+        [[unroll]] for (uint k = 0; k < 8u; k++) v += red[tid][k];
+        const uint r = gl_WorkGroupID.x * 4u + tid;
+        if (r < p.rows) F32(p.y).v[r] = v;
+    }
+}
