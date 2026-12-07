@@ -35,6 +35,7 @@
 #include "oxidize/openai.h"
 #include "oxidize/perplexity.h"
 #include "oxidize/quantize_tool.h"
+#include "oxidize/qwen4_vk.h"
 #include "oxidize/sampling.h"
 #include "oxidize/tokenizer.h"
 
@@ -151,6 +152,8 @@ static void print_help(void)
 "  --backend cpu|cuda     Compute backend (default cpu)\n"
 "  --cuda-selftest        Run CUDA kernel self-test (no GGUF) and exit\n"
 "  --stream-experts       SSD expert offload (no whole-file readahead/mlock)\n"
+"  --gpu                  Offload to the GPU where the architecture supports it\n"
+"                         (qwen4exp: output head on Vulkan)\n"
 "  --expert-cache-mb N    Expert working set budget; 0/unset = let the kernel\n"
 "                         page cache manage eviction (recommended)\n"
 "  --prerouter PATH       Edge0 prerouter.safetensors (prediction is routing)\n"
@@ -368,6 +371,15 @@ static OcError run_generation(const OcCliArgs *args)
         oc_llama_free(&model);
         free(file_prompt);
         return e;
+    }
+
+    /* qwen4exp: --gpu offloads the output head to Vulkan (prototype; the
+     * rest of the model stays on the CPU). */
+    if (args->gpu && !use_cuda && model.cfg.is_qwen4exp) {
+        OcError ge = oc_q4_vk_attach(&sess);
+        if (ge != OC_OK)
+            oc_log(OC_LOG_WARN, "gpu: qwen4exp head offload unavailable (%s)",
+                   oc_error_msg(ge));
     }
 
     /* K2-Horizon MTP is opt-in (--mtp or --spec-type mtp): with the current
@@ -869,7 +881,9 @@ int main(int argc, char **argv)
             args.prerouter_prefetch = ctx.prerouter_prefetch;
             args.mtp = ctx.mtp;
             args.mtp_model = ctx.mtp_model;
+            args.draft_tokens = ctx.draft_tokens;
             args.chat = ctx.chat;
+            args.gpu = ctx.gpu;
             if (args.verbose) oc_log_set_level(OC_LOG_DEBUG);
             init_compute_threads(args.threads);
             OcError ge = run_generation(&args);

@@ -268,6 +268,7 @@ void oc_cli_parse_args(int argc, char **argv, OcCliArgs *a)
         if (match(arg, "--help") || match(arg, "-h"))    { a->show_help = true; continue; }
         if (match(arg, "--version"))         { a->show_version = true; continue; }
         if (match(arg, "--stream-experts"))  { a->stream_experts = true; continue; }
+        if (match(arg, "--gpu"))             { a->gpu = true; continue; }
         if (match(arg, "--prerouter-prefetch")) { a->prerouter_prefetch = true; continue; }
 
         bool consumed_val = false;
@@ -364,6 +365,12 @@ bool oc_cli_context_parse(int argc, char **argv, OcCliContext *ctx)
             i++;
         }
         else if (match(arg, "--mtp-model"))      { ctx->mtp_model = val; i++; }
+        else if (match(arg, "--draft-tokens")) {
+            uint32_t n;
+            if (!oc_parse_u32(val, &n) || n > 16) cli_bad_value(arg, val);
+            else ctx->draft_tokens = (int)n;
+            i++;
+        }
         else if (match(arg, "--kv-compress"))    { ctx->kv_compress = val; i++; }
         else if (match(arg, "--prefill-chunk-size")) {
             parse_prefill_chunk_size(&ctx->prefill_chunk_size, val);

@@ -191,6 +191,7 @@ typedef struct OcCliContext {
     const char        *lm_type;
     const char        *draft_type;
     float              effort;
+    int                draft_tokens;   /* --draft-tokens K (0 = default) */
 } OcCliContext;
 
 /* Default cap on the KV context when --ctx is not given.

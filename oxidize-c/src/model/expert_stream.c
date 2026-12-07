@@ -13,6 +13,7 @@
 #include <string.h>
 #include <limits.h>
 #include <time.h>
+#include <sys/resource.h>
 
 typedef struct {
     const uint8_t *base;
@@ -63,6 +64,8 @@ struct OcExpertStreamPool {
     uint64_t reclaim_bytes;
     double   fault_ms;      /* wall time inside the blocking fault-in */
     uint64_t fault_bytes;   /* spans populated through the blocking path */
+    uint64_t last_majflt;   /* major-fault counter at the last touch */
+    uint32_t quiet;         /* consecutive touches with no new major fault */
 };
 
 void oc_expert_stream_config_init(OcExpertStreamConfig *cfg)
@@ -298,6 +301,38 @@ OcError oc_expert_stream_new(OcLlamaModel *model, const OcExpertStreamConfig *cf
                              inter, &pool->layers[i].down);
         collect_dense(g, L, &pool->layers[i]);
     }
+    /* Pin the per-token dense set (and the output head) on request. Under
+     * page-cache pressure these are re-read from disk every token, which
+     * dominates decode; mlock keeps them resident. OC_MLOCK_MB is a budget:
+     * the output head first, then layer dense tensors in order. */
+    const char *pin_env = getenv("OC_MLOCK_MB");
+    if (pin_env != NULL) {
+        size_t budget = (size_t)strtoull(pin_env, NULL, 10) << 20;
+        size_t pinned = 0;
+        OcExpertTensorSpan span;
+        if (budget > 0 && model->output.data != NULL &&
+            span_from_view(&model->gguf, &model->output, 1, 0, 0, &span) &&
+            span.mmap != NULL) {
+            size_t len = (size_t)model->output.rows * model->output.row_bytes;
+            if (len <= budget &&
+                oc_mmap_mlock_range((void *)(uintptr_t)
+                    (oc_mmap_bytes(span.mmap) + span.mmap_offset), len))
+                pinned += len;
+        }
+        for (uint32_t i = 0; i < pool->n_layers && pinned < budget; i++) {
+            OcExpertLayerLayout *ly = &pool->layers[i];
+            for (uint32_t j = 0; j < ly->n_dense && pinned < budget; j++) {
+                OcExpertFaultJob *job = &ly->dense[j];
+                if (job->mmap == NULL || job->len > budget - pinned) continue;
+                if (oc_mmap_mlock_range((void *)(uintptr_t)
+                        (oc_mmap_bytes(job->mmap) + job->off), job->len))
+                    pinned += job->len;
+            }
+        }
+        oc_log(OC_LOG_INFO,
+               "expert-stream: pinned %.1f MiB of per-token weights (budget %zu MiB)",
+               (double)pinned / (1024.0 * 1024.0), budget >> 20);
+    }
     /* Unlimited mode leaves residency decisions to the kernel's page cache. */
     if (pool->cfg.cache_bytes == UINT64_MAX) {
         oc_log(OC_LOG_INFO,
@@ -429,10 +464,32 @@ OcError oc_expert_stream_touch(OcExpertStreamPool *pool, uint32_t layer,
     if (prefetch && !pool->cfg.prefetch) return OC_OK;
     const OcExpertLayerLayout *L = &pool->layers[layer];
     uint64_t bytes = expert_bytes(L);
+    /* Eager population is the right trade only while the working set does
+     * not fit: batched readahead beats inline faults. Once the page cache
+     * holds it, POPULATE_READ just walks the page tables of resident pages,
+     * which measured ~150 ms of a 200 ms MoE phase on a 35B MoE. Major
+     * faults tell the two states apart; any new one re-arms population. */
+    struct rusage ru;
+    getrusage(RUSAGE_SELF, &ru);
+    const uint64_t mf = (uint64_t)ru.ru_majflt;
+    const uint64_t dmf = mf - pool->last_majflt;
+    pool->last_majflt = mf;
+    /* One noisy page (a PLE row, a log write) must not re-arm population:
+     * a genuinely disk-bound expert touch faults thousands of pages. */
+    if (dmf >= 64u) pool->quiet = 0;
+    else if (pool->quiet < 1024u) pool->quiet++;
+    const char *force = getenv("OC_EXPERT_POPULATE");
+    bool populate = pool->quiet < 32u;
+    if (force != NULL && strcmp(force, "always") == 0) populate = true;
+    else if (force != NULL && strcmp(force, "never") == 0) populate = false;
+    /* Prefetch calls default to WILLNEED-only, but an explicit override wins. */
+    if (force == NULL ||
+        (strcmp(force, "always") != 0 && strcmp(force, "never") != 0))
+        populate = populate || prefetch;
     OcMmapAdvice advice = OC_MMAP_ADVICE_WILLNEED;
     /* Issue all WILLNEED hints first so the kernel's async readahead pipeline
      * is primed for every selected expert before we start faulting. */
-    for (uint32_t i = 0; i < n; i++) {
+    if (populate) for (uint32_t i = 0; i < n; i++) {
         uint32_t idx = experts[i];
         if (idx >= L->n_experts) continue;
         advise_span(&L->gate, idx, advice);
@@ -447,7 +504,7 @@ OcError oc_expert_stream_touch(OcExpertStreamPool *pool, uint32_t layer,
      * time inside the matvec threads (~5x slower than POPULATE's batched
      * readahead). */
     OcExpertFaultJob *jobs = NULL;
-    if (!prefetch) {
+    if (!prefetch && populate) {
         jobs = (OcExpertFaultJob *)malloc(((size_t)n * 3 +
                                           (size_t)OC_ES_MAX_DENSE) *
                                          sizeof(*jobs));
@@ -460,7 +517,7 @@ OcError oc_expert_stream_touch(OcExpertStreamPool *pool, uint32_t layer,
             push_fault_job(jobs, &n_jobs, &L->gate, idx);
             push_fault_job(jobs, &n_jobs, &L->up, idx);
             push_fault_job(jobs, &n_jobs, &L->down, idx);
-        } else if (!prefetch) {
+        } else if (populate) {
             fault_span(&L->gate, idx);
             fault_span(&L->up, idx);
             fault_span(&L->down, idx);

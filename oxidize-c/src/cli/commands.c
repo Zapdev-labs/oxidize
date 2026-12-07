@@ -517,6 +517,7 @@ void oc_cli_command_help_for(OcCliCommand cmd)
                "  --experts-per-tok K   Override MoE top-k (Edge0 uses 4)\n"
                "  --mtp                 K2 MTP speculative decode (forces repeat penalty 1)\n"
                "  --mtp-model PATH      K2 nextn sidecar GGUF\n"
+               "  --draft-tokens N      Draft tokens per MTP step (default 1, max 16)\n"
                "  --chat                Wrap the prompt as one user turn\n");
         break;
     case OC_CLI_CMD_CHAT:
