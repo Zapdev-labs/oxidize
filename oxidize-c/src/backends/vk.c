@@ -72,6 +72,11 @@ OcError oc_vk_init(OcVk **out)
 
     const VkApplicationInfo app = { .sType = VK_STRUCTURE_TYPE_APPLICATION_INFO, .pApplicationName = "oxidize-c",
                                     .apiVersion = VK_API_VERSION_1_3 };
+    /* RADV on some APUs spills into GTT by default. Measured on a Radeon
+     * 680M: 10.5 GB/s with the default, 53.6 GB/s with nogttspill. Set it
+     * before instance creation (Mesa reads it there) and keep any explicit
+     * RADV_PERFTEST from the user. Other drivers ignore it. */
+    (void)setenv("RADV_PERFTEST", "nogttspill", 0);
     const VkInstanceCreateInfo ici = { .sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO, .pApplicationInfo = &app };
     if ((e = vkerr(vkCreateInstance(&ici, NULL, &vk->inst), "vkCreateInstance")) != OC_OK) goto fail;
 

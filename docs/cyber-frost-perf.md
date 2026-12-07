@@ -54,10 +54,20 @@ Measured with `oc-vkbench` (Vulkan) and a pthread streaming kernel (CPU) on the 
 | Cooperative matrix | not usable on RDNA2 | extension listing on the 680M comes from RADV's llvmpipe device; llama.cpp reports "matrix cores: none" |
 | Timestamp period | 10 ns | |
 
-Note: the `dih@192.168.1.15` 680M currently runs at 200-400 MHz (its power level
-is "manual", root-only sysfs), so it measures only 10.5 GB/s in `oc-vkbench`.
-GPU numbers in this report come from the full-clock 680M unless the .15 box is
-named.
+Note: the `dih@192.168.1.15` 680M measured only 10.5 GB/s in `oc-vkbench`
+because RADV spills into GTT by default there; `RADV_PERFTEST=nogttspill`
+gives 53.6 GB/s (5x). `oc_vk_init` now sets that default before instance
+creation, keeping any explicit `RADV_PERFTEST` from the user. The iGPU clock
+also idles at 200-400 MHz but ramps to 2200 MHz under sustained load, so the
+clock is not the cap. GPU numbers in this report come from the full-clock
+680M (64.9 GB/s) unless the .15 box is named.
+
+Memory on `.15` (23.8 GB total): about 6.6 GB of process RSS, ~4.6 GB of RAM
+held by zram-compressed swap (21.5 GB of swap in use overall), and only
+3-4 GB available. A user cgroup reservation is possible without root:
+`systemd-run --user --scope -p MemoryMin=2G ...` writes `memory.min` in the
+delegated user slice, which protects the model's hot pages from reclaim by
+other workloads.
 
 Decode is far below the machine balance point (roughly 55 FLOP/byte), so every
 decision follows bandwidth, not FLOPs.
@@ -308,13 +318,16 @@ resident in a Vulkan buffer.
   the qh byte offset, top-1 agrees and the GPU value equals the exact-f32 dot
   (16.0320) against the CPU's int8-quantized reference (16.1626); max|diff| over
   248k logits is 0.44, which is the CPU path's activation quantization error.
-- Speed on .15: GPU head 45 ms vs CPU head 12 ms (warm page cache) and vs
-  ~1300 ms when the box was memory-starved (the CPU head re-reads 417 MB from
-  disk; the Vulkan buffer stays resident).
-- The .15 iGPU currently runs at 200-400 MHz (root-only sysfs power level), so
-  it delivers 10.5 GB/s in `oc-vkbench`, and the head kernel already saturates
-  that. On a full-clock 680M (64.9 GB/s measured on the other box) the same
-  kernel is expected at ~8 ms including dispatch and readback.
+- Speed on .15: GPU head 45 ms before the RADV fix and 23.6 ms with `nogttspill`
+  (now the runtime default), versus 12-14 ms for the CPU head with a warm page
+  cache and ~1300 ms when the box is memory-starved (the CPU head re-reads
+  417 MB from disk; the Vulkan buffer stays resident). The shader is now
+  instruction-bound rather than bandwidth-bound, so dp4a and vectorized
+  activation loads are the next step.
+- The .15 iGPU measured 10.5 GB/s under RADV's default GTT spill and 53.6 GB/s
+  with `RADV_PERFTEST=nogttspill`, now set by `oc_vk_init`. On a full-clock
+  680M (64.9 GB/s) the same kernel is expected at ~8 ms including dispatch and
+  readback.
 - Lesson recorded: 16-bit buffer-reference loads over 2-byte-aligned Q6_K blocks
   were not reliable; the 16-byte-aligned repack plus 32-bit word loads is the
   layout to keep.
