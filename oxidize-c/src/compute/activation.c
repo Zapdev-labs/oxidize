@@ -330,14 +330,18 @@ void oc_apply_rope_yarn_f32(const float *in, float *out, size_t head_dim,
                                   yarn_factor, yarn_orig_ctx, -1.0f);
 }
 
-void oc_apply_rope_yarn_scaled_f32(const float *in, float *out, size_t head_dim,
-                                    size_t rope_len, int64_t position,
-                                    float theta, float yarn_factor,
-                                    uint32_t yarn_orig_ctx, float attn_factor)
+/* norm_pairs: rotate (2i, 2i+1) like oc_apply_rope_norm_f32 instead of
+ * (i, i + half). Frequencies, ramp and amplitude are the same either way. */
+static void rope_yarn(const float *in, float *out, size_t head_dim, size_t rope_len, int64_t position,
+                      float theta, float yarn_factor, uint32_t yarn_orig_ctx, float attn_factor,
+                      bool norm_pairs)
 {
     bool yarn = yarn_factor > 1.0f && yarn_orig_ctx > 0;
     if (!yarn) {
-        oc_apply_rope_f32(in, out, head_dim, rope_len, position, theta);
+        if (norm_pairs)
+            oc_apply_rope_norm_f32(in, out, head_dim, rope_len, position, theta);
+        else
+            oc_apply_rope_f32(in, out, head_dim, rope_len, position, theta);
         return;
     }
     if (rope_len > head_dim) rope_len = head_dim;
@@ -379,8 +383,9 @@ void oc_apply_rope_yarn_scaled_f32(const float *in, float *out, size_t head_dim,
     float pos_f = (float)position;
 
     for (size_t i = 0; i < half; i++) {
-        float x0 = in[i];
-        float x1 = in[half + i];
+        const size_t i0 = norm_pairs ? 2 * i : i, i1 = norm_pairs ? 2 * i + 1 : half + i;
+        float x0 = in[i0];
+        float x1 = in[i1];
         float theta_extrap = pos_f * freq;
         float theta_interp = theta_extrap * freq_scale;
         float ramp = 1.0f - ((float)i - corr_lo) /
@@ -390,8 +395,23 @@ void oc_apply_rope_yarn_scaled_f32(const float *in, float *out, size_t head_dim,
         float angle = theta_interp * (1.0f - ramp) + theta_extrap * ramp;
         float c = cosf(angle) * mscale;
         float s = sinf(angle) * mscale;
-        out[i]        = x0 * c - x1 * s;
-        out[half + i] = x0 * s + x1 * c;
+        out[i0] = x0 * c - x1 * s;
+        out[i1] = x0 * s + x1 * c;
         freq *= freq_mul;
     }
+}
+
+void oc_apply_rope_yarn_scaled_f32(const float *in, float *out, size_t head_dim,
+                                    size_t rope_len, int64_t position,
+                                    float theta, float yarn_factor,
+                                    uint32_t yarn_orig_ctx, float attn_factor)
+{
+    rope_yarn(in, out, head_dim, rope_len, position, theta, yarn_factor, yarn_orig_ctx, attn_factor, false);
+}
+
+void oc_apply_rope_yarn_norm_f32(const float *in, float *out, size_t head_dim,
+                                  size_t rope_len, int64_t position, float theta,
+                                  float yarn_factor, uint32_t yarn_orig_ctx)
+{
+    rope_yarn(in, out, head_dim, rope_len, position, theta, yarn_factor, yarn_orig_ctx, -1.0f, true);
 }

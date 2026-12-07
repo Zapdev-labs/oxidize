@@ -21,6 +21,7 @@
 #include <string.h>
 
 #define GT_F32   0u
+#define GT_Q8_0  8u
 #define GT_BF16  30u
 #define GT_NVFP4 40u
 
@@ -72,6 +73,90 @@ static void prof_report(void)
 
 #include "inkling_simd.h"
 
+/* ─── Q8_0 (llama.cpp GGUFs): 32 values per 34-byte block, f16 scale first ─ */
+
+static float ink_f16f(uint16_t h)
+{
+    const uint32_t s = (uint32_t)(h & 0x8000) << 16, e = (h >> 10) & 31, mt = h & 1023;
+    uint32_t u;
+    if (e == 0) {
+        if (mt == 0) u = s;
+        else {
+            float f = ldexpf((float)mt, -24);
+            memcpy(&u, &f, 4);
+            u |= s;
+        }
+    } else if (e == 31) u = s | 0x7F800000u | (mt << 13);
+    else u = s | ((e + 112) << 23) | (mt << 13);
+    float f;
+    memcpy(&f, &u, 4);
+    return f;
+}
+
+static float ink_dot_q8_0(const uint8_t *row, const float *x, size_t cols)
+{
+    float acc = 0.0f;
+    for (size_t b = 0; b < cols / 32; b++) {
+        const uint8_t *blk = row + b * 34;
+        uint16_t dh;
+        memcpy(&dh, blk, 2);
+        const int8_t *q = (const int8_t *)(blk + 2);
+        const float *xb = x + b * 32;
+        float s = 0.0f;
+        for (int i = 0; i < 32; i++) s += (float)q[i] * xb[i];
+        acc += s * ink_f16f(dh);
+    }
+    return acc;
+}
+
+/* Row r of W[mat] dotted with f32 x, for the non-NVFP4 types. */
+static float mat_row_dot(const OcInkMat *W, size_t mat, size_t r, const float *x)
+{
+    const uint8_t *row = W->data + mat * W->mat_bytes + r * W->row_bytes;
+    switch (W->gtype) {
+    case GT_BF16: return ink_dot_bf16((const uint16_t *)row, x, W->cols);
+    case GT_Q8_0: return ink_dot_q8_0(row, x, W->cols);
+    default:      return ink_dot((const float *)row, x, W->cols);
+    }
+}
+
+float oc_ink_mat_row_dot(const OcInkMat *W, size_t mat, size_t r, const float *x);
+float oc_ink_mat_row_dot(const OcInkMat *W, size_t mat, size_t r, const float *x) { return mat_row_dot(W, mat, r, x); }
+
+/* One row of cols values stored as F32, BF16 or Q8_0, as f32. Returns false
+ * for any other type. */
+bool oc_ink_row_f32(uint32_t gtype, const uint8_t *row, size_t cols, float *out);
+bool oc_ink_row_f32(uint32_t gtype, const uint8_t *row, size_t cols, float *out)
+{
+    if (gtype == GT_BF16) {
+        for (size_t i = 0; i < cols; i++) out[i] = ink_bf16f(((const uint16_t *)row)[i]);
+    } else if (gtype == GT_Q8_0) {
+        for (size_t b = 0; b < cols / 32; b++) {
+            uint16_t dh;
+            memcpy(&dh, row + b * 34, 2);
+            const float d = ink_f16f(dh);
+            const int8_t *q = (const int8_t *)(row + b * 34 + 2);
+            for (int i = 0; i < 32; i++) out[b * 32 + i] = d * (float)q[i];
+        }
+    } else if (gtype == GT_F32) {
+        memcpy(out, row, cols * sizeof(float));
+    } else {
+        return false;
+    }
+    return true;
+}
+
+void oc_inkling_embd_row(const OcInklingModel *m, uint32_t tok, float *out)
+{
+    const OcInkMat *W = &m->embd;
+    if (tok >= W->rows) {
+        memset(out, 0, W->cols * sizeof(float));
+        return;
+    }
+    const uint8_t *row = W->data + (size_t)tok * W->row_bytes;
+    if (!oc_ink_row_f32(W->gtype, row, W->cols, out)) memcpy(out, row, W->cols * sizeof(float));
+}
+
 /* ─── linear layers ─────────────────────────────────────────────────────── */
 
 #define LIN_CHUNK 16
@@ -114,14 +199,10 @@ static void lin_rows(size_t b, size_t e, size_t tid, void *u)
             float gs = W->scale ? W->scale[g->mat] : 1.0f;
             oc_nvfp4_gemm_rows(base, W->cols, r0, r1, gs, g->acts, j->n, g->y, g->y_stride);
         } else {
-            for (size_t r = r0; r < r1; r++) {
-                const uint8_t *row = base + r * W->row_bytes;
-                for (size_t t = 0; t < j->n; t++) {
-                    const float *x = g->x + t * g->x_stride;
-                    g->y[t * g->y_stride + r] = W->gtype == GT_BF16 ? ink_dot_bf16((const uint16_t *)row, x, W->cols)
-                                                                    : ink_dot((const float *)row, x, W->cols);
-                }
-            }
+            (void)base;
+            for (size_t r = r0; r < r1; r++)
+                for (size_t t = 0; t < j->n; t++)
+                    g->y[t * g->y_stride + r] = mat_row_dot(W, g->mat, r, g->x + t * g->x_stride);
         }
         if (g->post == POST_SOFTCAP)
             for (size_t t = 0; t < j->n; t++) ink_softcap(&g->y[t * g->y_stride + r0], r1 - r0, g->post_arg);
@@ -208,6 +289,33 @@ static uint32_t mu32(Ld *L, const char *key, bool required)
     return v;
 }
 
+/* A u32 that llama.cpp writes per layer; the array form must be uniform. */
+static uint32_t mu32_layers(Ld *L, const char *key)
+{
+    char k[128];
+    snprintf(k, sizeof k, "inkling2_loop.%s", key);
+    uint32_t v = 0;
+    if (oc_gguf_metadata_get_u32(meta(L->m), k, &v)) return v;
+    const OcGgufMetadataValue *a = oc_gguf_metadata_get(meta(L->m), k);
+    if (a && a->type == OC_GGUF_MT_ARRAY && a->v.arr.len != L->m->n_layer) {
+        oc_log(OC_LOG_ERROR, "inkling: per-layer %s has %zu entries for %u layers", k, (size_t)a->v.arr.len, L->m->n_layer);
+    } else if (a && a->type == OC_GGUF_MT_ARRAY && a->v.arr.len > 0) {
+        for (size_t i = 0; i < a->v.arr.len; i++) {
+            const OcGgufMetadataValue *e = &a->v.arr.values[i];
+            const uint32_t x = e->type == OC_GGUF_MT_UINT32 ? e->v.u32
+                             : e->type == OC_GGUF_MT_INT32 && e->v.i32 > 0 ? (uint32_t)e->v.i32 : 0;
+            if (i == 0) v = x;
+            else if (x != v) v = 0;
+        }
+        if (v) return v;
+        oc_log(OC_LOG_ERROR, "inkling: per-layer %s varies across layers", k);
+    } else {
+        oc_log(OC_LOG_ERROR, "inkling: missing metadata %s", k);
+    }
+    L->err = OC_ERR_FORMAT;
+    return 0;
+}
+
 static float mf32(Ld *L, const char *key)
 {
     float v = 0.0f;
@@ -230,7 +338,9 @@ static bool load_mat(const OcGgufMmappedFile *map, const char *name, OcInkMat *o
     out->cols = (size_t)ti->dims[0];
     out->rows = ti->n_dims > 1 ? (size_t)ti->dims[1] : 1;
     out->n_mat = ti->n_dims > 2 ? (size_t)ti->dims[2] : 1;
+    if (out->gtype == GT_Q8_0 && out->cols % 32) return false;
     out->row_bytes = out->gtype == GT_NVFP4 ? oc_nvfp4_row_bytes(out->cols)
+                   : out->gtype == GT_Q8_0  ? out->cols / 32 * 34
                    : out->gtype == GT_BF16 ? out->cols * 2 : out->cols * 4;
     out->mat_bytes = out->row_bytes * out->rows;
     if (out->gtype == GT_NVFP4) {
@@ -240,7 +350,7 @@ static bool load_mat(const OcGgufMmappedFile *map, const char *name, OcInkMat *o
         const OcGgufTensorInfo *si = oc_gguf_map_tensor_get(map, sn);
         out->scale = si ? (const float *)oc_gguf_map_tensor_data(map, si) : NULL;
     }
-    return out->gtype == GT_NVFP4 || out->gtype == GT_BF16 || out->gtype == GT_F32;
+    return out->gtype == GT_NVFP4 || out->gtype == GT_BF16 || out->gtype == GT_Q8_0 || out->gtype == GT_F32;
 }
 
 OcError oc_ink_load_mat(const OcGgufMmappedFile *map, const char *name, OcInkMat *out, bool required);
@@ -293,8 +403,8 @@ OcError oc_inkling_load(const char *path, OcInklingModel *m)
     m->n_embd = mu32(&L, "embedding_length", true);
     m->n_layer = mu32(&L, "block_count", true);
     m->n_vocab = mu32(&L, "vocab_size", true);
-    m->n_head = mu32(&L, "attention.head_count", true);
-    m->n_head_kv = mu32(&L, "attention.head_count_kv", true);
+    m->n_head = mu32_layers(&L, "attention.head_count");
+    m->n_head_kv = mu32_layers(&L, "attention.head_count_kv");
     m->head_dim = mu32(&L, "attention.key_length", true);
     m->n_swa = mu32(&L, "attention.sliding_window", true);
     m->n_rel = mu32(&L, "attention.relative_length", true);
@@ -320,7 +430,7 @@ OcError oc_inkling_load(const char *path, OcInklingModel *m)
     m->softcap = mf32(&L, "final_logit_softcapping");
     if (L.err != OC_OK) goto fail;
     if (m->n_layer > OC_INK_MAX_LAYERS || m->n_conv != 4 || m->head_dim % 64 || m->n_embd % 64 ||
-        m->n_head % m->n_head_kv || m->n_expert_used > 16 || m->core_end > m->n_layer ||
+        m->n_head % m->n_head_kv || !m->n_expert_used || m->n_expert_used > 16 || m->n_expert_used > m->n_expert || m->core_end > m->n_layer ||
         m->core_start >= m->core_end || m->n_passes < 1 || m->n_rel > 64) {
         e = OC_ERR_MODEL;
         goto fail;
@@ -331,6 +441,12 @@ OcError oc_inkling_load(const char *path, OcInklingModel *m)
     for (uint32_t i = 0; i < m->n_layer; i++) m->layers[i].swa = pat->v.arr.values[i].v.b;
 
     /* visit schedule */
+    if ((uint64_t)m->core_start + (uint64_t)m->n_passes * (m->core_end - m->core_start) + (m->n_layer - m->core_end) >
+        OC_INK_MAX_VISITS) {
+        oc_log(OC_LOG_ERROR, "inkling: loop.count %u gives more than %d layer visits", m->n_passes, OC_INK_MAX_VISITS);
+        e = OC_ERR_MODEL;
+        goto fail;
+    }
     uint32_t v = 0;
     for (uint32_t il = 0; il < m->core_start; il++) { m->visit_layer[v] = (uint8_t)il; m->visit_pass[v++] = 0; }
     for (uint32_t p = 0; p < m->n_passes; p++)
@@ -338,12 +454,13 @@ OcError oc_inkling_load(const char *path, OcInklingModel *m)
     for (uint32_t il = m->core_end; il < m->n_layer; il++) { m->visit_layer[v] = (uint8_t)il; m->visit_pass[v++] = 0; }
     m->n_visits = v;
 
-    const OcGgufTensorInfo *te = oc_gguf_map_tensor_get(&m->map, "token_embd.weight");
-    if (!te || te->ggml_type != GT_BF16 || te->dims[0] != m->n_embd || te->dims[1] < m->n_vocab) {
+    if (!load_mat(&m->map, "token_embd.weight", &m->embd) || m->embd.gtype == GT_NVFP4 ||
+        m->embd.cols != m->n_embd || m->embd.rows < m->n_vocab) {
+        oc_log(OC_LOG_ERROR, "inkling: token_embd.weight missing or of an unsupported type");
         e = OC_ERR_FORMAT;
         goto fail;
     }
-    m->tok_embd = (const uint16_t *)oc_gguf_map_tensor_data(&m->map, te);
+    m->tok_embd = m->embd.gtype == GT_BF16 ? (const uint16_t *)m->embd.data : NULL;
     m->tok_norm = f32_tensor(&L, "token_embd_norm.weight", true);
     m->output_norm = f32_tensor(&L, "output_norm.weight", true);
     m->output_res_query = f32_tensor(&L, "output_res_query.weight", true);
@@ -384,7 +501,9 @@ OcError oc_inkling_load(const char *path, OcInklingModel *m)
         ly->ffn_res_query = f32_tensor(&L, N("ffn_res_query.weight"), true);
         ly->ffn_norm = f32_tensor(&L, N("ffn_norm.weight"), true);
         mat(&L, N("ffn_gate_inp.weight"), &ly->router, true);
+        /* oxidize's converter writes ffn_exp_probs_b, llama.cpp exp_probs_b */
         ly->router_bias = f32_tensor(&L, N("ffn_exp_probs_b.bias"), false);
+        if (!ly->router_bias) ly->router_bias = f32_tensor(&L, N("exp_probs_b.bias"), false);
         mat(&L, N("ffn_gate_up_exps.weight"), &ly->gate_up, true);
         mat(&L, N("ffn_down_exps.weight"), &ly->down, true);
         if (i >= m->core_start && i < m->core_end && m->n_passes > 1) {
@@ -420,7 +539,9 @@ OcError oc_inkling_load(const char *path, OcInklingModel *m)
         }
         if (L.err == OC_OK && (ly->gate_up.rows != 2 * m->n_ff_exp || ly->gate_up.cols != m->n_embd ||
                                ly->down.cols != m->n_ff_exp || ly->gate_up.n_mat != m->n_expert ||
-                               ly->gate_up.gtype != GT_NVFP4 || ly->down.gtype != GT_NVFP4)) {
+                               ly->down.n_mat != m->n_expert || ly->down.rows != m->n_embd ||
+                               (ly->gate_up.gtype != GT_NVFP4 && ly->gate_up.gtype != GT_Q8_0) ||
+                               (ly->down.gtype != GT_NVFP4 && ly->down.gtype != GT_Q8_0))) {
             oc_log(OC_LOG_ERROR, "inkling: layer %u expert tensors have unexpected shape or type", i);
             L.err = OC_ERR_FORMAT;
         }
@@ -591,7 +712,7 @@ OcError oc_inkling_session_use_gpu(OcInklingSession *s)
 {
     if (s->gpu) return OC_OK;
     if (s->n_past) return OC_ERR_INVALID_ARG;
-    OcError e = ink_gpu_new(s->m, s->n_ctx, s->n_taps, &s->gpu);
+    OcError e = ink_gpu_new(s->m, s->n_ctx, s->n_taps, 0, &s->gpu);
     if (e != OC_OK) return e;
     float *taps = calloc((size_t)INK_GPU_MAX_BATCH * (s->n_taps ? s->n_taps : 1) * s->m->n_embd, sizeof(float));
     if (!taps) {
@@ -601,10 +722,23 @@ OcError oc_inkling_session_use_gpu(OcInklingSession *s)
     }
     free(s->taps);
     s->taps = taps;
-    s->max_batch = INK_GPU_MAX_BATCH;
-    const char *mb = getenv("OC_INK_GPU_BATCH");
-    if (mb && atoi(mb) > 0 && atoi(mb) <= INK_GPU_MAX_BATCH) s->max_batch = (uint32_t)atoi(mb);
+    s->max_batch = ink_gpu_batch(s->gpu);
     return OC_OK;
+}
+
+OcError ink_session_gpu_reserve(OcInklingSession *s, size_t reserve)
+{
+    if (!s->gpu || s->n_past) return OC_ERR_INVALID_ARG;
+    ink_gpu_free(s->gpu);
+    s->gpu = NULL;
+    OcError e = ink_gpu_new(s->m, s->n_ctx, s->n_taps, reserve, &s->gpu);
+    if (e != OC_OK && ink_gpu_new(s->m, s->n_ctx, s->n_taps, 0, &s->gpu) != OC_OK) {
+        s->gpu = NULL;
+        s->max_batch = OC_INK_MAX_BATCH;
+        return e;
+    }
+    s->max_batch = ink_gpu_batch(s->gpu);
+    return e;
 }
 
 const OcInklingModel *oc_inkling_session_model(const OcInklingSession *s) { return s->m; }
@@ -703,6 +837,7 @@ OcError oc_inkling_session_restore(OcInklingSession *s, uint32_t slot)
 OcError oc_inkling_rollback(OcInklingSession *s, size_t n_keep)
 {
     if (n_keep > s->last_n || s->keep != s->last_n) return OC_ERR_INVALID_ARG;
+    if (s->gpu && s->last_n > INK_GPU_HIST_MAX && n_keep != 0 && n_keep != s->last_n) return OC_ERR_INVALID_ARG;
     s->keep = (uint32_t)n_keep;
     s->n_past = s->last_pos0 + (uint32_t)n_keep;
     s->last_n = (uint32_t)n_keep;
@@ -804,8 +939,8 @@ static void ctrl_rows(size_t b, size_t e, size_t tid, void *u)
             const float *g = j->gl + (k * j->n + t) * j->R;
             float gn[LIN_CHUNK], fg[LIN_CHUNK];
             for (size_t r = r0; r < r1; r++) {
-                gn[r - r0] = ink_dot_bf16((const uint16_t *)(G->data + r * G->row_bytes), g, j->R);
-                fg[r - r0] = ink_dot_bf16((const uint16_t *)(F->data + r * F->row_bytes), g, j->R);
+                gn[r - r0] = mat_row_dot(G, 0, r, g);
+                fg[r - r0] = mat_row_dot(F, 0, r, g);
             }
             ink_ctrl_mix(j->cur[k] + t * j->E + r0, gn, fg, j->msg[k] + t * j->E + r0, r1 - r0);
         }
@@ -1053,9 +1188,29 @@ typedef struct {
     size_t            ff;
     float            *act;
     float             beta, lbeta;
+    /* f32 inputs for non-NVFP4 experts: pair p reads x + row(p) * x_stride,
+     * row(p) = pair_row ? pair_row[p] : p */
+    const float      *x;
+    const int32_t    *pair_row;
+    size_t            x_stride;
 } MoeJob;
 
 #define MOE_ROWS 64
+
+/* NVFP4 experts read the quantized pair activations, the others f32 rows. */
+static void moe_rows(const MoeJob *j, int32_t ex, int32_t first, int32_t cnt, size_t r0, size_t r1,
+                     const uint8_t *w, float gs, float *out)
+{
+    if (j->W->gtype == GT_NVFP4) {
+        oc_nvfp4_gemm_rows(w, j->W->cols, r0, r1, gs, j->acts + first, (size_t)cnt, out, j->out_stride);
+        return;
+    }
+    for (int32_t p = 0; p < cnt; p++) {
+        const int32_t row = j->pair_row ? j->pair_row[first + p] : first + p;
+        const float *x = j->x + (size_t)row * j->x_stride;
+        for (size_t r = r0; r < r1; r++) out[(size_t)p * j->out_stride + r] = mat_row_dot(j->W, (size_t)ex, r, x);
+    }
+}
 
 static void moe_items(size_t b, size_t e, size_t tid, void *u)
 {
@@ -1070,12 +1225,12 @@ static void moe_items(size_t b, size_t e, size_t tid, void *u)
         const float gs = j->W->scale ? j->W->scale[ex] : 1.0f;
         float *out = j->out + (size_t)first * j->out_stride;
         if (!j->act) {
-            oc_nvfp4_gemm_rows(w, j->W->cols, r0, r1, gs, j->acts + first, (size_t)cnt, out, j->out_stride);
+            moe_rows(j, ex, first, cnt, r0, r1, w, gs, out);
             continue;
         }
         if (r1 > j->ff) r1 = j->ff;
-        oc_nvfp4_gemm_rows(w, j->W->cols, r0, r1, gs, j->acts + first, (size_t)cnt, out, j->out_stride);
-        oc_nvfp4_gemm_rows(w, j->W->cols, j->ff + r0, j->ff + r1, gs, j->acts + first, (size_t)cnt, out, j->out_stride);
+        moe_rows(j, ex, first, cnt, r0, r1, w, gs, out);
+        moe_rows(j, ex, first, cnt, j->ff + r0, j->ff + r1, w, gs, out);
         for (int32_t p = 0; p < cnt; p++) {
             const float *gu = out + (size_t)p * j->out_stride;
             ink_situ(gu + r0, gu + j->ff + r0, j->act + (size_t)(first + p) * j->ff + r0, r1 - r0, j->beta, j->lbeta);
@@ -1164,9 +1319,9 @@ static void moe(OcInklingSession *s, const OcInkLayer *ly, const float *x, size_
         }
     }
     MoeJob j1 = { s, &ly->gate_up, it_ex, it_first, it_cnt, it_row0, pair_acts, s->gu, 2 * FF,
-                  FF, s->act, m->situ_beta, m->situ_lbeta };
+                  FF, s->act, m->situ_beta, m->situ_lbeta, x, pt, E };
     PROF(PF_GATEUP, oc_parallel_for(n_items, moe_items, &j1));
-    quant_acts(&s->ab_pairs, s->act, FF, n_pairs, FF);
+    if (ly->down.gtype == GT_NVFP4) quant_acts(&s->ab_pairs, s->act, FF, n_pairs, FF);
 
     n_items = 0;
     for (size_t i = 0; i < NE; i++) {
@@ -1176,7 +1331,8 @@ static void moe(OcInklingSession *s, const OcInkLayer *ly, const float *x, size_
             it_row0[n_items++] = (int32_t)r;
         }
     }
-    MoeJob j2 = { s, &ly->down, it_ex, it_first, it_cnt, it_row0, s->ab_pairs.acts, s->dn, E, 0, NULL, 0, 0 };
+    MoeJob j2 = { s, &ly->down, it_ex, it_first, it_cnt, it_row0, s->ab_pairs.acts, s->dn, E, 0, NULL, 0, 0,
+                  s->act, NULL, FF };
     PROF(PF_DOWN, oc_parallel_for(n_items, moe_items, &j2));
 
     /* combine in slot order per token for a deterministic sum */
@@ -1320,9 +1476,8 @@ OcError oc_inkling_forward(OcInklingSession *s, const uint32_t *tokens, size_t n
     const uint32_t pos0 = s->n_past;
 
     for (size_t t = 0; t < n; t++) {
-        const uint16_t *row = m->tok_embd + (size_t)tokens[t] * E;
         float *x = s->cur + t * E;
-        for (size_t i = 0; i < E; i++) x[i] = ink_bf16f(row[i]);
+        oc_inkling_embd_row(m, tokens[t], x);
         ink_rms_norm(x, m->tok_norm, E, m->eps, x);
     }
 

@@ -92,6 +92,11 @@ void oc_apply_rope_yarn_f32(const float *in, float *out, size_t head_dim,
                              size_t rope_len, int64_t position, float theta,
                              float yarn_factor, uint32_t yarn_orig_ctx);
 
+/* oc_apply_rope_yarn_f32 with interleaved ("NORM") pairs (2i, 2i+1). */
+void oc_apply_rope_yarn_norm_f32(const float *in, float *out, size_t head_dim,
+                                  size_t rope_len, int64_t position, float theta,
+                                  float yarn_factor, uint32_t yarn_orig_ctx);
+
 /* Softmax: out[i] = exp(x[i] - max) / sum(exp(x[j] - max)).
  * Numerically stable (subtracts max before exp). Uses f64 accumulator. */
 void oc_softmax_f32(const float *input, float *output, size_t n);

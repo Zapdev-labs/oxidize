@@ -129,7 +129,7 @@ OcError oc_chat_process_input(OcLlamaModel *model, OcTokenizer *tok,
     /* Tokenize prompt. */
     uint32_t *ids = NULL;
     size_t n_ids = 0;
-    OcSpecialTokenPolicy pol = tok->has_add_bos_token && tok->add_bos_token
+    OcSpecialTokenPolicy pol = oc_tokenizer_add_bos_default(tok)
         ? OC_TOK_ADD_BOS : OC_TOK_DEFAULT;
     e = oc_tokenizer_encode(tok, prompt, pol, &ids, &n_ids);
     free(prompt);

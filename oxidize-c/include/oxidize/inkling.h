@@ -61,7 +61,7 @@ OcError oc_inkling_convert(const OcInklingConvertOptions *opt);
 
 /* One linear weight [rows x cols] or a stack of n_mat of them (experts). */
 typedef struct OcInkMat {
-    uint32_t       gtype;      /* ggml type: 40 NVFP4, 30 BF16, 0 F32 */
+    uint32_t       gtype;      /* ggml type: 40 NVFP4, 30 BF16, 8 Q8_0, 0 F32 */
     const uint8_t *data;
     size_t         rows, cols, n_mat;
     size_t         row_bytes, mat_bytes;
@@ -102,7 +102,8 @@ typedef struct OcInklingModel {
     uint32_t n_ctx_train;
     float    eps, qk_clip, rel_clip, log_alpha, situ_beta, situ_lbeta, route_scale, softcap;
 
-    const uint16_t *tok_embd;                     /* BF16 [n_vocab][n_embd]      */
+    const uint16_t *tok_embd;                     /* BF16 [n_vocab][n_embd], NULL if not BF16 */
+    OcInkMat        embd;                         /* token_embd in any loader type */
     const float    *tok_norm, *output_norm, *output_res_query;
     OcInkMat        output;
     OcInkLayer      layers[OC_INK_MAX_LAYERS];
@@ -117,6 +118,8 @@ typedef struct OcInklingModel {
 } OcInklingModel;
 
 OcError oc_inkling_load(const char *path, OcInklingModel *m);
+/* Row tok of the token embedding as f32 (before token_embd_norm). */
+void    oc_inkling_embd_row(const OcInklingModel *m, uint32_t tok, float *out);
 void    oc_inkling_free(OcInklingModel *m);
 bool    oc_inkling_gguf_is_inkling(const char *path);
 
@@ -135,13 +138,16 @@ void    oc_inkling_session_reset(OcInklingSession *s);
 uint32_t oc_inkling_session_pos(const OcInklingSession *s);
 const OcInklingModel *oc_inkling_session_model(const OcInklingSession *s);
 
-/* Run n tokens (n <= OC_INK_MAX_BATCH) at the next positions. With
+/* Run n tokens (n <= oc_inkling_session_max_batch(s): OC_INK_MAX_BATCH on
+ * the CPU, up to 4096 on a GPU session) at the next positions. With
  * all_logits, logits receives n rows of n_vocab; otherwise only the last
- * token's row. logits may be NULL. */
+ * token's row. logits may be NULL. A Vulkan session returns
+ * OC_ERR_INVALID_ARG for all_logits calls of more than 32 tokens; split
+ * those (CUDA and CPU sessions accept the full batch). */
 OcError oc_inkling_forward(OcInklingSession *s, const uint32_t *tokens, size_t n,
                            float *logits, bool all_logits);
 
-/* Prefill any number of tokens in OC_INK_MAX_BATCH chunks; last logits out. */
+/* Prefill any number of tokens in max_batch chunks; last logits out. */
 OcError oc_inkling_prefill(OcInklingSession *s, const uint32_t *tokens, size_t n, float *logits);
 
 /* Drop the tail of the most recent forward call, keeping its first n_keep
@@ -193,9 +199,16 @@ typedef struct OcInklingDraft {
     uint32_t n_targets;
     int32_t  target_layers[OC_INK_MAX_TAPS];
     OcInkDraftLayer layers[4];
-    const float *output_norm, *mask_embd, *markov_ctx_mix, *markov_ctx_norm;
+    const float *output_norm, *markov_ctx_mix, *markov_ctx_norm;
+    const float *mask_embd;                    /* [n_mask][n_embd]; slot k > 0 uses row k - 1 */
+    uint32_t     n_mask;
+    const float *tok_norm;                     /* anchor embedding norm (the target's if absent) */
     const float *hidden_out, *hidden_out_b, *rnn_proj, *rnn_proj_b;   /* F32 */
     const uint16_t *markov_w1;                                         /* BF16 [n_vocab][rank] */
+    /* owned copies when the file stores these in another type (the llama.cpp
+     * "dflash" layout of the Hub releases) */
+    float    *own_mask, *own_rnn_proj;
+    uint16_t *own_w1;
     /* owned, built at load: the Markov bias table folded through the
      * target lm head, w2 = lm_head . hidden_out as NVFP4 [n_vocab][rank]
      * (global scale w2_scale) and w2_b = lm_head . hidden_out_b */

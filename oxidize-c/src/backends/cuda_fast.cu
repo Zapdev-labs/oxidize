@@ -43,6 +43,7 @@
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 #include <stdint.h>
+#include <stdlib.h>
 #include <string.h>
 
 #define FAST_BLOCK         256u
@@ -211,6 +212,7 @@ __global__ void k_f_rope_qk(float *q, float *k,
                             uint32_t head_dim, uint32_t rope_dim,
                             float theta, float eps,
                             float yarn_factor, uint32_t yarn_orig_ctx,
+                            bool norm_pairs,
                             uint32_t pos0, const OcFastState *st,
                             size_t tq, size_t tk)
 {
@@ -276,8 +278,8 @@ __global__ void k_f_rope_qk(float *q, float *k,
         float angle = (float)pos * freq;
         if (yarn) {
             if (pos == 0) {
-                h[i] *= mscale;
-                h[half + i] *= mscale;
+                h[norm_pairs ? 2u * i : i] *= mscale;
+                h[norm_pairs ? 2u * i + 1u : half + i] *= mscale;
                 continue;
             }
             const float theta_extrap = (float)pos * freq;
@@ -289,10 +291,13 @@ __global__ void k_f_rope_qk(float *q, float *k,
         }
         const float c = cosf(angle) * mscale;
         const float s = sinf(angle) * mscale;
-        const float x0 = h[i];
-        const float x1 = h[half + i];
-        h[i] = x0 * c - x1 * s;
-        h[half + i] = x0 * s + x1 * c;
+        /* NeoX pairs (i, i + half); NORM pairs (2i, 2i + 1). */
+        const uint32_t i0 = norm_pairs ? 2u * i : i;
+        const uint32_t i1 = norm_pairs ? 2u * i + 1u : half + i;
+        const float x0 = h[i0];
+        const float x1 = h[i1];
+        h[i0] = x0 * c - x1 * s;
+        h[i1] = x0 * s + x1 * c;
     }
 }
 
@@ -623,7 +628,7 @@ static void fast_submit_body(OcCudaContext *ctx, cudaStream_t s)
                 ctx->d_attn_q_norm ? ctx->d_attn_q_norm[l] : NULL,
                 ctx->d_attn_k_norm ? ctx->d_attn_k_norm[l] : NULL,
                 nh, nkv, hd, ctx->rope_dim, ctx->rope_theta, eps,
-                ctx->yarn_factor, ctx->yarn_orig_ctx,
+                ctx->yarn_factor, ctx->yarn_orig_ctx, ctx->rope_norm_pairs,
                 0u, st, 0, 0);
         }
 
@@ -742,7 +747,7 @@ static void fast_submit_batch_layer(OcCudaContext *ctx, uint32_t l,
             ctx->d_attn_q_norm ? ctx->d_attn_q_norm[l] : NULL,
             ctx->d_attn_k_norm ? ctx->d_attn_k_norm[l] : NULL,
             nh, nkv, hd, ctx->rope_dim, ctx->rope_theta, eps,
-            ctx->yarn_factor, ctx->yarn_orig_ctx,
+            ctx->yarn_factor, ctx->yarn_orig_ctx, ctx->rope_norm_pairs,
             pos0, NULL, qd, kd);
     }
 
@@ -984,7 +989,10 @@ extern "C" OcError oc_cuda_fast_prefill(OcCudaContext *ctx,
 
 static bool fast_packed(const OcCudaWeight *w)
 {
-    return w->data != NULL && w->packed && w->qtype != OC_QUANT_BF16;
+    /* The fast kernels only speak the cuda_mmq block formats; 16-bit float
+     * tensors stay on the generic forward. */
+    return w->data != NULL && w->packed && w->qtype != OC_QUANT_BF16 &&
+           w->qtype != OC_QUANT_F16;
 }
 
 static bool fast_model_ok(const OcCudaContext *ctx)
@@ -1036,6 +1044,13 @@ static bool fast_model_ok(const OcCudaContext *ctx)
 extern "C" void oc_cuda_fast_attach(OcCudaContext *ctx)
 {
     if (!ctx || !ctx->initialized || ctx->fast_ok) return;
+    /* OC_CUDA_NO_FAST=1 keeps the generic per-token forward, which is the
+     * reference the fast path is checked against when output looks off. */
+    const char *no_fast = getenv("OC_CUDA_NO_FAST");
+    if (no_fast && no_fast[0] && strcmp(no_fast, "0") != 0) {
+        oc_log(OC_LOG_INFO, "cuda: fast path disabled by OC_CUDA_NO_FAST");
+        return;
+    }
     if (!fast_model_ok(ctx)) return;
 
     const uint32_t T = FAST_BATCH;

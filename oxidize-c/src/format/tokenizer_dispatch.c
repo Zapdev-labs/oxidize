@@ -57,9 +57,29 @@ static OcTokenizerKind resolve_kind(const char *model)
     return OC_TOK_KIND_NONE;
 }
 
+/* True when llama.cpp defaults add_bos to true for this BPE pre-tokenizer
+ * name (llama-vocab.cpp, the branches that set `add_bos = true`). `pre` is
+ * not NUL-terminated; `len` is its length. */
+bool oc_tokenizer_pre_adds_bos(const char *pre, size_t len)
+{
+    static const char *const names[] = {
+        "llama3", "llama-v3", "llama-bpe", "falcon3", "falcon-h1",
+        "midm-2.0", "jina-v5-nano", "lfm2", "tekken", "tekken-num3",
+        "pixtral", "chameleon", "nemotron-3.5-embed",
+    };
+    if (!pre) return false;
+    for (size_t i = 0; i < sizeof names / sizeof names[0]; i++) {
+        if (strlen(names[i]) == len && memcmp(names[i], pre, len) == 0)
+            return true;
+    }
+    return false;
+}
+
 /* Read `tokenizer.ggml.add_bos_token` (optional bool). When absent, leaves
  * `has_add_bos_token = false` so `oc_tokenizer_add_bos_default()` falls back
- * to the kind-specific default (true for SentencePiece, false otherwise). */
+ * to the default: true for SentencePiece, true for a BPE vocabulary whose
+ * `tokenizer.ggml.pre` llama.cpp treats as BOS-adding (pre_add_bos), false
+ * otherwise. */
 static void load_add_bos_flag(const OcGgufFile *gguf, OcTokenizer *out)
 {
     bool add_bos = false;
@@ -67,6 +87,10 @@ static void load_add_bos_flag(const OcGgufFile *gguf, OcTokenizer *out)
         out->has_add_bos_token = true;
         out->add_bos_token = add_bos;
     }
+    const char *pre = NULL;
+    size_t pre_len = 0;
+    if (oc_gguf_metadata_get_str(gguf, "tokenizer.ggml.pre", &pre, &pre_len))
+        out->pre_add_bos = oc_tokenizer_pre_adds_bos(pre, pre_len);
 }
 
 OcError oc_tokenizer_load_from_gguf(const OcGgufFile *gguf, OcTokenizer *out)

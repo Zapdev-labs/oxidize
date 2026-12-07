@@ -375,7 +375,18 @@ static bool supported(const OcInklingModel *m)
                 if (ly->ctrl_gain[c].gtype != GT_BF16 || ly->ctrl_forget[c].gtype != GT_BF16 || ly->ctrl_down[c].gtype == GT_NVFP4)
                     return false;
         if (ly->router.gtype == GT_NVFP4 || ly->sink.gtype == GT_NVFP4) return false;
+        /* the shaders read NVFP4 experts and BF16/F32 small matrices only;
+         * llama.cpp GGUFs carry Q8_0 there */
+        if (ly->gate_up.gtype != GT_NVFP4 || ly->down.gtype != GT_NVFP4) return false;
+        const OcInkMat *small[] = { &ly->router, &ly->sink, &ly->k_conv_proj, &ly->v_conv_proj };
+        for (size_t i = 0; i < sizeof small / sizeof small[0]; i++) {
+            const uint32_t t = small[i]->gtype;
+            /* the K/V conv projections get quantized activations, so NVFP4 works there too */
+            const bool nvfp4_ok = i >= 2 && t == GT_NVFP4;
+            if (small[i]->data && t != GT_BF16 && t != GT_F32 && !nvfp4_ok) return false;
+        }
     }
+    if (!m->tok_embd) return false;
     return m->output.gtype == GT_NVFP4 || m->output.gtype == GT_BF16 || m->output.gtype == GT_F32;
 }
 
@@ -474,7 +485,7 @@ static const char *const GP_NAMES[GP__N] = { "depth_mix", "loop_ctrl", "norm+qua
 /* Conv history rows kept per visit beyond the 3 previous inputs: calls of
  * up to HMAX tokens keep every input and can be rolled back; larger calls
  * keep only their last three inputs. */
-#define HMAX 32
+#define HMAX INK_GPU_HIST_MAX
 
 /* Calls of up to MIX_SPLIT tokens run depth attention split over channels
  * (depth_mix_split.comp, 256 channels per workgroup). */
@@ -533,6 +544,9 @@ static void prof_report(InkGpu *s)
                 tot > 0 ? 100.0 * s->prof_ns[i] / tot : 0.0, s->prof_ns[i] * 1e-6 / (double)s->prof_calls);
 }
 
+uint32_t ink_gpu_batch(const InkGpu *s) { return s->B; }
+size_t ink_gpu_draft_bytes(const OcInklingDraft *d, uint32_t n_ctx) { (void)d; (void)n_ctx; return 0; }
+
 void ink_gpu_free(InkGpu *s)
 {
     if (!s) return;
@@ -547,8 +561,9 @@ void ink_gpu_free(InkGpu *s)
     free(s);
 }
 
-OcError ink_gpu_new(const OcInklingModel *m, uint32_t n_ctx, uint32_t n_taps, InkGpu **out)
+OcError ink_gpu_new(const OcInklingModel *m, uint32_t n_ctx, uint32_t n_taps, size_t reserve, InkGpu **out)
 {
+    (void)reserve;
     *out = NULL;
     if (!m->gpu) return OC_ERR_INVALID_ARG;
     InkGpu *s = calloc(1, sizeof *s);
@@ -559,6 +574,8 @@ OcError ink_gpu_new(const OcInklingModel *m, uint32_t n_ctx, uint32_t n_taps, In
     s->prof = getenv("OC_INK_PROF") != NULL && oc_vk_info(s->vk)->timestamp_ns > 0.0;
     s->n_ctx = n_ctx;
     s->B = INK_GPU_MAX_BATCH;
+    const char *mb = getenv("OC_INK_GPU_BATCH");
+    if (mb && atoi(mb) > 0 && (uint32_t)atoi(mb) < s->B) s->B = (uint32_t)atoi(mb);
     s->n_taps = n_taps;
     for (uint32_t vi = 0; vi < m->n_visits; vi++) if (m->visit_layer[vi] % m->res_block == 0) s->n_pool++;
     if (s->n_pool > N_POOL) { free(s); return OC_ERR_MODEL; }
@@ -1121,7 +1138,9 @@ OcError ink_gpu_forward(InkGpu *s, const uint32_t *tokens, size_t n_, uint32_t p
     const uint32_t n = (uint32_t)n_, E = m->n_embd;
     if (n == 0 || n > s->B || nt > s->n_taps || (all_logits && n > INK_GPU_MAX_LOGITS)) return OC_ERR_INVALID_ARG;
     if (pos0 + n > s->n_ctx) return OC_ERR_INVALID_ARG;
-    if (keep && s->last_big) {
+    if (pos0 == 0) {
+        keep = 0;   /* a fresh sequence: whatever ran before is dropped */
+    } else if (keep && s->last_big) {
         if (keep != s->last_n) return OC_ERR_INVALID_ARG;   /* a large call cannot be rolled back */
         keep = 3;
     }
@@ -1477,18 +1496,20 @@ OcError ink_gpu_draft_forward(InkGpuDraft *gd, const float *h, uint32_t nb, uint
     return OC_OK;
 }
 
-#else /* !OC_VULKAN */
+#elif !defined(OC_CUDA) /* no GPU backend; OC_CUDA builds use inkling_cuda.cu */
 
 bool ink_gpu_compiled(void) { return false; }
 OcError ink_gpu_model_load(OcInklingModel *m) { (void)m; return OC_ERR_BACKEND; }
 void ink_gpu_model_free(OcInklingModel *m) { (void)m; }
-OcError ink_gpu_new(const OcInklingModel *m, uint32_t n_ctx, uint32_t n_taps, InkGpu **out)
+OcError ink_gpu_new(const OcInklingModel *m, uint32_t n_ctx, uint32_t n_taps, size_t reserve, InkGpu **out)
 {
-    (void)m; (void)n_ctx; (void)n_taps;
+    (void)m; (void)n_ctx; (void)n_taps; (void)reserve;
     *out = NULL;
     return OC_ERR_BACKEND;
 }
 void ink_gpu_free(InkGpu *g) { (void)g; }
+uint32_t ink_gpu_batch(const InkGpu *g) { (void)g; return INK_GPU_MAX_BATCH; }
+size_t ink_gpu_draft_bytes(const OcInklingDraft *d, uint32_t n_ctx) { (void)d; (void)n_ctx; return 0; }
 OcError ink_gpu_forward(InkGpu *g, const uint32_t *tokens, size_t n, uint32_t pos0, uint32_t keep,
                         float *logits, bool all_logits, const int32_t *tap_visits, uint32_t n_taps, float *taps)
 {

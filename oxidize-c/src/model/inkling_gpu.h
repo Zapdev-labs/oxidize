@@ -1,14 +1,24 @@
 /*
- * inkling_gpu.h — private interface between inkling.c and the Vulkan
- * forward in inkling_vk.c. Without OC_VULKAN every entry reports
- * OC_ERR_BACKEND.
+ * inkling_gpu.h — private interface between inkling.c and the GPU
+ * forward: inkling_vk.c (OC_VULKAN) or backends/inkling_cuda.cu (OC_CUDA).
+ * Without either every entry reports OC_ERR_BACKEND.
  */
 #ifndef OXIDIZE_INKLING_GPU_H
 #define OXIDIZE_INKLING_GPU_H
 
 #include "oxidize/inkling.h"
 
-#define INK_GPU_MAX_BATCH  1024  /* tokens per GPU forward call    */
+/* tokens per GPU forward call: CUDA prefill streams every expert's weights
+ * once per call, so it takes bigger calls */
+/* GPU sessions keep every conv input of calls up to this many tokens; a
+ * larger call can only be kept whole or dropped (rolled back to 0) */
+#define INK_GPU_HIST_MAX   32
+
+#if defined(OC_CUDA) && !defined(OC_VULKAN)
+#define INK_GPU_MAX_BATCH  4096
+#else
+#define INK_GPU_MAX_BATCH  1024
+#endif
 #define INK_GPU_MAX_LOGITS 32    /* rows of an all_logits GPU call */
 
 typedef struct InkGpu InkGpu;
@@ -17,8 +27,10 @@ bool    ink_gpu_compiled(void);
 OcError ink_gpu_model_load(OcInklingModel *m);
 void    ink_gpu_model_free(OcInklingModel *m);
 
-OcError ink_gpu_new(const OcInklingModel *m, uint32_t n_ctx, uint32_t n_taps, InkGpu **out);
+/* reserve: device bytes to leave free beyond the backend's own margin */
+OcError ink_gpu_new(const OcInklingModel *m, uint32_t n_ctx, uint32_t n_taps, size_t reserve, InkGpu **out);
 void    ink_gpu_free(InkGpu *g);
+uint32_t ink_gpu_batch(const InkGpu *g);   /* tokens per forward the session was sized for */
 
 /* One forward of n <= INK_GPU_MAX_BATCH tokens at positions pos0... keep > 0
  * first commits the conv history of the previous call's first keep tokens
@@ -42,6 +54,11 @@ typedef struct InkGpuDraft InkGpuDraft;
 
 /* The session's GPU forward, or NULL when it runs on the CPU. */
 InkGpu *ink_session_gpu(const OcInklingSession *s);
+/* Rebuild an unused session's GPU state leaving reserve bytes free (for a
+ * drafter); on failure the session keeps a GPU state without the reserve. */
+OcError ink_session_gpu_reserve(OcInklingSession *s, size_t reserve);
+/* Device bytes ink_gpu_draft_new needs for d at n_ctx; 0 = unknown. */
+size_t  ink_gpu_draft_bytes(const OcInklingDraft *d, uint32_t n_ctx);
 
 /* Drafter weights, K/V caches and scratch on the target session's GPU. */
 OcError ink_gpu_draft_new(InkGpu *g, const OcInklingDraft *d, uint32_t n_ctx, InkGpuDraft **out);

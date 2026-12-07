@@ -111,6 +111,8 @@ typedef struct OcCudaContext {
     float rope_theta, rms_norm_eps, norm_scale;
     float yarn_factor;
     uint32_t yarn_orig_ctx;
+    /* RoPE rotates adjacent pairs (llama.cpp NORM) instead of NeoX halves. */
+    bool rope_norm_pairs;
     bool uses_geglu;
     /* ── Gemma 4 dual-geometry attention ──────────────────────────────────
      *
@@ -183,7 +185,8 @@ typedef struct OcCudaContext {
      * logged only. The fast path's graph is driven by oc_cuda_fast_decode. */
     bool cuda_graphs;
     bool persistent_decode_kernels;
-    /* Non-blocking streams for independent GEMVs (Q/K/V or FFN gate/up). */
+    /* Blocking streams for independent GEMVs (Q/K/V or FFN gate/up); the
+     * legacy default stream orders them against the surrounding kernels. */
     void *compute_streams[3];
     /* ── Fast path (cuda_fast.cu) ──────────────────────────────────────────
      * Device-resident decode state: a small struct {token,pos,step} lives on
@@ -242,6 +245,13 @@ void oc_cuda_free(OcCudaContext *ctx);
 
 /* Check if CUDA is available (compiled with OC_CUDA and a GPU is present). */
 bool oc_cuda_available(void);
+
+/* Describe the current CUDA device. Any out pointer may be NULL. `name`
+ * receives a NUL-terminated device name (truncated to name_size). Returns
+ * false (and writes nothing) without OC_CUDA or with no usable device. */
+bool oc_cuda_device_query(uint32_t *device_count, char *name, size_t name_size,
+                          uint64_t *vram_total, uint64_t *vram_free,
+                          int *cc_major, int *cc_minor);
 
 /* Device-side kernel self-test: Qwen3.5 unpack/QK-norm/RoPE/DeltaNet and
  * packed Q4_0 GEMV. No GGUF required. Returns OC_OK on pass. */

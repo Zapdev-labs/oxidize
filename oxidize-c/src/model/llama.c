@@ -273,6 +273,16 @@ static bool is_longcat_arch(const char *arch)
          strcmp(arch, "longcatflash") == 0);
 }
 
+/* llama.cpp's convert_hf_to_gguf permutes the Q/K rows of "llama" GGUFs so
+ * RoPE rotates adjacent pairs. Rotating them as NeoX halves instead still
+ * produces fluent-looking text, just from a much worse model. Unpermuted HF
+ * checkpoints (the EXL3 directory loader) never come through parse_config
+ * and keep the half split. */
+bool oc_llama_arch_rope_norm_pairs(const char *arch)
+{
+    return arch != NULL && strcmp(arch, "llama") == 0;
+}
+
 static OcError parse_config(const OcGgufFile *f, const char *arch_str,
                             OcLlamaConfig *cfg)
 {
@@ -359,7 +369,7 @@ static OcError parse_config(const OcGgufFile *f, const char *arch_str,
     cfg->rope_swa_only = false;
     cfg->post_norm_eps = 0.0f;
     cfg->logit_scale = 0.0f;
-    cfg->rope_norm_pairs = false;
+    cfg->rope_norm_pairs = oc_llama_arch_rope_norm_pairs(arch_str);
     cfg->attn_gate_kind = OC_ATTN_GATE_SIGMOID;
     cfg->is_k2 = false;
     cfg->norm_groups = 1;
@@ -5326,7 +5336,7 @@ static OcError forward_layer(OcLlamaSession *s, uint32_t layer)
                 else
                     rope_apply_pairs(qh, rhalf, rc, rs);
             } else if (c->yarn_factor > 0.0f) {
-                oc_apply_rope_yarn_f32(qh, qh, hd, rope_dim, s->pos,
+                (c->rope_norm_pairs ? oc_apply_rope_yarn_norm_f32 : oc_apply_rope_yarn_f32)(qh, qh, hd, rope_dim, s->pos,
                                        rope_theta, c->yarn_factor,
                                        c->yarn_orig_ctx);
             } else if (c->rope_norm_pairs) {
@@ -5344,7 +5354,7 @@ static OcError forward_layer(OcLlamaSession *s, uint32_t layer)
                 else
                     rope_apply_pairs(kh, rhalf, rc, rs);
             } else if (c->yarn_factor > 0.0f) {
-                oc_apply_rope_yarn_f32(kh, kh, hd, rope_dim, s->pos,
+                (c->rope_norm_pairs ? oc_apply_rope_yarn_norm_f32 : oc_apply_rope_yarn_f32)(kh, kh, hd, rope_dim, s->pos,
                                        rope_theta, c->yarn_factor,
                                        c->yarn_orig_ctx);
             } else if (c->rope_norm_pairs) {
@@ -7157,6 +7167,9 @@ static void qwen35_qk_slice(size_t begin, size_t end, size_t tid, void *ud)
                     rope_apply_interleaved(qh, j->rope_len / 2u, rc, rs);
                 else
                     rope_apply_pairs(qh, j->rope_len / 2u, rc, rs);
+            } else if (j->norm_pairs) {
+                oc_apply_rope_yarn_norm_f32(qh, qh, hd, L->rope_dim, pos, L->rope_theta, j->yarn_factor,
+                                            j->yarn_orig_ctx);
             } else {
                 oc_apply_rope_yarn_scaled_f32(qh, qh, hd, L->rope_dim, pos,
                                               L->rope_theta, j->yarn_factor,
@@ -7172,6 +7185,9 @@ static void qwen35_qk_slice(size_t begin, size_t end, size_t tid, void *ud)
                     rope_apply_interleaved(kh, j->rope_len / 2u, rc, rs);
                 else
                     rope_apply_pairs(kh, j->rope_len / 2u, rc, rs);
+            } else if (j->norm_pairs) {
+                oc_apply_rope_yarn_norm_f32(kh, kh, hd, L->rope_dim, pos, L->rope_theta, j->yarn_factor,
+                                            j->yarn_orig_ctx);
             } else {
                 oc_apply_rope_yarn_scaled_f32(kh, kh, hd, L->rope_dim, pos,
                                               L->rope_theta, j->yarn_factor,
@@ -7910,7 +7926,7 @@ static OcError prefill_layer(OcLlamaSession *s, uint32_t layer, PrefillBuf *b,
                 else
                     rope_apply_pairs(qh, rhalf, rc, rs);
             } else if (c->yarn_factor > 0.0f)
-                oc_apply_rope_yarn_f32(qh, qh, hd, rope_dim, pos, rope_theta,
+                (c->rope_norm_pairs ? oc_apply_rope_yarn_norm_f32 : oc_apply_rope_yarn_f32)(qh, qh, hd, rope_dim, pos, rope_theta,
                                        c->yarn_factor, c->yarn_orig_ctx);
             else if (c->rope_norm_pairs)
                 oc_apply_rope_norm_f32(qh, qh, hd, rope_dim, pos, rope_theta);
@@ -7925,7 +7941,7 @@ static OcError prefill_layer(OcLlamaSession *s, uint32_t layer, PrefillBuf *b,
                 else
                     rope_apply_pairs(kh, rhalf, rc, rs);
             } else if (c->yarn_factor > 0.0f)
-                oc_apply_rope_yarn_f32(kh, kh, hd, rope_dim, pos, rope_theta,
+                (c->rope_norm_pairs ? oc_apply_rope_yarn_norm_f32 : oc_apply_rope_yarn_f32)(kh, kh, hd, rope_dim, pos, rope_theta,
                                        c->yarn_factor, c->yarn_orig_ctx);
             else if (c->rope_norm_pairs)
                 oc_apply_rope_norm_f32(kh, kh, hd, rope_dim, pos, rope_theta);

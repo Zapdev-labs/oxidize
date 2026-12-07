@@ -910,6 +910,9 @@ static void handle_chat(Server *srv, const OcHttpRequest *req, int *status, cons
     }
     const size_t cached = reuse;
     OcError ge = OC_OK;
+    struct timespec ts0, ts1;
+    clock_gettime(CLOCK_MONOTONIC, &ts0);
+    const size_t sys_new = reuse < n_sys ? n_sys - reuse : 0;
     if (reuse < n_sys) {
         /* run up to the end of the system prefix and keep that point */
         srv->have[1] = false;
@@ -922,6 +925,8 @@ static void handle_chat(Server *srv, const OcHttpRequest *req, int *status, cons
         if (ge == OC_OK) cache_save(srv, 0, ids, n_sys);
         reuse = n_sys;
     }
+    clock_gettime(CLOCK_MONOTONIC, &ts1);
+    const double t_sys = (double)(ts1.tv_sec - ts0.tv_sec) + (double)(ts1.tv_nsec - ts0.tv_nsec) * 1e-9;
     OcInklingSpecStats st = { 0 };
     if (ge == OC_OK)
         ge = oc_inkling_generate(srv->s, srv->sp, ids + reuse, n_ids - reuse, max_tokens,
@@ -939,7 +944,8 @@ static void handle_chat(Server *srv, const OcHttpRequest *req, int *status, cons
         on_part(OC_INK_PART_CONTENT, g.reply.json ? g.reply.json : "", g.reply.json_len, NULL, &g);
     }
     oc_log(OC_LOG_INFO, "inkling-api: %zu prompt tokens (%zu cached), %u generated, prefill %.1f tok/s, decode %.1f tok/s",
-           n_ids, cached, g.n_out, st.t_prefill > 0 ? (double)st.n_prompt / st.t_prefill : 0.0,
+           n_ids, cached, g.n_out,
+           st.t_prefill + t_sys > 0 ? (double)(st.n_prompt + sys_new) / (st.t_prefill + t_sys) : 0.0,
            st.t_decode > 0 && st.emitted > 1 ? (double)(st.emitted - 1) / st.t_decode : 0.0);
 
     const char *finish = g.reply.n_tool_calls ? "tool_calls" : cut ? "length" : "stop";

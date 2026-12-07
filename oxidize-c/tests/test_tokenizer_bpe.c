@@ -39,7 +39,15 @@
 
 /* Build a synthetic GGUF byte buffer in memory containing the metadata
  * needed to load a BPE tokenizer. Layout mirrors the GGUF spec. */
+static uint8_t *build_bpe_gguf_pre(const char *pre, size_t *out_len);
+
 static uint8_t *build_bpe_gguf(size_t *out_len)
+{
+    return build_bpe_gguf_pre(NULL, out_len);
+}
+
+/* As build_bpe_gguf(), plus `tokenizer.ggml.pre = pre` when pre is non-NULL. */
+static uint8_t *build_bpe_gguf_pre(const char *pre, size_t *out_len)
 {
     /* Tokens: the GPT-2 byte-level encoded forms. We include:
      *   id 0: "a"
@@ -71,7 +79,7 @@ static uint8_t *build_bpe_gguf(size_t *out_len)
     EMIT_U32(buf, off, OC_GGUF_MAGIC);
     EMIT_U32(buf, off, 3);
     EMIT_U64(buf, off, 0);   /* tensor_count */
-    EMIT_U64(buf, off, 4);   /* kv_count */
+    EMIT_U64(buf, off, pre ? 5 : 4);   /* kv_count */
 
     /* Helper macro to emit a string KV. */
 #define EMIT_KV_STR_KEY(buf, off, key_str) do { \
@@ -123,6 +131,15 @@ static uint8_t *build_bpe_gguf(size_t *out_len)
         for (int i = 0; i < 3; ++i) {
             EMIT(buf, off, &types[i], 4);
         }
+    }
+
+    /* KV 5 (optional): tokenizer.ggml.pre = pre (STRING) */
+    if (pre) {
+        EMIT_KV_STR_KEY(buf, off, "tokenizer.ggml.pre");
+        EMIT_U32(buf, off, OC_GGUF_MT_STRING);
+        uint64_t sl = strlen(pre);
+        EMIT_U64(buf, off, sl);
+        EMIT(buf, off, pre, sl);
     }
 
 #undef EMIT
@@ -393,6 +410,29 @@ Test(tokenizer_bpe, dispatch_by_model_key_gpt2)
     oc_tokenizer_free(&tok);
     oc_gguf_free(&gguf);
     free(buf);
+}
+
+/* The BOS default reaches the tokenizer through GGUF metadata: a llama-bpe
+ * vocabulary without add_bos_token adds BOS, other pre names do not. */
+Test(tokenizer_bpe, add_bos_default_read_from_gguf_pre)
+{
+    static const struct { const char *pre; bool bos; } cases[] = {
+        { "llama-bpe", true }, { "tekken-num3", true }, { "qwen2", false }, { NULL, false },
+    };
+    for (size_t i = 0; i < sizeof cases / sizeof cases[0]; i++) {
+        size_t len = 0;
+        uint8_t *buf = build_bpe_gguf_pre(cases[i].pre, &len);
+        OcGgufFile gguf;
+        cr_assert_eq(oc_gguf_parse(buf, len, &gguf), OC_OK);
+        OcTokenizer tok;
+        cr_assert_eq(oc_tokenizer_load_from_gguf(&gguf, &tok), OC_OK);
+        cr_assert_eq(oc_tokenizer_add_bos_default(&tok), cases[i].bos,
+                     "pre=%s: add_bos default should be %d",
+                     cases[i].pre ? cases[i].pre : "(none)", cases[i].bos);
+        oc_tokenizer_free(&tok);
+        oc_gguf_free(&gguf);
+        free(buf);
+    }
 }
 
 Test(tokenizer_bpe, dispatch_unknown_model_returns_error)

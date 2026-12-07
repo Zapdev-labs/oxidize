@@ -44,6 +44,9 @@
     do { \
         cudaError_t _e = (call); \
         if (_e != cudaSuccess) { \
+            oc_log(OC_LOG_ERROR, "cuda: %s failed at %s:%d: %s (%s)", \
+                   #call, __FILE__, __LINE__, cudaGetErrorString(_e), \
+                   cudaGetErrorName(_e)); \
             return OC_ERR_BACKEND; \
         } \
     } while (0)
@@ -247,11 +250,70 @@ __global__ void k_matvec_bf16(const uint16_t *W, size_t rows, size_t cols,
     if (lane == 0u) out[row] = sum;
 }
 
+/* IEEE half weights. upload_weight_rows() keeps F16 tensors packed exactly
+ * like BF16, so they need their own matvec; without it every F16 projection
+ * fell through to oc_cuda_mmq_matvec, which has no F16 case, and the forward
+ * failed on the first layer. */
+__global__ void k_matvec_f16(const __half *W, size_t rows, size_t cols,
+                             const float *x, float *out)
+{
+    const uint32_t lane = threadIdx.x & 31u;
+    const size_t row = (size_t)blockIdx.x * OC_CUDA_MV_WARPS + (threadIdx.x >> 5);
+    if (row >= rows) return;
+
+    const __half *wrow = W + row * cols;
+    float sum = 0.0f;
+    for (size_t c = lane; c < cols; c += 32u)
+        sum += __half2float(wrow[c]) * x[c];
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1)
+        sum += __shfl_down_sync(0xffffffffu, sum, off);
+    if (lane == 0u) out[row] = sum;
+}
+
+/* Expert-indexed 16-bit matvec for stacked MoE tensors: rows of expert
+ * expert_sel[slot], laid out like oc_cuda_mmq_matvec_expert(). MMQ has no
+ * F16/BF16 case, so without this an F16/BF16 MoE model loaded fine and then
+ * failed on the first forward. */
+template <bool BF16>
+__global__ void k_matvec_expert_16(const uint16_t *W, size_t rows, size_t cols,
+                                   const uint32_t *expert_sel, uint32_t slot,
+                                   const float *x, float *out)
+{
+    const uint32_t lane = threadIdx.x & 31u;
+    const size_t row = (size_t)blockIdx.x * OC_CUDA_MV_WARPS + (threadIdx.x >> 5);
+    if (row >= rows) return;
+
+    const uint16_t *wrow = W + ((size_t)expert_sel[slot] * rows + row) * cols;
+    float sum = 0.0f;
+    for (size_t c = lane; c < cols; c += 32u) {
+        const float w = BF16 ? oc_bf16_to_f32(wrow[c])
+                             : __half2float(__ushort_as_half(wrow[c]));
+        sum += w * x[c];
+    }
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1)
+        sum += __shfl_down_sync(0xffffffffu, sum, off);
+    if (lane == 0u) out[row] = sum;
+}
+
+/* Embedding row lookup for 16-bit tables (BF16 or F16), widened to f32. */
+__global__ void k_embed_lookup_16(const uint16_t *embeddings, uint32_t token,
+                                  size_t n_embd, int is_bf16, float *out)
+{
+    size_t i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n_embd) return;
+    const uint16_t h = embeddings[(size_t)token * n_embd + i];
+    out[i] = is_bf16 ? oc_bf16_to_f32(h)
+                     : __half2float(__ushort_as_half(h));
+}
+
 /* RoPE (split-halves NeoX-style), with YaRN when yarn_factor > 1. One block
  * per head. Frequency ladder uses rope_dim, matching oc_apply_rope_f32. */
 __global__ void k_apply_rope(float *q, size_t head_dim, size_t rope_dim,
                               int64_t pos, float theta, uint32_t n_heads,
-                              float yarn_factor, uint32_t yarn_orig_ctx)
+                              float yarn_factor, uint32_t yarn_orig_ctx,
+                              bool norm_pairs)
 {
     size_t head = blockIdx.x;
     if (head >= n_heads) return;
@@ -280,8 +342,8 @@ __global__ void k_apply_rope(float *q, size_t head_dim, size_t rope_dim,
         float angle = (float)pos * freq;
         if (yarn) {
             if (pos == 0) {
-                hq[i] *= mscale;
-                hq[half + i] *= mscale;
+                hq[norm_pairs ? 2 * i : i] *= mscale;
+                hq[norm_pairs ? 2 * i + 1 : half + i] *= mscale;
                 continue;
             }
             float theta_extrap = (float)pos * freq;
@@ -293,10 +355,13 @@ __global__ void k_apply_rope(float *q, size_t head_dim, size_t rope_dim,
         }
         float c = cosf(angle) * mscale;
         float s = sinf(angle) * mscale;
-        float x0 = hq[i];
-        float x1 = hq[half + i];
-        hq[i] = x0 * c - x1 * s;
-        hq[half + i] = x0 * s + x1 * c;
+        /* NeoX pairs (i, i + half); NORM pairs (2i, 2i + 1). */
+        const size_t i0 = norm_pairs ? 2 * i : i;
+        const size_t i1 = norm_pairs ? 2 * i + 1 : half + i;
+        float x0 = hq[i0];
+        float x1 = hq[i1];
+        hq[i0] = x0 * c - x1 * s;
+        hq[i1] = x0 * s + x1 * c;
     }
 }
 
@@ -739,8 +804,20 @@ static OcError cuda_matvec_on(const OcCudaWeight *w, const float *d_x,
             OC_CUDA_CHECK(cudaGetLastError());
             return OC_OK;
         }
-        if (!oc_cuda_mmq_matvec(w->qtype, w->data, d_x, d_out, rows, cols, stream))
+        if (w->qtype == OC_QUANT_F16) {
+            const uint32_t grid =
+                (uint32_t)((rows + OC_CUDA_MV_WARPS - 1u) / OC_CUDA_MV_WARPS);
+            k_matvec_f16<<<grid, OC_CUDA_MV_WARPS * 32u, 0, s>>>(
+                (const __half *)w->data, rows, cols, d_x, d_out);
+            OC_CUDA_CHECK(cudaGetLastError());
+            return OC_OK;
+        }
+        if (!oc_cuda_mmq_matvec(w->qtype, w->data, d_x, d_out, rows, cols, stream)) {
+            oc_log(OC_LOG_ERROR,
+                   "cuda: no device matvec for quant type %u (%zux%zu)",
+                   (unsigned)w->qtype, rows, cols);
             return OC_ERR_BACKEND;
+        }
         return OC_OK;
     }
     {
@@ -759,16 +836,6 @@ static OcError cuda_matvec(const OcCudaWeight *w, const float *d_x,
     return cuda_matvec_on(w, d_x, d_out, block, NULL);
 }
 
-static OcError cuda_wait_compute(OcCudaContext *ctx)
-{
-    for (int i = 0; i < 3; i++) {
-        if (!ctx->compute_streams[i]) continue;
-        OC_CUDA_CHECK(cudaStreamSynchronize(
-            (cudaStream_t)ctx->compute_streams[i]));
-    }
-    return OC_OK;
-}
-
 /* Expert-indexed matvec: same dispatch as cuda_matvec, but the stacked expert
  * tensor is offset on the device by the routed expert id in slot `slot`.
  * `rows` is the per-expert row count, not the stacked total. */
@@ -783,6 +850,18 @@ static OcError cuda_matvec_expert(const OcCudaWeight *w, const float *d_x,
          * large f32 upload — correct, but the packed path is the real one. */
         (void)block;
         return OC_ERR_BACKEND;
+    }
+    if (w->qtype == OC_QUANT_BF16 || w->qtype == OC_QUANT_F16) {
+        const uint32_t grid =
+            (uint32_t)((rows + OC_CUDA_MV_WARPS - 1u) / OC_CUDA_MV_WARPS);
+        if (w->qtype == OC_QUANT_BF16)
+            k_matvec_expert_16<true><<<grid, OC_CUDA_MV_WARPS * 32u>>>(
+                (const uint16_t *)w->data, rows, w->cols, d_sel, slot, d_x, d_out);
+        else
+            k_matvec_expert_16<false><<<grid, OC_CUDA_MV_WARPS * 32u>>>(
+                (const uint16_t *)w->data, rows, w->cols, d_sel, slot, d_x, d_out);
+        OC_CUDA_CHECK(cudaGetLastError());
+        return OC_OK;
     }
     if (!oc_cuda_mmq_matvec_expert(w->qtype, w->data, d_x, d_out, rows,
                                    w->cols, d_sel, slot, NULL))
@@ -876,9 +955,21 @@ static OcError cuda_moe_ffn(OcCudaContext *ctx, uint32_t l, uint32_t block)
 static OcError cuda_embed(const OcCudaWeight *w, uint32_t token,
                           float *d_out, uint32_t n_embd, uint32_t block)
 {
+    if (w->packed &&
+        (w->qtype == OC_QUANT_BF16 || w->qtype == OC_QUANT_F16)) {
+        k_embed_lookup_16<<<(n_embd + block - 1) / block, block>>>(
+            (const uint16_t *)w->data, token, n_embd,
+            w->qtype == OC_QUANT_BF16, d_out);
+        OC_CUDA_CHECK(cudaGetLastError());
+        return OC_OK;
+    }
     if (w->packed) {
-        if (!oc_cuda_mmq_get_row(w->qtype, w->data, token, d_out, w->cols, NULL))
+        if (!oc_cuda_mmq_get_row(w->qtype, w->data, token, d_out, w->cols, NULL)) {
+            oc_log(OC_LOG_ERROR,
+                   "cuda: no device embedding lookup for quant type %u",
+                   (unsigned)w->qtype);
             return OC_ERR_BACKEND;
+        }
         return OC_OK;
     }
     k_embed_lookup<<<(n_embd + block - 1) / block, block>>>(
@@ -891,8 +982,7 @@ static OcError cuda_qwen35_recurrent(OcCudaContext *ctx, uint32_t l,
                                      uint32_t block)
 {
     OcError e = cuda_matvec_on(&ctx->d_attn_qkv[l], ctx->d_normed,
-                               ctx->d_qwen35_qkv, block,
-                               ctx->compute_streams[0]);
+                       ctx->d_qwen35_qkv, block, ctx->compute_streams[0]);
     if (e != OC_OK) return e;
     e = cuda_matvec_on(&ctx->d_attn_gate[l], ctx->d_normed,
                        ctx->d_qwen35_gate, block, ctx->compute_streams[1]);
@@ -902,8 +992,6 @@ static OcError cuda_qwen35_recurrent(OcCudaContext *ctx, uint32_t l,
     if (e != OC_OK) return e;
     e = cuda_matvec_on(&ctx->d_ssm_alpha[l], ctx->d_normed,
                        ctx->d_qwen35_alpha, block, ctx->compute_streams[0]);
-    if (e != OC_OK) return e;
-    e = cuda_wait_compute(ctx);
     if (e != OC_OK) return e;
 
     uint32_t rec_i = 0;
@@ -944,16 +1032,13 @@ static OcError cuda_qwen35_full_attn(OcCudaContext *ctx, uint32_t l,
     const uint32_t n_head = ctx->n_head;
     const float eps = ctx->rms_norm_eps;
     OcError e = cuda_matvec_on(&ctx->d_attn_q[l], ctx->d_normed,
-                               ctx->d_qwen35_qkv, block,
-                               ctx->compute_streams[0]);
+                       ctx->d_qwen35_qkv, block, ctx->compute_streams[0]);
     if (e != OC_OK) return e;
     e = cuda_matvec_on(&ctx->d_attn_k[l], ctx->d_normed, ctx->d_k, block,
                        ctx->compute_streams[1]);
     if (e != OC_OK) return e;
     e = cuda_matvec_on(&ctx->d_attn_v[l], ctx->d_normed, ctx->d_v, block,
                        ctx->compute_streams[2]);
-    if (e != OC_OK) return e;
-    e = cuda_wait_compute(ctx);
     if (e != OC_OK) return e;
 
     if (!oc_cuda_qwen35_unpack_qgate(ctx->d_qwen35_qkv, ctx->d_q,
@@ -1012,6 +1097,19 @@ static OcError cuda_qwen35_full_attn(OcCudaContext *ctx, uint32_t l,
 
 /* ─── Public API ────────────────────────────────────────────────────────── */
 
+/* Report a failed device allocation with what it wanted and what was left,
+ * and clear the sticky-free error so later calls are not misattributed. */
+static void cuda_log_alloc_failure(const char *what, size_t bytes)
+{
+    (void)cudaGetLastError();
+    size_t free_b = 0, total_b = 0;
+    cudaMemGetInfo(&free_b, &total_b);
+    oc_log(OC_LOG_ERROR,
+           "cuda: out of device memory allocating %s (%.1f MB; %.1f MB free "
+           "of %.1f MB)", what, (double)bytes / 1e6, (double)free_b / 1e6,
+           (double)total_b / 1e6);
+}
+
 bool oc_cuda_available(void)
 {
     int n = 0;
@@ -1019,11 +1117,46 @@ bool oc_cuda_available(void)
     return (e == cudaSuccess && n > 0);
 }
 
+bool oc_cuda_device_query(uint32_t *device_count, char *name, size_t name_size,
+                          uint64_t *vram_total, uint64_t *vram_free,
+                          int *cc_major, int *cc_minor)
+{
+    int n = 0, dev = 0;
+    if (cudaGetDeviceCount(&n) != cudaSuccess || n <= 0) {
+        (void)cudaGetLastError();
+        return false;
+    }
+    cudaDeviceProp prop;
+    if (cudaGetDevice(&dev) != cudaSuccess ||
+        cudaGetDeviceProperties(&prop, dev) != cudaSuccess) {
+        (void)cudaGetLastError();
+        return false;
+    }
+    size_t free_b = 0, total_b = prop.totalGlobalMem;
+    if (cudaMemGetInfo(&free_b, &total_b) != cudaSuccess) {
+        (void)cudaGetLastError();
+        free_b = 0;
+        total_b = prop.totalGlobalMem;
+    }
+    if (device_count) *device_count = (uint32_t)n;
+    if (name && name_size) {
+        snprintf(name, name_size, "%s", prop.name);
+    }
+    if (vram_total) *vram_total = (uint64_t)total_b;
+    if (vram_free) *vram_free = (uint64_t)free_b;
+    if (cc_major) *cc_major = prop.major;
+    if (cc_minor) *cc_minor = prop.minor;
+    return true;
+}
+
 OcError oc_cuda_init(OcCudaContext *ctx, const OcLlamaModel *model)
 {
     if (!ctx || !model) return OC_ERR_INVALID_ARG;
     memset(ctx, 0, sizeof(*ctx));
-    if (model->exl3_overlay) return OC_ERR_BACKEND;
+    if (model->exl3_overlay) {
+        oc_log(OC_LOG_WARN, "cuda: EXL3 overlays are CPU-only");
+        return OC_ERR_BACKEND;
+    }
 
     /* K2-Horizon needs grouped norms, MoVA values and the softplus output
      * gate, none of which the device forward implements: it would run the
@@ -1043,11 +1176,60 @@ OcError oc_cuda_init(OcCudaContext *ctx, const OcLlamaModel *model)
         return OC_ERR_BACKEND;
     }
 
-    if (!oc_cuda_available()) return OC_ERR_BACKEND;
+    /* The fused per-head QK-norm + RoPE kernel only rotates NeoX halves. */
+    if (model->cfg.rope_norm_pairs) {
+        for (uint32_t l = 0; l < model->cfg.n_layer; l++) {
+            if (model->layers[l].attn_q_norm ||
+                model->layers[l].attn_k_norm) {
+                oc_log(OC_LOG_WARN, "cuda: adjacent-pair RoPE with per-head "
+                       "QK norm is CPU-only");
+                return OC_ERR_BACKEND;
+            }
+        }
+    }
 
+    {
+        int n_dev = 0, dev = 0;
+        cudaError_t ce = cudaGetDeviceCount(&n_dev);
+        if (ce != cudaSuccess || n_dev <= 0) {
+            oc_log(OC_LOG_WARN, "cuda: no usable device (%s)",
+                   ce != cudaSuccess ? cudaGetErrorString(ce)
+                                     : "device count is 0");
+            return OC_ERR_BACKEND;
+        }
+        cudaDeviceProp prop;
+        size_t free_b = 0, total_b = 0;
+        if (cudaGetDevice(&dev) == cudaSuccess &&
+            cudaGetDeviceProperties(&prop, dev) == cudaSuccess &&
+            cudaMemGetInfo(&free_b, &total_b) == cudaSuccess) {
+            oc_log(OC_LOG_INFO,
+                   "cuda: device %d/%d %s (sm_%d%d), %.0f MB free of %.0f MB",
+                   dev, n_dev, prop.name, prop.major, prop.minor,
+                   (double)free_b / 1e6, (double)total_b / 1e6);
+        }
+        /* A kernel image for this arch must exist in the fatbin (or be
+         * JIT-able from PTX). Probe once here so an arch mismatch is
+         * reported as such, instead of as a failure deep in the forward. */
+        k_scale<<<1, 1>>>(NULL, 1.0f, 0);
+        ce = cudaGetLastError();
+        if (ce != cudaSuccess) {
+            oc_log(OC_LOG_ERROR,
+                   "cuda: kernels cannot run on this device (%s); rebuild "
+                   "with `make cuda CUDA_ARCHS=native`", cudaGetErrorString(ce));
+            return OC_ERR_BACKEND;
+        }
+    }
+
+    /* Independent GEMVs (Q/K/V, FFN gate/up) fan out onto these streams. They
+     * are deliberately blocking streams: the legacy default stream orders
+     * against them in both directions, so a fan-out waits for the RMSNorm
+     * that produced its input, and the next default-stream kernel waits for
+     * all of them, with no events or host syncs. Non-blocking streams skip
+     * that barrier and raced the norm (garbage on f32-fallback quants such
+     * as Q3_K). The streams still overlap each other. */
     for (int i = 0; i < 3; i++) {
         cudaStream_t s = NULL;
-        if (cudaStreamCreateWithFlags(&s, cudaStreamNonBlocking) == cudaSuccess)
+        if (cudaStreamCreateWithFlags(&s, cudaStreamDefault) == cudaSuccess)
             ctx->compute_streams[i] = (void *)s;
     }
 
@@ -1066,6 +1248,7 @@ OcError oc_cuda_init(OcCudaContext *ctx, const OcLlamaModel *model)
     ctx->norm_scale = c->norm_scale;
     ctx->yarn_factor = c->yarn_factor;
     ctx->yarn_orig_ctx = c->yarn_orig_ctx;
+    ctx->rope_norm_pairs = c->rope_norm_pairs;
     ctx->uses_geglu = c->uses_geglu;
     ctx->num_experts = c->num_experts;
     ctx->num_experts_per_tok = c->num_experts_per_tok;
@@ -1155,6 +1338,7 @@ OcError oc_cuda_init(OcCudaContext *ctx, const OcLlamaModel *model)
 #define CUDA_INIT_ALLOC(ptr, bytes) \
     do { \
         if (cudaMalloc((void **)(ptr), (bytes)) != cudaSuccess) { \
+            cuda_log_alloc_failure(#ptr, (bytes)); \
             oc_cuda_free(ctx); \
             return OC_ERR_BACKEND; \
         } \
@@ -1222,6 +1406,23 @@ OcError oc_cuda_init(OcCudaContext *ctx, const OcLlamaModel *model)
         }
     }
     /* f16 KV cache: half the footprint of f32 for the same context. */
+    {
+        /* The KV cache is sized for the full context up front and is the
+         * allocation that usually tips a long-context model over; say how to
+         * fix it rather than only that it failed. */
+        const size_t kv_bytes = 2u * kv_total * sizeof(__half);
+        size_t free_b = 0, total_b = 0;
+        if (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess &&
+            kv_bytes > free_b) {
+            oc_log(OC_LOG_ERROR,
+                   "cuda: KV cache for n_ctx=%u needs %.1f MB but only "
+                   "%.1f MB is free; lower --ctx",
+                   (unsigned)c->n_ctx, (double)kv_bytes / 1e6,
+                   (double)free_b / 1e6);
+            oc_cuda_free(ctx);
+            return OC_ERR_OOM;
+        }
+    }
     CUDA_INIT_ALLOC(&ctx->d_kv_k, kv_total * sizeof(__half));
     CUDA_INIT_ALLOC(&ctx->d_kv_v, kv_total * sizeof(__half));
     ctx->vram_kv_bytes = 2 * kv_total * sizeof(__half);
@@ -1517,16 +1718,13 @@ OcError oc_cuda_forward(OcCudaContext *ctx, uint32_t token, uint32_t pos,
         /* Q/K/V projections. */
         {
             OcError e = cuda_matvec_on(&ctx->d_attn_q[l], ctx->d_normed,
-                                       ctx->d_q, block,
-                                       ctx->compute_streams[0]);
+                               ctx->d_q, block, ctx->compute_streams[0]);
             if (e != OC_OK) return e;
             e = cuda_matvec_on(&ctx->d_attn_k[l], ctx->d_normed, ctx->d_k,
                                block, ctx->compute_streams[1]);
             if (e != OC_OK) return e;
             e = cuda_matvec_on(&ctx->d_attn_v[l], ctx->d_normed, ctx->d_v,
                                block, ctx->compute_streams[2]);
-            if (e != OC_OK) return e;
-            e = cuda_wait_compute(ctx);
             if (e != OC_OK) return e;
         }
 
@@ -1562,7 +1760,7 @@ OcError oc_cuda_forward(OcCudaContext *ctx, uint32_t token, uint32_t pos,
         } else {
             k_apply_rope<<<n_head, block>>>(
                 ctx->d_q, hd_l, rd_l, pos, rth_l, n_head,
-                ctx->yarn_factor, ctx->yarn_orig_ctx);
+                ctx->yarn_factor, ctx->yarn_orig_ctx, ctx->rope_norm_pairs);
             OC_CUDA_CHECK(cudaGetLastError());
         }
         if (ctx->d_attn_k_norm[l] != NULL) {
@@ -1574,7 +1772,7 @@ OcError oc_cuda_forward(OcCudaContext *ctx, uint32_t token, uint32_t pos,
         } else {
             k_apply_rope<<<nkv_l, block>>>(
                 ctx->d_k, hd_l, rd_l, pos, rth_l, nkv_l,
-                ctx->yarn_factor, ctx->yarn_orig_ctx);
+                ctx->yarn_factor, ctx->yarn_orig_ctx, ctx->rope_norm_pairs);
             OC_CUDA_CHECK(cudaGetLastError());
         }
 
@@ -1659,14 +1857,12 @@ OcError oc_cuda_forward(OcCudaContext *ctx, uint32_t token, uint32_t pos,
         /* FFN: gate, up, SwiGLU, down. */
         {
             OcError e = cuda_matvec_on(&ctx->d_ffn_gate[l], ctx->d_normed,
-                                       ctx->d_ffn_gate_buf, block,
-                                       ctx->compute_streams[0]);
+                               ctx->d_ffn_gate_buf, block,
+                               ctx->compute_streams[0]);
             if (e != OC_OK) return e;
             e = cuda_matvec_on(&ctx->d_ffn_up[l], ctx->d_normed,
                                ctx->d_ffn_up_buf, block,
                                ctx->compute_streams[1]);
-            if (e != OC_OK) return e;
-            e = cuda_wait_compute(ctx);
             if (e != OC_OK) return e;
         }
         if (ctx->uses_geglu) {

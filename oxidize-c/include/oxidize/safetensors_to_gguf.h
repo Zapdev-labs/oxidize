@@ -37,6 +37,13 @@ OcError oc_safetensors_to_gguf(const OcConvertConfig *cfg);
 OcError oc_safetensors_parse_header(const char *path,
                                      char **out_json, size_t *out_len);
 
+/* Reorder the rows of a Q or K projection ([rows][cols], rows = n_head *
+ * head_dim) from HF's split-half RoPE layout to the adjacent-pair layout that
+ * GGUF "llama" files use, exactly like llama.cpp's convert_hf_to_gguf
+ * permute(): row h*hd + 2j + t takes row h*hd + t*hd/2 + j. In place.
+ * Returns OC_ERR_INVALID_ARG unless rows divides into n_head even heads. */
+OcError oc_permute_qk_rows(float *w, size_t rows, size_t cols, uint32_t n_head);
+
 /* Detect the model architecture from SafeTensors tensor names.
  * Returns a string like "llama", "qwen2", "mistral", etc. */
 const char *oc_detect_arch_from_tensors(const char *const *tensor_names,

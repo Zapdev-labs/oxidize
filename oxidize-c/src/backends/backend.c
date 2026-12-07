@@ -3,8 +3,9 @@
  *
  * Provides detection and initialization for CPU, CUDA, Vulkan, Metal, and
  * WebGPU backends. In the dependency-free C11 port, only the CPU backend
- * is available; GPU backends report unavailable (unless OC_CUDA is defined,
- * in which case the existing oc_cuda_available() is consulted).
+ * is available; GPU backends report unavailable. With OC_CUDA defined, CUDA
+ * is detected with oc_cuda_device_query(), which also fills in the device
+ * count, name, VRAM and compute capability.
  */
 #include "oxidize/backend.h"
 #include "oxidize/cuda.h"
@@ -60,9 +61,20 @@ OcError oc_backend_detect(OcBackendType type, OcBackendInfo *out)
         break;
     case OC_BACKEND_CUDA:
 #ifdef OC_CUDA
-        if (oc_cuda_available()) {
-            out->available = true;
-            out->device_count = 1;
+        {
+            uint32_t n_dev = 0;
+            uint64_t vram = 0;
+            int maj = 0, min = 0;
+            char dev_name[OC_BACKEND_MAX_NAME] = { 0 };
+            if (oc_cuda_device_query(&n_dev, dev_name, sizeof dev_name,
+                                     &vram, NULL, &maj, &min)) {
+                out->available = true;
+                out->device_count = n_dev;
+                out->vram_bytes = vram;
+                out->compute_capability_major = (uint16_t)maj;
+                out->compute_capability_minor = (uint16_t)min;
+                snprintf(out->name, sizeof out->name, "%s", dev_name);
+            }
         }
 #else
         /* Compiled without OC_CUDA — CUDA is unavailable. */
