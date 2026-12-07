@@ -365,12 +365,23 @@ four indexer tensors but never uses them. Summary of the design worked out:
 
 ## 10. Speculative decoding
 
-MTP is implemented for qwen4exp (`--mtp`, greedy only) and measured at 60%
-draft acceptance, 1.6 tokens/step - a real 1.6x on a warm cache. The economics:
+MTP is implemented for qwen4exp (`--mtp`, greedy only). Measured on
+Dark-Frost-35B Q4_K_M (same architecture), per-draft acceptance falls with
+depth while tokens/step plateaus at 2:
 
-- The CLI defaults `--draft-tokens` to **1** (`main.c:593`), so only one draft is
-  proposed per step. The help text, `args.h` and `OC_MTP_DEFAULT_DRAFT` disagree
-  (4, 0=4, 3); the qwen4exp path actually uses 1.
+| `--draft-tokens` | acceptance | tokens/step |
+|---|---:|---:|
+| 1 | 33% | 1.33 |
+| 2 | 27% | 1.50 |
+| 3 | 19% | 1.50 |
+
+`--draft-tokens` used to be silently ignored by the subcommand form (it was
+missing from `OcCliContext`), so every run drafted once; that is fixed. The
+economics:
+
+- The CLI defaults `--draft-tokens` to **1** (`main.c:603`). The help text,
+  `args.h` and `OC_MTP_DEFAULT_DRAFT` disagree (4, 0=4, 3); the qwen4exp path
+  actually uses 1 unless asked.
 - Per round: `k+1` target verify rows (one batched lm_head read), `k-1` extra
   nextn-block passes and **`k-1` extra full lm_head matvecs** (417 MB each),
   plus a catch-up pass. At k=4 that is ~1.25 GB of extra lm_head reads per step,

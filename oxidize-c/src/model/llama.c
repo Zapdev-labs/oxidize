@@ -8839,7 +8839,19 @@ static OcError q4e_mtp_step(OcLlamaSession *sess, uint32_t k, float *logits,
         ck_n = (size_t)k + 2u;
         if ((uint64_t)P + ck_n > c->n_ctx) ck_n = (size_t)(c->n_ctx - (uint64_t)P);
         const size_t w = sess->kv_rq->p.window;
-        if (w > 0 && ck_n > w) ck_n = 0;
+        if (w > 0 && ck_n > w) {
+            /* The ring aliases the rows the checkpoint would cover, so the
+             * undo cannot be exact: shrink the draft to what fits. */
+            const uint32_t maxk = w > 2 ? (uint32_t)(w - 2) : 0;
+            if (k > maxk) k = maxk;
+            ck_n = (size_t)k + 2u;
+            if (ck_n > w) {
+                oc_log(OC_LOG_ERROR,
+                       "q4e mtp: RQ window %zu is too small for speculative decode",
+                       w);
+                return OC_ERR_INVALID_ARG;
+            }
+        }
         if (ck_n > 0) {
             const size_t need = oc_kvrq_ckpt_bytes(sess->kv_rq, ck_n);
             if (need > K->rq_ckpt_cap) {
@@ -8902,6 +8914,10 @@ static OcError q4e_mtp_step(OcLlamaSession *sess, uint32_t k, float *logits,
     if (e != OC_OK) {
         sess->pos = P;
         K->have_draft = false;
+        /* Recurrent/PLE state advanced through the failed verify and the
+         * pre-verify snapshot is not kept: poison the head so a retry on
+         * this session fails loudly instead of decoding on corrupt state. */
+        K->synced_pos = -1;
         Q4E_MTP_RQ_UNDO(P, P);
         return e;
     }
@@ -8913,13 +8929,13 @@ static OcError q4e_mtp_step(OcLlamaSession *sess, uint32_t k, float *logits,
     {
         static int dbg = -1;
         if (dbg < 0) dbg = getenv("OC_MTP_DEBUG") != NULL;
-        if (dbg)
-            fprintf(stderr, "q4e mtp P=%lld t=%u d=[%u %u %u %u] "
-                    "g=[%u %u %u %u %u] acc=%u\n",
-                    (long long)P, t,
-                    d[0], k > 1 ? d[1] : 0, k > 2 ? d[2] : 0,
-                    k > 3 ? d[3] : 0,
-                    g[0], g[1], g[2], g[3], g[4], acc);
+        if (dbg) {
+            fprintf(stderr, "q4e mtp P=%lld t=%u d=[", (long long)P, t);
+            for (uint32_t i = 0; i < k; i++) fprintf(stderr, "%u ", d[i]);
+            fprintf(stderr, "] g=[");
+            for (uint32_t i = 0; i <= k; i++) fprintf(stderr, "%u ", g[i]);
+            fprintf(stderr, "] acc=%u\n", acc);
+        }
     }
 
     out_tokens[(*n_out)++] = t;
@@ -9325,7 +9341,19 @@ OcError oc_llama_mtp_step(OcLlamaSession *sess, uint32_t k, float *logits,
         ck_n = (size_t)k + 2u;
         if ((uint64_t)P + ck_n > c->n_ctx) ck_n = (size_t)(c->n_ctx - (uint64_t)P);
         const size_t w = sess->kv_rq->p.window;
-        if (w > 0 && ck_n > w) ck_n = 0;   /* tiny ring: cannot checkpoint */
+        if (w > 0 && ck_n > w) {
+            /* The ring aliases the rows the checkpoint would cover, so the
+             * undo cannot be exact: shrink the draft to what fits. */
+            const uint32_t maxk = w > 2 ? (uint32_t)(w - 2) : 0;
+            if (k > maxk) k = maxk;
+            ck_n = (size_t)k + 2u;
+            if (ck_n > w) {
+                oc_log(OC_LOG_ERROR,
+                       "q4e mtp: RQ window %zu is too small for speculative decode",
+                       w);
+                return OC_ERR_INVALID_ARG;
+            }
+        }   /* tiny ring: cannot checkpoint */
         if (ck_n > 0) {
             const size_t need = oc_kvrq_ckpt_bytes(sess->kv_rq, ck_n);
             if (need > K->rq_ckpt_cap) {

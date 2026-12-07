@@ -364,6 +364,7 @@ bool oc_cli_context_parse(int argc, char **argv, OcCliContext *ctx)
             i++;
         }
         else if (match(arg, "--mtp-model"))      { ctx->mtp_model = val; i++; }
+        else if (match(arg, "--draft-tokens"))   { ctx->draft_tokens = atoi(val); i++; }
         else if (match(arg, "--kv-compress"))    { ctx->kv_compress = val; i++; }
         else if (match(arg, "--prefill-chunk-size")) {
             parse_prefill_chunk_size(&ctx->prefill_chunk_size, val);

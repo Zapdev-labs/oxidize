@@ -879,6 +879,7 @@ int main(int argc, char **argv)
             args.prerouter_prefetch = ctx.prerouter_prefetch;
             args.mtp = ctx.mtp;
             args.mtp_model = ctx.mtp_model;
+            args.draft_tokens = ctx.draft_tokens;
             args.chat = ctx.chat;
             args.gpu = ctx.gpu;
             if (args.verbose) oc_log_set_level(OC_LOG_DEBUG);
