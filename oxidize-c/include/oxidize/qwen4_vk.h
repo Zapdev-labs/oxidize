@@ -27,9 +27,6 @@ OcError oc_q4_vk_attach(struct OcLlamaSession *s);
 /* y = lm_head * x on the GPU. OC_ERR_BACKEND when g is NULL or a submit fails. */
 OcError oc_q4_vk_lm_head(OcQ4Gpu *g, const float *x, float *y);
 
-/* Debug: copy the shader's per-lane partial tail (lane 0..n-1 of one row). */
-OcError oc_q4_vk_tail(OcQ4Gpu *g, float *dst, uint32_t n);
-
 void oc_q4_vk_free(OcQ4Gpu *g);
 
 #ifdef __cplusplus

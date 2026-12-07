@@ -119,13 +119,6 @@ OcError oc_q4_vk_lm_head(OcQ4Gpu *g, const float *x, float *y)
     return e;
 }
 
-OcError oc_q4_vk_tail(OcQ4Gpu *g, float *dst, uint32_t n)
-{
-    if (g == NULL || dst == NULL || n > 128u) return OC_ERR_INVALID_ARG;
-    memcpy(dst, (const float *)g->y.map + g->rows, n * sizeof(float));
-    return OC_OK;
-}
-
 void oc_q4_vk_free(OcQ4Gpu *g)
 {
     if (g == NULL) return;
@@ -150,12 +143,6 @@ OcError oc_q4_vk_attach(OcLlamaSession *s)
 OcError oc_q4_vk_lm_head(OcQ4Gpu *g, const float *x, float *y)
 {
     (void)g; (void)x; (void)y;
-    return OC_ERR_BACKEND;
-}
-
-OcError oc_q4_vk_tail(OcQ4Gpu *g, float *dst, uint32_t n)
-{
-    (void)g; (void)dst; (void)n;
     return OC_ERR_BACKEND;
 }
 
