@@ -122,10 +122,46 @@ Test(disc, get_alive_peers)
     oc_discovery_init(&state, 1, NULL, 0);
     oc_discovery_receive_peer(&state, 2, "ip2", 80, 0);
     oc_discovery_add_seed(&state, 3, "ip3", 80); /* not alive */
-    const OcPeerInfo *peers;
+    OcPeerInfo peers[OC_DISCOVERY_MAX_PEERS];
     uint32_t count;
-    cr_assert_eq(oc_discovery_get_alive_peers(&state, &peers, &count), OC_OK);
+    cr_assert_eq(oc_discovery_get_alive_peers(&state, peers,
+                                              OC_DISCOVERY_MAX_PEERS, &count),
+                 OC_OK);
     cr_assert_eq(count, 1);
+    oc_discovery_free(&state);
+}
+
+Test(disc, get_alive_peers_skips_dead_peers)
+{
+    OcDiscoveryState state;
+    oc_discovery_init(&state, 1, NULL, 0);
+    oc_discovery_add_seed(&state, 3, "ip3", 80);      /* never heard from */
+    oc_discovery_receive_peer(&state, 2, "ip2", 80, 0);
+    oc_discovery_add_seed(&state, 4, "ip4", 80);      /* never heard from */
+    oc_discovery_receive_peer(&state, 5, "ip5", 80, 0);
+    OcPeerInfo peers[OC_DISCOVERY_MAX_PEERS];
+    uint32_t count = 0;
+    cr_assert_eq(oc_discovery_get_alive_peers(&state, peers,
+                                              OC_DISCOVERY_MAX_PEERS, &count),
+                 OC_OK);
+    cr_assert_eq(count, 2);
+    cr_assert_eq(peers[0].id, 2);
+    cr_assert_eq(peers[1].id, 5);
+    cr_assert(peers[0].alive && peers[1].alive);
+    oc_discovery_free(&state);
+}
+
+Test(disc, get_alive_peers_stops_at_cap)
+{
+    OcDiscoveryState state;
+    oc_discovery_init(&state, 1, NULL, 0);
+    oc_discovery_receive_peer(&state, 2, "ip2", 80, 0);
+    oc_discovery_receive_peer(&state, 3, "ip3", 80, 0);
+    OcPeerInfo peers[1];
+    uint32_t count = 0;
+    cr_assert_eq(oc_discovery_get_alive_peers(&state, peers, 1, &count), OC_OK);
+    cr_assert_eq(count, 1);
+    cr_assert_eq(peers[0].id, 2);
     oc_discovery_free(&state);
 }
 

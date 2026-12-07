@@ -22,7 +22,6 @@
 OcError oc_quantize_parse_type(const char *str, OcGgufQuantizationType *out)
 {
     if (!str || !out) return OC_ERR_INVALID_ARG;
-    /* Use the existing name table from quant.h. We match by name. */
     for (uint32_t i = 0; i < (uint32_t)OC_QUANT__COUNT; i++) {
         const char *name = oc_quant_type_name((OcGgufQuantizationType)i);
         if (name && strcmp(name, str) == 0) {
@@ -144,7 +143,7 @@ static void write_metadata_value(FILE *f, const OcGgufMetadataValue *v)
 
 static void discard_output(FILE *out, const char *path)
 {
-    if (out) fclose(out);
+    fclose(out);
     remove(path);
 }
 

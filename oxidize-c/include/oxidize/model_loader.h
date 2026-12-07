@@ -23,8 +23,6 @@ extern "C" {
 #define OC_LOADER_MAX_NAME 256
 #define OC_LOADER_MAX_ARCH 64
 
-/* Uses OcModelArchitecture from model.h */
-
 typedef struct OcLoadedTensor {
     char name[OC_LOADER_MAX_NAME];
     uint32_t n_dims;
@@ -74,7 +72,6 @@ OcError oc_model_loader_get_tensor_data(const OcModelLoader *loader,
 OcError oc_model_loader_list_tensors(const OcModelLoader *loader,
                                     const OcLoadedTensor **out_array,
                                     size_t *out_count);
-/* Uses oc_model_arch_name and oc_model_arch_parse from model.h */
 uint64_t oc_model_loader_param_count(const OcModelLoader *loader);
 void oc_model_loader_free(OcModelLoader *loader);
 

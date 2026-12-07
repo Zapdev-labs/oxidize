@@ -23,7 +23,7 @@ typedef enum {
 
 #define OC_KV_SCHEME_DEFAULT OC_KV_SCHEME_ROTOR
 
-/* Interleaved (2i, 2i+1) matches Helix polar pairs and the C++ PR.
+/* Interleaved (2i, 2i+1) matches Helix polar pairs.
  * Split-halves (i, i+half) matches oc_apply_rope_f32 / Qwen-family GGUFs. */
 typedef enum {
     OC_KV_ROPE_INTERLEAVED  = 0,

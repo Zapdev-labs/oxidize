@@ -19,7 +19,9 @@
 #include "oxidize/sampling.h"
 
 #include <math.h>
+#include <stdbool.h>
 #include <stdint.h>
+#include <stdlib.h>
 #include <string.h>
 
 Test(sampling, greedy_returns_argmax)
@@ -324,4 +326,134 @@ Test(sampling, mirostat_v2_degenerate_logits_falls_back_to_argmax)
     cr_assert(t < 4u, "mirostat v2 degenerate-logits token out of range");
     cr_assert(mu >= 0.0f && mu <= 2.0f * cfg.tau + 1e-5f,
               "mu out of range after degenerate-logits step (mu=%f)", mu);
+}
+
+/* Seeds spread across the xorshift state so the first uniform draw covers
+ * [0, 1); small consecutive seeds all draw values near zero. */
+static uint64_t spread_seed(uint64_t s)
+{
+    return (s + 1) * 0x9E3779B97F4A7C15ULL;
+}
+
+Test(sampling, typical_p_keeps_tokens_by_their_own_mass)
+{
+    /* p ~ {0.644, 0.087, 0.032, 0.237}, entropy ~ 1.37 bits. Ordered by
+     * |surprise - entropy| the tokens are 3, 0, 1, 2, and the mass of 3 then
+     * 0 (0.237 + 0.644) first reaches typical_p = 0.6, so only {0, 3}
+     * may be sampled. */
+    float logits[] = {3.0f, 1.0f, 0.0f, 2.0f};
+    OcSamplerConfig cfg = OC_SAMPLER_DEFAULT;
+    cfg.type = OC_SAMPLER_TYPICAL_P;
+    cfg.typical_p = 0.6f;
+    bool seen[4] = {false};
+    for (uint64_t s = 0; s < 256; s++) {
+        cfg.seed = spread_seed(s);
+        uint32_t t = oc_sample(logits, 4, &cfg, NULL, 0);
+        cr_assert(t == 0u || t == 3u, "typical_p sampled token %u", t);
+        seen[t] = true;
+    }
+    cr_assert(seen[0] && seen[3], "both typical tokens must be sampled");
+}
+
+Test(sampling, tail_free_keeps_tokens_before_curvature_cutoff)
+{
+    /* Sorted p ~ {0.634, 0.233, 0.086, 0.032, 0.012, 0.004} for tokens
+     * 1, 3, 4, 2, 0, 5. Normalized |second differences| are ~{0.644,
+     * 0.237, 0.087, 0.032}; their running sum reaches z = 0.75 at the
+     * second term, so the first three sorted tokens {1, 3, 4} are kept. */
+    float logits[] = {0.0f, 4.0f, 1.0f, 3.0f, 2.0f, -1.0f};
+    OcSamplerConfig cfg = OC_SAMPLER_DEFAULT;
+    cfg.type = OC_SAMPLER_TAIL_FREE;
+    cfg.tail_free_z = 0.75f;
+    bool seen[6] = {false};
+    for (uint64_t s = 0; s < 256; s++) {
+        cfg.seed = spread_seed(s);
+        uint32_t t = oc_sample(logits, 6, &cfg, NULL, 0);
+        cr_assert(t == 1u || t == 3u || t == 4u,
+                  "tail-free sampled token %u", t);
+        seen[t] = true;
+    }
+    cr_assert(seen[1] && seen[3] && seen[4],
+              "every kept tail-free token must be sampled");
+}
+
+#define LARGE_VOCAB (1u << 17)
+
+static float *large_vocab_logits(void)
+{
+    float *logits = malloc(LARGE_VOCAB * sizeof(float));
+    cr_assert_not_null(logits);
+    for (size_t i = 0; i < LARGE_VOCAB; i++)
+        logits[i] = 4.0f * sinf((float)i);
+    return logits;
+}
+
+/* A quadratic sort over a 128k vocabulary takes minutes; n log n takes
+ * milliseconds. */
+Test(sampling, typical_p_large_vocab_is_not_quadratic, .timeout = 10)
+{
+    float *logits = large_vocab_logits();
+    OcSamplerConfig cfg = OC_SAMPLER_DEFAULT;
+    cfg.type = OC_SAMPLER_TYPICAL_P;
+    cfg.typical_p = 0.9f;
+    cfg.seed = 7;
+    cr_assert_lt(oc_sample(logits, LARGE_VOCAB, &cfg, NULL, 0), LARGE_VOCAB);
+    free(logits);
+}
+
+Test(sampling, tail_free_large_vocab_is_not_quadratic, .timeout = 10)
+{
+    float *logits = large_vocab_logits();
+    OcSamplerConfig cfg = OC_SAMPLER_DEFAULT;
+    cfg.type = OC_SAMPLER_TAIL_FREE;
+    cfg.tail_free_z = 0.9f;
+    cfg.seed = 7;
+    cr_assert_lt(oc_sample(logits, LARGE_VOCAB, &cfg, NULL, 0), LARGE_VOCAB);
+    free(logits);
+}
+
+/* top_k at or past the vocabulary keeps every token; ranking them must not
+ * cost a quadratic selection sort. */
+Test(sampling, top_k_full_vocab_is_not_quadratic, .timeout = 10)
+{
+    float *logits = large_vocab_logits();
+    OcSamplerConfig cfg = OC_SAMPLER_DEFAULT;
+    cfg.type = OC_SAMPLER_TOP_K;
+    cfg.seed = 7;
+    const uint32_t ks[] = { 0u, LARGE_VOCAB, LARGE_VOCAB + 1u, LARGE_VOCAB - 1u };
+    for (size_t i = 0; i < sizeof(ks) / sizeof(ks[0]); i++) {
+        cfg.top_k = ks[i];
+        cr_assert_lt(oc_sample(logits, LARGE_VOCAB, &cfg, NULL, 0), LARGE_VOCAB);
+    }
+    free(logits);
+}
+
+/* Only eight tokens carry probability (the rest underflow to exactly zero),
+ * so every top_k that keeps those eight must sample the same token per seed
+ * as top_k = 8. */
+Test(sampling, top_k_wide_matches_top_k_over_live_tokens)
+{
+    enum { N = 4096, LIVE = 8 };
+    float *logits = malloc(N * sizeof(float));
+    cr_assert_not_null(logits);
+    for (size_t i = 0; i < N; i++)
+        logits[i] = -200.0f - (float)i * 1e-3f;
+    for (size_t j = 0; j < LIVE; j++)
+        logits[(j * 509u + 17u) % N] = (float)j * 0.37f;
+
+    OcSamplerConfig cfg = OC_SAMPLER_DEFAULT;
+    cfg.type = OC_SAMPLER_TOP_K;
+    const uint32_t ks[] = { 0u, 100u, N - 1u, N, N + 7u };
+    for (uint64_t seed = 1; seed <= 200; seed++) {
+        cfg.seed = seed;
+        cfg.top_k = LIVE;
+        uint32_t want = oc_sample(logits, N, &cfg, NULL, 0);
+        for (size_t i = 0; i < sizeof(ks) / sizeof(ks[0]); i++) {
+            cfg.top_k = ks[i];
+            uint32_t got = oc_sample(logits, N, &cfg, NULL, 0);
+            cr_assert_eq(got, want, "seed %llu top_k %u: got %u, want %u",
+                         (unsigned long long)seed, ks[i], got, want);
+        }
+    }
+    free(logits);
 }

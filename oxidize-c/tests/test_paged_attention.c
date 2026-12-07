@@ -505,7 +505,7 @@ Test(paged, attention_kernel_basic)
     float out[2] = {0.0f, 0.0f};
 
     /* Attend to 2 past tokens (slot 0 and 1 in block 0). */
-    oc_paged_attention_head(kv, block_table, 2, q, 0, 1, 2, 4, 2, out);
+    oc_paged_attention_head(kv, block_table, 2, n_blocks, q, 0, 1, 2, 4, 2, out);
 
     /* Q·K[0] = 1*1 + 0*0 = 1 → exp(1/sqrt(2))
      * Q·K[1] = 1*0 + 0*1 = 0 → exp(0/sqrt(2))
@@ -514,4 +514,27 @@ Test(paged, attention_kernel_basic)
      * out = 0.669 * [10, 0] + 0.331 * [0, 20] = [6.69, 6.62] */
     cr_assert_float_eq(out[0], 10.0f * 0.669f, 0.1f, "out[0] approx 6.69");
     cr_assert_float_eq(out[1], 20.0f * 0.331f, 0.1f, "out[1] approx 6.62");
+}
+
+Test(paged, attention_kernel_v_region_follows_whole_pool)
+{
+    /* The sequence uses only physical block 2 of a 4-block pool. The K
+     * region spans all 4 pool blocks, so V starts at 4 * block_stride. */
+    enum { BS = 2, NKV = 1, HD = 2, POOL = 4 };
+    const size_t block_stride = BS * NKV * HD;
+    const size_t v_base = POOL * block_stride;
+    float kv[2 * POOL * BS * NKV * HD];
+    memset(kv, 0, sizeof(kv));
+    kv[2 * block_stride + 0] = 1.0f;          /* K block 2 slot 0 = [1, 0] */
+    kv[v_base + 2 * block_stride + 0] = 7.0f; /* V block 2 slot 0 = [7, 9] */
+    kv[v_base + 2 * block_stride + 1] = 9.0f;
+
+    OcBlockId block_table[] = {2};
+    float q[HD] = {1.0f, 0.0f};
+    float out[HD] = {0.0f, 0.0f};
+    oc_paged_attention_head(kv, block_table, 1, POOL, q, 0, NKV, HD, BS, 1, out);
+
+    /* One past token: its softmax weight is 1, so out is exactly its V. */
+    cr_assert_float_eq(out[0], 7.0f, 1e-6f);
+    cr_assert_float_eq(out[1], 9.0f, 1e-6f);
 }

@@ -5,10 +5,9 @@
  * to C11. The autotune subsystem is a PURE PLANNER: every decision is
  * captured in the returned OcTuningPlan with a human-readable rationale
  * (mirrors the Rust `plan()` pure-function contract from AGENTS.md). The
- * plan is then applied to a forward context by the autotune-plan-apply
- * feature (thread/NUMA/KV-cache policy).
+ * oc_autotune_apply*() functions then apply the plan (thread/NUMA/KV-cache
+ * policy).
  *
- * Scope of the `autotune-detect-fingerprint` feature:
  *   - oc_autotune_detect_cpu(): /proc + getauxval-based CPU + NUMA + RAM.
  *   - oc_autotune_fingerprint_gguf(): model size, layer/embd/head counts,
  *     dominant quant type, total parameter estimate.
@@ -71,9 +70,8 @@ typedef struct OcModelFingerprint {
 
 /* ─── Tuning plan ────────────────────────────────────────────────────────
  *
- * Mirrors Rust TuningPlan: every field has a rationale string. The plan is
- * APPLIED by autotune-plan-apply (next feature); this struct is the pure
- * output of oc_autotune_plan().
+ * Mirrors Rust TuningPlan: every field has a rationale string. This struct
+ * is the pure output of oc_autotune_plan().
  */
 typedef enum {
     OC_NUMA_NONE      = 0,
@@ -146,14 +144,15 @@ OcError oc_autotune_fingerprint_gguf(const OcGgufMmappedFile *m,
  * the rationale strings. Mirrors Rust autotune/rules.rs::plan().
  *
  * Heuristics (from AGENTS.md learned facts, dual-socket Cascade Lake):
- *   - threads: min(logical_cores, 16) for dense <=192 GB; 48 for >192 GB.
+ *   - threads: physical cores; physical cores per node under NUMA SINGLE.
  *   - NUMA: SINGLE for <=192 GB; INTERLEAVE for >192 GB on dual-socket.
- *   - hugepages/mlock: only if available_ram >= model_size * 2.
+ *   - hugepages: only if available_ram >= model_size * 2; mlock needs
+ *     30% headroom.
  *   - SIMD: use the detected level; SIMD dequant on for AVX2+. */
 OcTuningPlan oc_autotune_plan(const OcCpuInfo *cpu,
                               const OcModelFingerprint *model);
 
-/* ─── Apply (autotune-plan-apply feature) ────────────────────────────────
+/* ─── Apply ──────────────────────────────────────────────────────────────
  *
  * Apply a plan to a loaded mmap'd GGUF: applies MADV_HUGEPAGE (if
  * plan->use_hugepages) and mlock (if plan->mlock_weights) to every shard.
@@ -161,9 +160,8 @@ OcTuningPlan oc_autotune_plan(const OcCpuInfo *cpu,
  * numa_set_bind) and are exposed via the plan fields rather than applied
  * here, because they must be set per-thread by the caller's worker pool.
  *
- * Returns OC_OK if at least one of (hugepages, mlock) succeeded, OC_OK if
- * neither was requested, or OC_ERR_IO if a requested policy failed on all
- * shards. Best-effort: partial failures are logged but do not abort. */
+ * Returns OC_OK, or OC_ERR_INVALID_ARG on NULL args. Best-effort: a failed
+ * hugepage advise or mlock is logged but does not fail the call. */
 OcError oc_autotune_apply(const OcTuningPlan *plan, OcGgufMmappedFile *m);
 
 /* Apply thread count, NUMA bind/interleave, and parallel weight prefault.

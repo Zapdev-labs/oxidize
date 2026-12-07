@@ -191,6 +191,36 @@ Test(lora_plan, missing_pair_for_b)
     cr_assert_eq(e, OC_LORA_PLAN_MISSING_PAIR_FOR_B);
 }
 
+/* LeakSanitizer flags these if the strings copied for the already-matched
+ * attn_q pair outlive the failed plan. */
+Test(lora_plan, missing_pair_for_a_after_match_frees_targets)
+{
+    const char *base[] = {"blk.0.attn_q.weight"};
+    const char *adapter[] = {
+        "blk.0.attn_q.weight.lora_a.weight",
+        "blk.0.attn_q.weight.lora_b.weight",
+        "blk.0.attn_v.weight.lora_a.weight",
+    };
+
+    OcLoraPlan plan;
+    OcLoraPlanError e = oc_lora_plan_application(base, 1, adapter, 3, 0, &plan);
+    cr_assert_eq(e, OC_LORA_PLAN_MISSING_PAIR_FOR_A);
+}
+
+Test(lora_plan, missing_pair_for_b_after_match_frees_targets)
+{
+    const char *base[] = {"blk.0.attn_q.weight"};
+    const char *adapter[] = {
+        "blk.0.attn_q.weight.lora_a.weight",
+        "blk.0.attn_q.weight.lora_b.weight",
+        "blk.0.attn_v.weight.lora_b.weight",
+    };
+
+    OcLoraPlan plan;
+    OcLoraPlanError e = oc_lora_plan_application(base, 1, adapter, 3, 0, &plan);
+    cr_assert_eq(e, OC_LORA_PLAN_MISSING_PAIR_FOR_B);
+}
+
 Test(lora_plan, duplicate_pair)
 {
     const char *base[] = {"blk.0.attn_q.weight"};

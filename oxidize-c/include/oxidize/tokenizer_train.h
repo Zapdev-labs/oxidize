@@ -16,8 +16,7 @@
  *   6. Repeat until: no pair has count >= min_frequency, or max_merges
  *      reached, or max_vocab_size reached.
  *
- * This is a straightforward C implementation; it is NOT a port of a
- * specific Rust module (oxidize-core does not currently include a BPE
+ * This is NOT a port of a specific Rust module (oxidize-core has no BPE
  * trainer — only loaders/encoders). The API mirrors the Config + Error +
  * Struct trinity convention used across the oxidize-c codebase.
  *

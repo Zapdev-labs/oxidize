@@ -137,7 +137,9 @@ void oc_prefix_cache_clear(OcPrefixCache *c)
         free(c->entries[i].kv_data);
         free(c->entries[i].tokens);
     }
+    size_t max_tokens = c->max_tokens;
     memset(c, 0, sizeof(*c));
+    c->max_tokens = max_tokens;
 }
 
 void oc_prefix_cache_stats(const OcPrefixCache *c, OcPrefixCacheStats *out)

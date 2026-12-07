@@ -55,7 +55,6 @@ static void seq_free(OcSeqInfo *s, OcKvPageManager *page_mgr)
 
 static OcSeqInfo *seq_new(const OcSeqRequest *req, uint64_t tick)
 {
-    if (!req) return NULL;
     OcSeqInfo *s = malloc(sizeof(*s));
     if (!s) return NULL;
     memset(s, 0, sizeof(*s));
@@ -210,7 +209,6 @@ OcError oc_seq_sched_schedule(OcSeqScheduler *s, OcSeqBatch *out_batch)
 
         /* Check capacity: can we fit the prompt? */
         if (!oc_seq_sched_can_fit(s, seq->request.n_prompt)) {
-            /* Under memory pressure: swap out running sequences if possible. */
             continue;
         }
 
@@ -293,20 +291,23 @@ OcError oc_seq_sched_append_token(OcSeqScheduler *s, uint64_t seq_id,
         seq->state = OC_SEQ_STATE_RUNNING;
         s->n_waiting--;
         s->n_running++;
+        s->total_tokens += seq->last_pos;
     }
-    /* SWAPPED sequences can also receive tokens (they stay SWAPPED). */
+    /* SWAPPED sequences can also receive tokens (they stay SWAPPED); their
+     * tokens are counted again when they are restored. */
     seq->n_generated++;
     seq->last_pos++;
-    s->total_tokens++;
-    /* Allocate a new page if we've crossed a page boundary. */
-    if (s->page_mgr) {
+    if (seq->state == OC_SEQ_STATE_RUNNING) s->total_tokens++;
+    /* Allocate a new page if we've crossed a page boundary. A SWAPPED
+     * sequence holds no pages; restore allocates all of them. */
+    if (s->page_mgr && seq->state == OC_SEQ_STATE_RUNNING) {
         uint32_t page_size = s->page_mgr->config.page_size;
-        if (seq->last_pos % page_size == 0) {
-            /* Need a new page for the next token. */
+        uint32_t pos = (uint32_t)seq->last_pos - 1;
+        if (pos % page_size == 0) {
             if (seq->n_pages < OC_SEQ_SCHED_MAX_PAGES_PER_SEQ) {
                 uint32_t pid = 0;
                 if (oc_kv_page_alloc(s->page_mgr, seq->request.id,
-                                      (uint32_t)seq->last_pos, &pid) == OC_OK) {
+                                      pos, &pid) == OC_OK) {
                     seq->page_ids[seq->n_pages++] = pid;
                 }
             }
@@ -315,10 +316,7 @@ OcError oc_seq_sched_append_token(OcSeqScheduler *s, uint64_t seq_id,
     /* Auto-finish when max_tokens reached. */
     if (seq->request.max_tokens > 0 &&
         seq->n_generated >= seq->request.max_tokens) {
-        seq->state = OC_SEQ_STATE_FINISHED;
-        s->n_running--;
-        s->total_tokens -= seq->last_pos;
-        free_seq_pages(s, seq);
+        return oc_seq_sched_finish(s, seq_id);
     }
     return OC_OK;
 }

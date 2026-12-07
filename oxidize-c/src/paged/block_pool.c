@@ -27,7 +27,6 @@ OcError oc_blkpool_init(OcBlkPool *pool, uint32_t n_blocks, size_t block_size)
     }
     memset(pool->slab, 0, (size_t)n_blocks * block_size);
 
-    /* Per-block pointer array. */
     pool->blocks = malloc((size_t)n_blocks * sizeof(*pool->blocks));
     if (!pool->blocks) {
         free(pool->slab);
@@ -51,7 +50,6 @@ OcError oc_blkpool_init(OcBlkPool *pool, uint32_t n_blocks, size_t block_size)
         pool->free_list[i] = n_blocks - 1 - i;
     }
 
-    /* Allocated flags. */
     pool->allocated = calloc(n_blocks, sizeof(*pool->allocated));
     if (!pool->allocated) {
         free(pool->free_list);

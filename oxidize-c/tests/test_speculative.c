@@ -7,10 +7,13 @@
  */
 #include <criterion/criterion.h>
 
+#include "oxidize/gguf_writer.h"
 #include "oxidize/speculative.h"
 
 #include <math.h>
 #include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 /* ─── Verification kernel: greedy ──────────────────────────────────────────
@@ -210,4 +213,68 @@ Test(speculative, generate_propagates_prefill_failure)
         &draft, &draft_sess, &prompt, 1, &cfg, &output, &output_len, 1, NULL),
         OC_ERR_INVALID_ARG);
     cr_assert_eq(output_len, 0);
+}
+
+/* ─── Draft loader ─────────────────────────────────────────────────────── */
+
+#define TINY_EMBD  8u
+#define TINY_FF    16u
+#define TINY_VOCAB 5u
+
+static void add_tiny_tensor(OcGgufWriter *w, const char *name,
+                            uint64_t d0, uint64_t d1)
+{
+    uint64_t dims[2] = { d0, d1 };
+    size_t n = (size_t)d0 * (size_t)(d1 > 0 ? d1 : 1);
+    float *buf = calloc(n, sizeof(float));
+    cr_assert_not_null(buf);
+    for (size_t i = 0; i < n; i++) buf[i] = (float)((i % 5) + 1) * 0.1f;
+    cr_assert_eq(oc_gguf_writer_add_tensor(w, name, d1 > 0 ? 2u : 1u, dims,
+                                           0 /* F32 */, buf,
+                                           (uint64_t)(n * sizeof(float))),
+                 OC_OK, "add_tensor(%s)", name);
+    free(buf);
+}
+
+/* One-layer llama with tied embeddings. */
+static void build_tiny_llama_gguf(const char *path)
+{
+    OcGgufWriter w;
+    cr_assert_eq(oc_gguf_writer_init(path, "llama", &w), OC_OK);
+    oc_gguf_writer_add_uint32(&w, "llama.block_count", 1);
+    oc_gguf_writer_add_uint32(&w, "llama.embedding_length", TINY_EMBD);
+    oc_gguf_writer_add_uint32(&w, "llama.feed_forward_length", TINY_FF);
+    oc_gguf_writer_add_uint32(&w, "llama.attention.head_count", 2);
+    oc_gguf_writer_add_uint32(&w, "llama.attention.head_count_kv", 2);
+    oc_gguf_writer_add_uint32(&w, "llama.context_length", 16);
+    add_tiny_tensor(&w, "token_embd.weight", TINY_EMBD, TINY_VOCAB);
+    add_tiny_tensor(&w, "output_norm.weight", TINY_EMBD, 0);
+    add_tiny_tensor(&w, "blk.0.attn_norm.weight", TINY_EMBD, 0);
+    add_tiny_tensor(&w, "blk.0.attn_q.weight", TINY_EMBD, TINY_EMBD);
+    add_tiny_tensor(&w, "blk.0.attn_k.weight", TINY_EMBD, TINY_EMBD);
+    add_tiny_tensor(&w, "blk.0.attn_v.weight", TINY_EMBD, TINY_EMBD);
+    add_tiny_tensor(&w, "blk.0.attn_output.weight", TINY_EMBD, TINY_EMBD);
+    add_tiny_tensor(&w, "blk.0.ffn_norm.weight", TINY_EMBD, 0);
+    add_tiny_tensor(&w, "blk.0.ffn_gate.weight", TINY_EMBD, TINY_FF);
+    add_tiny_tensor(&w, "blk.0.ffn_up.weight", TINY_EMBD, TINY_FF);
+    add_tiny_tensor(&w, "blk.0.ffn_down.weight", TINY_FF, TINY_EMBD);
+    cr_assert_eq(oc_gguf_writer_finalize(&w), OC_OK);
+    oc_gguf_writer_free(&w);
+}
+
+Test(speculative, load_draft_returns_usable_session)
+{
+    const char *path = "/tmp/oxidize-c-spec-load-draft.gguf";
+    build_tiny_llama_gguf(path);
+    OcLlamaModel *model = NULL;
+    OcLlamaSession *sess = NULL;
+    cr_assert_eq(oc_speculative_load_draft(path, &model, &sess), OC_OK);
+    cr_assert_eq(sess->model, model, "session must be bound to the draft model");
+    float logits[TINY_VOCAB];
+    cr_assert_eq(oc_llama_forward(sess, 1, logits), OC_OK);
+    oc_llama_session_free(sess);
+    free(sess);
+    oc_llama_free(model);
+    free(model);
+    remove(path);
 }

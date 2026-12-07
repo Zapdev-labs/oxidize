@@ -112,9 +112,8 @@ uint32_t oc_video_config_n_tokens(const OcVideoConfig *cfg)
         return 0u;
     }
     uint32_t n = cfg->target_frames;
-    /* ATTENTION and LSTM pools collapse the frame axis into a learned
-     * token stream; cap by max_video_tokens. The other pools emit one
-     * token per sampled frame (still capped). */
+    /* One token per sampled frame, for every pool, capped by
+     * max_video_tokens. */
     if (n > cfg->max_video_tokens) {
         n = cfg->max_video_tokens;
     }

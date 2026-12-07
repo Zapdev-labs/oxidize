@@ -9,13 +9,25 @@
  * main.c's run_generation is exercised end-to-end by running the built
  * `oxidize-c` binary with --help / --version / --prompt (smoke, manual).
  */
+#define _POSIX_C_SOURCE 200809L
 #include <criterion/criterion.h>
+#include <criterion/redirect.h>
 
 #include "../src/cli/args.h"
+#include "inkling_fixture.h"
 #include "oxidize/cli_commands.h"
+#include "oxidize/hf_hub.h"
+#include "oxidize/inkling.h"
 
+#include <arpa/inet.h>
+#include <netinet/in.h>
 #include <stddef.h>
+#include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
+#include <sys/socket.h>
+#include <sys/wait.h>
+#include <unistd.h>
 
 Test(cli, exl3_overlay_flags_and_mode_guards)
 {
@@ -455,4 +467,190 @@ Test(cli, rejects_malformed_rq_counts)
     OcCliContext ctx;
     cr_assert(oc_cli_context_parse(4, sinks, &ctx));
     cr_assert(oc_cli_parse_failed());
+}
+
+static bool redirected_stderr_contains(const char *needle)
+{
+    fflush(stderr);
+    FILE *f = cr_get_redirected_stderr();
+    static char buf[16384];
+    size_t n = 0, r;
+    while (n + 1 < sizeof buf && (r = fread(buf + n, 1, sizeof buf - 1 - n, f)) > 0) n += r;
+    buf[n] = '\0';
+    return strstr(buf, needle) != NULL;
+}
+
+/* A --prompt-file that cannot be sized (a pipe: fseek/ftell fail) is
+ * reported and refused, not read into a buffer sized from ftell's -1. */
+Test(cli, inkling_prompt_file_rejects_unseekable_input,
+     .init = cr_redirect_stderr, .timeout = 120)
+{
+    const char *dir = fx_build();
+    cr_assert_not_null(dir);
+    char gguf[512];
+    snprintf(gguf, sizeof gguf, "%s/model.gguf", dir);
+    OcInklingConvertOptions o = { .hf_dir = dir, .out_path = gguf };
+    cr_assert_eq(oc_inkling_convert(&o), OC_OK);
+
+    int fds[2];
+    cr_assert_eq(pipe(fds), 0);
+    cr_assert_eq(write(fds[1], "hi", 2), 2);
+    close(fds[1]);
+    char prompt_path[64];
+    snprintf(prompt_path, sizeof prompt_path, "/dev/fd/%d", fds[0]);
+
+    char *argv[] = {"oxidize-c", "inkling", "--model", gguf,
+                    "--prompt-file", prompt_path, "--n-predict", "1"};
+    OcCliContext ctx;
+    cr_assert(oc_cli_context_parse(8, argv, &ctx));
+    cr_assert_not(oc_cli_parse_failed());
+    cr_assert_eq(oc_cli_run_inkling(&ctx), OC_ERR_IO);
+    close(fds[0]);
+    fx_cleanup(dir);
+    char want[128];
+    snprintf(want, sizeof want, "error: cannot read %s\n", prompt_path);
+    cr_assert(redirected_stderr_contains(want), "missing diagnostic: %s", want);
+}
+
+/* ─── download ───────────────────────────────────────────────────────── */
+
+typedef struct {
+    const char *request_prefix; /* e.g. "GET /path " */
+    const char *response;
+} HfExchange;
+
+/* Fork a 127.0.0.1 server that answers `n` connections in order. A request
+ * that does not start with the expected prefix gets a 404 and makes the
+ * child exit 1. Returns the listening port. */
+static uint16_t hf_serve(const HfExchange *ex, size_t n, pid_t *child)
+{
+    int ls = socket(AF_INET, SOCK_STREAM, 0);
+    cr_assert(ls >= 0);
+    struct sockaddr_in sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sin_family = AF_INET;
+    sa.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    cr_assert_eq(bind(ls, (struct sockaddr *)&sa, sizeof(sa)), 0);
+    cr_assert_eq(listen(ls, 4), 0);
+    socklen_t sl = sizeof(sa);
+    cr_assert_eq(getsockname(ls, (struct sockaddr *)&sa, &sl), 0);
+
+    pid_t pid = fork();
+    cr_assert(pid >= 0);
+    if (pid == 0) {
+        alarm(10); /* never outlive a test that fails before connecting */
+        int bad = 0;
+        for (size_t i = 0; i < n; i++) {
+            int c = accept(ls, NULL, NULL);
+            if (c < 0) _exit(1);
+            char req[4096];
+            size_t got = 0;
+            while (got + 1 < sizeof(req)) {
+                ssize_t r = recv(c, req + got, sizeof(req) - 1 - got, 0);
+                if (r <= 0) break;
+                got += (size_t)r;
+                if (got >= 4 && memcmp(req + got - 4, "\r\n\r\n", 4) == 0) break;
+            }
+            req[got] = '\0';
+            const char *resp = ex[i].response;
+            if (strncmp(req, ex[i].request_prefix, strlen(ex[i].request_prefix)) != 0) {
+                resp = "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n";
+                bad = 1;
+            }
+            size_t len = strlen(resp);
+            if (send(c, resp, len, 0) != (ssize_t)len) bad = 1;
+            close(c);
+        }
+        _exit(bad);
+    }
+    close(ls);
+    *child = pid;
+    return ntohs(sa.sin_port);
+}
+
+static void assert_cached_file(const char *cache_dir, const char *repo,
+                               const char *file, const char *want)
+{
+    OcHfConfig hcfg;
+    oc_hf_config_init(&hcfg, cache_dir);
+    char path[OC_HF_MAX_CACHE_DIR];
+    cr_assert_eq(oc_hf_cache_path(&hcfg, repo, file, path, sizeof(path)), OC_OK);
+    FILE *f = fopen(path, "rb");
+    cr_assert_not_null(f, "no cached file at %s", path);
+    char got[64] = {0};
+    size_t n = fread(got, 1, sizeof(got) - 1, f);
+    fclose(f);
+    cr_assert_eq(n, strlen(want));
+    cr_assert_str_eq(got, want);
+    unlink(path);
+    char *slash = strrchr(path, '/');
+    *slash = '\0';
+    rmdir(path);
+    rmdir(cache_dir);
+}
+
+static void assert_server_ok(pid_t child)
+{
+    int status = 0;
+    cr_assert_eq(waitpid(child, &status, 0), child);
+    cr_assert(WIFEXITED(status) && WEXITSTATUS(status) == 0,
+              "the Hub mirror saw an unexpected request");
+}
+
+/* HF_ENDPOINT (huggingface_hub's convention, trailing slash allowed)
+ * replaces the Hub base URL for the download. */
+Test(cli, download_file_uses_hf_endpoint, .init = cr_redirect_stdout)
+{
+    char cache[] = "/tmp/oxidize-cli-hf-XXXXXX";
+    cr_assert_not_null(mkdtemp(cache));
+    const HfExchange ex[] = {
+        { "GET /org/model/resolve/main/m.gguf ",
+          "HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nHELLO" },
+    };
+    pid_t child;
+    uint16_t port = hf_serve(ex, 1, &child);
+    char endpoint[64];
+    snprintf(endpoint, sizeof(endpoint), "http://127.0.0.1:%u/", (unsigned)port);
+    cr_assert_eq(setenv("HF_ENDPOINT", endpoint, 1), 0);
+
+    char *argv[] = {"oxidize-c", "download", "--repo", "org/model",
+                    "--file", "m.gguf", "--cache-dir", cache};
+    OcCliContext ctx;
+    cr_assert(oc_cli_context_parse(8, argv, &ctx));
+    cr_assert_eq(oc_cli_run_download(&ctx), OC_OK);
+    assert_server_ok(child);
+    assert_cached_file(cache, "org/model", "m.gguf", "HELLO");
+}
+
+/* Without --file the command lists the repo, then downloads the pick from
+ * its resolve URL under the same endpoint. */
+Test(cli, download_repo_lists_then_fetches_via_hf_endpoint,
+     .init = cr_redirect_stdout)
+{
+    char cache[] = "/tmp/oxidize-cli-hf-XXXXXX";
+    cr_assert_not_null(mkdtemp(cache));
+    const char *listing = "{\"siblings\":[{\"rfilename\":\"README.md\"},"
+                          "{\"rfilename\":\"m-Q4_K_M.gguf\"}]}";
+    char list_resp[256];
+    snprintf(list_resp, sizeof(list_resp),
+             "HTTP/1.1 200 OK\r\nContent-Length: %zu\r\n\r\n%s",
+             strlen(listing), listing);
+    const HfExchange ex[] = {
+        { "GET /api/models/org/model ", list_resp },
+        { "GET /org/model/resolve/main/m-Q4_K_M.gguf ",
+          "HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nWORLD" },
+    };
+    pid_t child;
+    uint16_t port = hf_serve(ex, 2, &child);
+    char endpoint[64];
+    snprintf(endpoint, sizeof(endpoint), "http://127.0.0.1:%u", (unsigned)port);
+    cr_assert_eq(setenv("HF_ENDPOINT", endpoint, 1), 0);
+
+    char *argv[] = {"oxidize-c", "download", "--repo", "org/model",
+                    "--cache-dir", cache};
+    OcCliContext ctx;
+    cr_assert(oc_cli_context_parse(6, argv, &ctx));
+    cr_assert_eq(oc_cli_run_download(&ctx), OC_OK);
+    assert_server_ok(child);
+    assert_cached_file(cache, "org/model", "m-Q4_K_M.gguf", "WORLD");
 }

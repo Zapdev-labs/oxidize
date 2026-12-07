@@ -1,9 +1,8 @@
 /*
  * mesh.h — distributed inference mesh (libp2p-style peer discovery + sharding).
  *
- * Stub implementation providing the API surface for distributed inference.
- * When fully implemented, this will enable multi-node tensor parallelism
- * and pipeline parallelism for models too large for a single GPU.
+ * API surface for multi-node tensor and pipeline parallelism. Peers connect
+ * over TCP, but broadcast and all-reduce move no data (see mesh.c).
  */
 #ifndef OXIDIZE_MESH_H
 #define OXIDIZE_MESH_H
@@ -58,7 +57,6 @@ typedef struct OcMesh {
     int listen_fd;                 /* listening socket, -1 if not listening */
 } OcMesh;
 
-/* Initialize the mesh node. */
 OcError oc_mesh_init(OcMesh *mesh, const OcMeshConfig *cfg);
 
 /* Start listening for connections (leader only). */
@@ -74,13 +72,11 @@ OcError oc_mesh_broadcast(OcMesh *mesh, const void *data, size_t len,
 /* Gather results from all peers (all-reduce style). */
 OcError oc_mesh_allreduce(OcMesh *mesh, float *data, size_t len);
 
-/* Get the number of online peers. */
+/* Number of registered peers, including self and offline peers. */
 size_t oc_mesh_peer_count(const OcMesh *mesh);
 
-/* Get a peer by index. */
 const OcPeer *oc_mesh_get_peer(const OcMesh *mesh, size_t idx);
 
-/* Shutdown the mesh node. */
 void oc_mesh_free(OcMesh *mesh);
 
 /* Compute the shard layout for tensor parallelism. */

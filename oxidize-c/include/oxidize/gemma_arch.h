@@ -47,7 +47,8 @@ extern "C" {
  * match the Gemma-2B reference:
  *   n_layers=18, n_heads=8, n_kv_heads=1, head_dim=256, hidden_dim=2048,
  *   intermediate_dim=16384, vocab_size=256000,
- *   embedding_scale=sqrt(hidden_dim), rope_theta=10000.0. */
+ *   embedding_scale=sqrt(hidden_dim), rope_theta=10000.0,
+ *   max_position=8192. */
 typedef struct OcGemmaConfig {
     uint32_t n_layers;
     uint32_t n_heads;
@@ -58,6 +59,7 @@ typedef struct OcGemmaConfig {
     uint32_t vocab_size;
     float    embedding_scale;   /* multiply token embedding by this */
     float    rope_theta;        /* RoPE base frequency */
+    uint32_t max_position;      /* n_ctx */
 } OcGemmaConfig;
 
 /* Per-layer weight pointers. The owning OcGemmaModel allocates these as
@@ -83,6 +85,14 @@ typedef struct OcGemmaModel {
     float          *tok_emb;     /* [vocab_size, hidden_dim]            */
     float          *output_norm;  /* [hidden_dim]                       */
     float          *output;      /* [vocab_size, hidden_dim]            */
+    /* Decode KV cache, [n_layers][kv_cache_cap][n_kv_heads * head_dim],
+     * allocated by the first forward and freed by oc_gemma_free().
+     * kv_cache_cap is config.max_position; once that many tokens are
+     * decoded the forward returns OC_ERR_INVALID_ARG. */
+    float          *kv_cache_k;
+    float          *kv_cache_v;
+    size_t          kv_cache_cap;
+    size_t          kv_seq_len;
     bool            initialized;
 } OcGemmaModel;
 

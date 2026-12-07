@@ -97,9 +97,10 @@ OcError oc_spec_tree_get_leaves(const OcSpecTree *tree,
 /* Mark `node_idx` and all of its ancestors as accepted. */
 OcError oc_spec_tree_mark_accepted(OcSpecTree *tree, int32_t node_idx);
 
-/* Prune rejected branches. Removes any node that is not accepted AND has no
- * accepted ancestor. Compacts the node array and rewrites parent/child
- * indices. Root is preserved if accepted or has any accepted descendant. */
+/* Prune rejected branches. Keeps a node only when it and every ancestor up
+ * to the root are accepted, so a rejected node drops its whole subtree. The
+ * root always survives as a sentinel, even when nothing is accepted.
+ * Compacts the node array and rewrites parent/child indices. */
 OcError oc_spec_tree_prune(OcSpecTree *tree);
 
 /* Number of currently-stored nodes. */

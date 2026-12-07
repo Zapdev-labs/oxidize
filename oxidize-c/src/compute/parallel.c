@@ -8,9 +8,9 @@
  * no mutex on the dispatch path — the region body is often only microseconds
  * of work, so a futex round trip per region would cost more than the work
  * itself. Claiming rather than assigning slices means a worker that is
- * parked or preempted at publish time no longer pins its slice: whoever is
+ * parked or preempted at publish time does not pin its slice: whoever is
  * running — including the caller — picks it up, so a single scheduler
- * preemption can no longer stall the whole region for a full quantum.
+ * preemption cannot stall the whole region for a full quantum.
  *
  * Workers spin for a bounded number of iterations before parking on a condvar.
  * Generation and decode are back-to-back regions, so a spinning worker
@@ -52,9 +52,9 @@ typedef struct Worker {
 } Worker;
 
 /* A decode step opens ~200 regions; the counters below are hammered by every
- * thread on every region. Laying them out adjacently put the caller's
- * generation bump, the workers' n_remaining decrements, and the n_parked
- * bookkeeping on one cache line, so each region cost several cross-core
+ * thread on every region. Laid out adjacently, the caller's generation bump,
+ * the workers' n_remaining decrements, and the n_parked bookkeeping would
+ * share one cache line, so each region would cost several cross-core
  * invalidations on top of the work itself. Each gets its own line. */
 static struct {
     Worker   workers[OC_PARALLEL_MAX_THREADS];
@@ -71,9 +71,10 @@ static struct {
     _Alignas(64) _Atomic uint64_t generation; /* bumped once per region     */
     _Alignas(64) _Atomic size_t   n_remaining;/* slices not yet finished   */
     /* Slices are claimed, not assigned: each participant — caller included —
-     * fetch_adds this counter to take the next slice index. Same partition
-     * as before, but a worker that is parked or preempted when a region is
-     * published no longer pins its slice: whoever finishes early runs it. */
+     * fetch_adds this counter to take the next slice index. The partition
+     * is still slice_for's, but a worker that is parked or preempted when a
+     * region is published does not pin its slice: whoever finishes early
+     * runs it. */
     _Alignas(64) _Atomic size_t   next_slice;
     _Alignas(64) _Atomic bool     shutdown;
     /* Workers currently blocked on the condvar. The dispatch path reads this

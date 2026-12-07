@@ -60,7 +60,6 @@ static int clampi(int v, int lo, int hi)
 
 static void page_free(OcRotorQuantPage *p)
 {
-    if (!p) return;
     free(p->key_scales);
     free(p->key_codes);
     free(p->value_scales);

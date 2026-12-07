@@ -1,9 +1,9 @@
 /*
- * k8s.h — Kubernetes integration stubs.
+ * k8s.h — Kubernetes integration.
  *
  * Provides a minimal API for Kubernetes-based deployment coordination.
- * This is a stub implementation that doesn't actually talk to Kubernetes.
- * Port from oxidize-core/src/mesh/k8s.rs.
+ * Pod bookkeeping is in-process; oc_k8s_scale() calls the API server (see
+ * k8s.c). Port from oxidize-core/src/mesh/k8s.rs.
  */
 #ifndef OXIDIZE_K8S_H
 #define OXIDIZE_K8S_H

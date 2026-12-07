@@ -154,7 +154,7 @@ static void parse_prefill_chunk_size(uint32_t *dst, const char *val)
     }
     fprintf(stderr,
             "warning: invalid --prefill-chunk-size '%s' (ignored)\n",
-            val ? val : "");
+            val);
 }
 
 static bool parse_value_flag(OcCliArgs *a, const char *arg, const char *val,
@@ -224,7 +224,7 @@ static bool parse_value_flag(OcCliArgs *a, const char *arg, const char *val,
         uint32_t n;
         if (!oc_parse_u32(val, &n) || n > (1u << 20)) {
             fprintf(stderr, "warning: invalid --expert-cache-mb '%s' (ignored)\n",
-                    val ? val : "");
+                    val);
         } else {
             a->expert_cache_mb = n;
         }
@@ -237,7 +237,7 @@ static bool parse_value_flag(OcCliArgs *a, const char *arg, const char *val,
         uint32_t n;
         if (!oc_parse_u32(val, &n) || n == 0) {
             fprintf(stderr, "warning: invalid --experts-per-tok '%s' (ignored)\n",
-                    val ? val : "");
+                    val);
         } else {
             a->experts_per_tok = n;
         }
@@ -427,7 +427,7 @@ bool oc_cli_context_parse(int argc, char **argv, OcCliContext *ctx)
             uint32_t n;
             if (!oc_parse_u32(val, &n) || n > (1u << 20)) {
                 fprintf(stderr, "warning: invalid --expert-cache-mb '%s' (ignored)\n",
-                        val ? val : "");
+                        val);
             } else {
                 ctx->expert_cache_mb = n;
             }
@@ -447,7 +447,7 @@ bool oc_cli_context_parse(int argc, char **argv, OcCliContext *ctx)
             uint32_t n;
             if (!oc_parse_u32(val, &n) || n == 0) {
                 fprintf(stderr, "warning: invalid --experts-per-tok '%s' (ignored)\n",
-                        val ? val : "");
+                        val);
             } else {
                 ctx->experts_per_tok = n;
             }

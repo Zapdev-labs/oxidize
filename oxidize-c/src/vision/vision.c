@@ -1,9 +1,9 @@
 /*
  * vision.c — CLIP-style vision encoder implementation.
  *
- * Provides the API surface for multimodal image encoding. Real patch
- * embedding extraction, layer normalization, and CLS token prepending
- * are implemented. Full ViT transformer blocks live in vision_encoder.c.
+ * Multimodal image encoding: patch embedding extraction, layer
+ * normalization, and CLS token prepending. Full ViT transformer blocks
+ * live in vision_encoder.c.
  */
 #include "oxidize/vision.h"
 
@@ -116,8 +116,8 @@ OcError oc_vision_encode(OcVisionEncoder *enc, const OcImage *img,
         if (enc->ln_weight != NULL && enc->ln_bias != NULL) {
             for (uint32_t pi = 0; pi < enc->config.n_patches; pi++) {
                 float *emb = out_embeddings + (size_t)pi * hidden;
-                /* True LayerNorm: center by per-patch mean, then scale by
-                 * the standard deviation. */
+                /* LayerNorm: center by per-patch mean, then scale by the
+                 * standard deviation. */
                 float mean = 0.0f;
                 for (uint32_t h = 0; h < hidden; h++) mean += emb[h];
                 mean /= hidden;
@@ -141,7 +141,6 @@ OcError oc_vision_encode(OcVisionEncoder *enc, const OcImage *img,
         uint32_t hidden = enc->config.hidden_size;
         /* Shift patch embeddings right by one position to make room for CLS. */
         memmove(out_embeddings + hidden, out_embeddings, total * sizeof(float));
-        /* Copy CLS embedding to position 0. */
         memcpy(out_embeddings, enc->cls_emb, hidden * sizeof(float));
         *out_len = total + hidden;
     } else {

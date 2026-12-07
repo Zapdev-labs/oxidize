@@ -295,13 +295,9 @@ uint32_t oc_sample_typical(const float *logits, size_t vocab_size,
         sorted[i].idx = i;
     }
 
-    /* Sort ascending by |H - neg_log_p|. */
+    /* Sort ascending by |H - neg_log_p| (closest to the entropy first):
+     * cmp_logit_desc sorts descending, so reverse the result. */
     qsort(sorted, vocab_size, sizeof(LogitIndex), cmp_logit_desc);
-    /* Reverse: we want ascending, but cmp sorts descending. Re-interpret. */
-    /* Actually we want tokens closest to the entropy first. Let's sort
-     * by the "typicality score" ascending. Create a proper sort. */
-
-    /* Re-sort ascending. */
     for (size_t i = 0; i < vocab_size / 2; i++) {
         LogitIndex tmp = sorted[i];
         sorted[i] = sorted[vocab_size - 1 - i];
@@ -699,8 +695,8 @@ uint32_t oc_sample_contrastive(const float *logits, size_t vocab_size,
 
     /* Degeneration penalty: max cosine similarity between the current
      * representation and past keys.
-     * ponytail: the API exposes a single current_key, so the similarity term
-     * is candidate-independent; per-candidate reps would need an API change. */
+     * The API exposes a single current_key, so the similarity term is
+     * candidate-independent; per-candidate reps would need an API change. */
     float max_sim = 0.0f;
     if (past_keys && current_key) {
         for (size_t t = 0; t < seq_len; t++) {

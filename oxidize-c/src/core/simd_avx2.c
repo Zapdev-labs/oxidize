@@ -4,7 +4,7 @@
  * Compiled into EVERY build (no -mavx2 on the compile line). Each kernel is
  * annotated `__attribute__((target("avx2,fma,f16c")))` so gcc/clang emit
  * AVX2 instructions for that function only; the dispatcher calls them solely
- * on hosts where `__builtin_cpu_supports("avx2")` (and fma + f16c) are true.
+ * on hosts where cpuid reports avx2, fma and f16c.
  *
  * Bit-exactness with the scalar reference in src/compute/quantization.c:
  *   - Q4_0: out = (nibble - 8) * d            → single rounded mul, exact.
@@ -40,7 +40,7 @@ f16_broadcast_f32x8(const uint8_t *p)
     return _mm256_insertf128_ps(f8, f4, 1);        /* 8×f32 */
 }
 
-/* 16×uint8 → two 8×int32 chunks (low 8, high 8). Idiomatic high-half move. */
+/* 16×uint8 → two 8×int32 chunks (low 8, high 8). */
 static inline __m256i __attribute__((target("avx2,fma,f16c")))
 cvtepu8_low(const __m128i v)
 {

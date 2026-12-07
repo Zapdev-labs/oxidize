@@ -5,8 +5,8 @@
  * strategies, temporal pooling modes, and the top-level OcVideoConfig
  * struct that governs the video multimodal path.
  *
- * NOTE: This is distinct from the older `video.h` frame-extraction
- * config; this module mirrors the Rust `VideoConfig` type used by the
+ * NOTE: This is distinct from the `video.h` frame-extraction config;
+ * this module mirrors the Rust `VideoConfig` type used by the
  * encoder + LLM bridge.
  */
 #ifndef OXIDIZE_VIDEO_CONFIG_H
@@ -87,9 +87,8 @@ const char *oc_video_sampling_name(OcFrameSamplingStrategy s);
 const char *oc_video_pool_name(OcTemporalPool p);
 
 /* Compute the number of video tokens a config would emit for a single
- * video given its target_frames. For most pools this is target_frames
- * (one token per frame); ATTENTION/LSTM pools collapse to a single
- * token stream of size max_video_tokens (bounded by target_frames).
+ * video: one token per sampled frame, min(target_frames,
+ * max_video_tokens), for every pool.
  *
  * Returns 0 if cfg is NULL. */
 uint32_t oc_video_config_n_tokens(const OcVideoConfig *cfg);

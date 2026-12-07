@@ -1,8 +1,7 @@
 /*
  * cuda_kernels.cu — Fused CUDA kernels for GPU-accelerated LLM inference.
  *
- * This file is the standalone companion to cuda.cu. It provides eight
- * high-throughput fused kernels that can be linked into the C port via
+ * Standalone companion to cuda.cu: eight kernels linked into the C port via
  * the host-side wrappers declared in include/oxidize/cuda_kernels.h.
  *
  * Kernels:
@@ -170,7 +169,7 @@ __global__ void k_rmsnorm_rope_fused(const float *x,
     float *oh = out + head * head_dim;
     const float *wh = weight + head * head_dim;
 
-    /* Step 1: full-vector RMS reduction in shared memory. RMSNorm is
+    /* Full-vector RMS reduction in shared memory. RMSNorm is
      * defined over the whole hidden vector, so every block redundantly
      * computes the same sum over all hidden_dim elements. */
     extern __shared__ float sdata[];
@@ -186,7 +185,7 @@ __global__ void k_rmsnorm_rope_fused(const float *x,
     }
     float inv_rms = norm_scale / sqrtf(sdata[0] / (float)hidden_dim + eps);
 
-    /* Step 2: normalize + apply RoPE (split-halves). Frequency ladder uses
+    /* Normalize + apply RoPE (split-halves). Frequency ladder uses
      * rope_dim, matching oc_apply_rope_f32 (partial RoPE on Qwen3.5). */
     uint32_t half = rope_dim / 2u;
     float freq_mul = (rope_dim >= 2u) ? powf(theta, -2.0f / (float)rope_dim)
@@ -224,13 +223,13 @@ __global__ void k_swiglu_fused(float *gate, const float *up, size_t n)
 
 /* ─── 3. Attention online softmax kernel ─────────────────────────────────────
  *
- * Flash-attention-style online softmax for a single query head against a
- * cached KV. One block, threads cooperate.
+ * Two-pass softmax attention for a single query head against a cached KV.
+ * One block, threads cooperate.
  *
- * Pass 1: compute all QK scores, track running max + weighted V sum
- *         (the online-softmax trick: rescale the running sum by
- *         exp(old_max - new_max) when a new max is observed).
- * Pass 2: normalize by the running sum of weights.
+ * Pass 1: max of the scaled QK scores, parallel over positions.
+ * Pass 2: per position, a block-reduced q·k gives the weight
+ *         exp(score - max), which accumulates into the V sum and the
+ *         weight total; the output is the V sum over that total.
  *
  * `d_k_cache` / `d_v_cache` are laid out as [n_past, head_dim].
  */
@@ -379,7 +378,7 @@ __global__ void k_embed_lookup(const float *embeddings,
     if (tok_idx >= n_tokens) return;
 
     uint32_t token = tokens[tok_idx];
-    if (token >= vocab_size) token = 0u;  /* clamp to <unk>-ish */
+    if (token >= vocab_size) token = 0u;  /* out-of-range ids read row 0 */
 
     size_t base_in  = (size_t)token * embd_dim;
     size_t base_out = tok_idx * embd_dim;
@@ -392,9 +391,9 @@ __global__ void k_embed_lookup(const float *embeddings,
 
 /* ─── 7. Argmax kernel (greedy sampling) ─────────────────────────────────────
  *
- * Single-block reduction argmax. Suitable for vocab sizes up to ~32k
- * when launched with blockDim.x = 1024 (each thread handles ~32 logits).
- * For larger vocabs, a two-pass approach would be needed.
+ * Single-block reduction argmax: each thread strides over the vocab
+ * (~32 logits per thread at 32k with blockDim.x = 1024), so large vocabs
+ * run on one SM.
  */
 __global__ void k_argmax(const float *logits, uint32_t *out_idx,
                          uint32_t vocab_size)
@@ -459,7 +458,6 @@ __global__ void k_topk(const float *logits,
     float  local_val[CK_MAX_TOPK];
     uint32_t local_idx[CK_MAX_TOPK];
 
-    /* Initialize local list to -inf. */
     for (uint32_t j = 0; j < k; j++) {
         local_val[j] = -INFINITY;
         local_idx[j] = 0u;
@@ -531,7 +529,6 @@ __global__ void k_topk(const float *logits,
         __syncthreads();
     }
 
-    /* Thread 0 writes the final top-k. */
     if (tid == 0) {
         for (uint32_t j = 0; j < k; j++) {
             out_val[j] = s_val[j];

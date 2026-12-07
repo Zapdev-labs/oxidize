@@ -1,8 +1,7 @@
 /*
  * benchmark_suite.c — Benchmark suite implementation.
  *
- * Runs real GEMV, quantization, and sampling micro-benchmarks
- * instead of simulating work with memset.
+ * Runs GEMV, quantization, and sampling micro-benchmarks.
  */
 #include "oxidize/benchmark_suite.h"
 #include "oxidize/quant.h"
@@ -16,7 +15,6 @@
 
 static void copy_str(char *dst, size_t cap, const char *src)
 {
-    if (!dst || cap == 0 || !src) { if (dst && cap > 0) dst[0] = '\0'; return; }
     size_t n = strlen(src);
     if (n >= cap) n = cap - 1;
     memcpy(dst, src, n);
@@ -53,11 +51,11 @@ OcError oc_bench_suite_add_result(OcBenchSuite *suite,
     return OC_OK;
 }
 
-/* ─── Real benchmark implementations ──────────────────────────────────── */
+/* ─── Benchmark implementations ───────────────────────────────────────── */
 
 static OcError bench_matvec_f32(size_t n_iterations, OcBenchResult *result)
 {
-    /* Real F32 GEMV: [rows, cols] @ [cols] → [rows]. */
+    /* F32 GEMV: [rows, cols] @ [cols] → [rows]. */
     const size_t rows = 512;
     const size_t cols = 512;
     float *weights = malloc(rows * cols * sizeof(float));
@@ -231,7 +229,7 @@ static OcError bench_matvec_q4_k(size_t n_iterations, OcBenchResult *result)
 
 static OcError bench_quantize(size_t n_iterations, OcBenchResult *result)
 {
-    /* Real F32→Q8_0 quantization. */
+    /* F32→Q8_0 quantization. */
     const size_t block_size = 32;
     const size_t n_blocks = 16;
     const size_t n_elems = block_size * n_blocks;
@@ -274,7 +272,6 @@ static OcError bench_tokenize(size_t n_iterations, OcBenchResult *result)
     result->elapsed_sec = oc_bench_elapsed(start);
     result->n_items = total_tokens;
     result->data_size_bytes = n_iterations * text_len;
-    free(NULL);
     return OC_OK;
 }
 
@@ -362,7 +359,7 @@ static OcError bench_prefill(size_t n_iterations, OcBenchResult *result)
 
 static OcError bench_sampling(size_t n_iterations, OcBenchResult *result)
 {
-    /* Real softmax + argmax sampling. */
+    /* Softmax + argmax sampling. */
     const size_t vocab = 32000;
     float *logits = malloc(vocab * sizeof(float));
     float *probs = malloc(vocab * sizeof(float));

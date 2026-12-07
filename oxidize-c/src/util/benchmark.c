@@ -292,7 +292,7 @@ double oc_benchmark_matvec(uint32_t n_rows, uint32_t n_cols, uint32_t n_iters)
         return 0.0;
     }
 
-    /* Fill with random data. */
+    /* Fill with a deterministic pattern. */
     for (size_t i = 0; i < (size_t)n_rows * n_cols; i++)
         weights[i] = (float)(i % 7) * 0.1f;
     for (size_t i = 0; i < n_cols; i++)
@@ -354,9 +354,7 @@ OcError oc_benchmark_oxk(uint32_t n_rows, uint32_t n_cols,
 
     oc_oxk_init();
 
-    /* Time the real dispatched OXK matvec kernels. Q5_K/Q6_K have no OXK
-     * matvec entry point; their fields stay 0 (unavailable) rather than
-     * being estimated. */
+    /* Q5_K/Q6_K have no OXK matvec entry point; their fields stay 0. */
     out->q4_0_tok_per_sec = bench_oxk_matvec(oc_oxk_matvec_q4_0_f32,
                                              n_rows, n_cols, n_iters,
                                              OC_OXK_QK4_0,

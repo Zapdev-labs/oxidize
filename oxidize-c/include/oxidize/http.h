@@ -1,8 +1,8 @@
 /*
  * http.h — minimal dependency-free HTTP/1.1 server.
  *
- * Implements the `server-http-core` feature: a thread-pooled TCP server that
- * parses HTTP/1.1 requests and dispatches them to a caller-provided handler.
+ * A thread-pooled TCP server that parses HTTP/1.1 requests and dispatches
+ * them to a caller-provided handler.
  * Uses only libc + libpthread (no external HTTP library), matching the
  * project's dependency-free convention.
  *
@@ -59,6 +59,9 @@ typedef struct OcHttpRequest {
     /* Authorization header value ("Bearer sk-..."), or NULL when absent.
      * Points into the request buffer — do not retain past the handler. */
     const char *auth_header;
+    /* Sec-WebSocket-Key of a GET carrying `Upgrade: websocket`, else NULL.
+     * Points into the request buffer. */
+    const char *ws_key;
     /* Peer address as a numeric string ("127.0.0.1"), or NULL if it could
      * not be determined. Points at worker-thread stack storage. */
     const char *client_ip;
@@ -82,6 +85,12 @@ typedef bool (*OcHttpStreamAuthorize)(const OcHttpRequest *req,
                                       const char **out_body,
                                       void *user_data);
 
+/* Serves an upgraded WebSocket connection on `fd`. The server has already
+ * sent 101 Switching Protocols; it closes `fd` when the handler returns.
+ * Runs on the worker thread for the connection's lifetime. */
+typedef void (*OcHttpUpgradeHandler)(int fd, const OcHttpRequest *req,
+                                     void *user_data);
+
 typedef struct OcHttpServer {
     int          listen_fd;
     uint16_t     port;
@@ -89,6 +98,8 @@ typedef struct OcHttpServer {
     pthread_t   *threads;       /* worker pool                            */
     OcHttpHandler handler;
     OcHttpStreamAuthorize stream_authorize;
+    OcHttpUpgradeHandler upgrade;
+    const char  *upgrade_path;
     void        *user_data;
     char         extra_headers[384];
     _Atomic bool stop;           /* set by oc_http_server_stop              */
@@ -113,6 +124,13 @@ OcError oc_http_server_start_configured(const char *host, uint16_t port,
 
 void oc_http_server_set_stream_authorizer(OcHttpServer *s,
                                           OcHttpStreamAuthorize authorize);
+
+/* Route WebSocket upgrades of GET `path` (a static string) to `upgrade`.
+ * The stream authorizer, when set, vets the request before the handshake.
+ * Configure like the stream authorizer, before
+ * oc_http_server_start_configured. */
+void oc_http_server_set_upgrade_handler(OcHttpServer *s, const char *path,
+                                        OcHttpUpgradeHandler upgrade);
 
 /* Extra response headers (typically CORS). Empty string omits them.
  * Configure a zeroed OcHttpServer, then start with

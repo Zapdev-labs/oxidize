@@ -230,7 +230,6 @@ typedef struct OcDFlash2Model {
      * across runs, thread-safe, and not limited by RAND_MAX resolution. */
     uint32_t rng_state;
 
-    /* Loaded weights flag. */
     bool loaded;
 } OcDFlash2Model;
 

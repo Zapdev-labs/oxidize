@@ -97,7 +97,6 @@ OcError oc_numa_detect(OcNumaTopology *out)
     if (!out) return OC_ERR_INVALID_ARG;
     memset(out, 0, sizeof(*out));
 
-    /* Check if /sys/devices/system/node exists. */
     DIR *dir = opendir("/sys/devices/system/node");
     if (!dir) {
         /* No NUMA — single node. */
@@ -118,7 +117,6 @@ OcError oc_numa_detect(OcNumaTopology *out)
         OcNumaNode *node = &out->nodes[node_idx];
         node->node_id = (uint32_t)atoi(ent->d_name + 4);
 
-        /* Read CPU list. */
         char path[512];
         char buf[8192];
         int n = snprintf(path, sizeof(path),
@@ -145,7 +143,6 @@ OcError oc_numa_detect(OcNumaTopology *out)
             }
         }
 
-        /* Read memory info. */
         n = snprintf(path, sizeof(path),
                  "/sys/devices/system/node/%s/meminfo", ent->d_name);
         if (n < 0 || (size_t)n >= sizeof(path)) continue;
@@ -495,7 +492,7 @@ void oc_numa_free(void *ptr, size_t size)
 OcError oc_numa_addr_node(const void *addr, uint32_t *out_node)
 {
     if (!addr || !out_node) return OC_ERR_INVALID_ARG;
-    /* On Linux, we could use get_mempolicy with MPOL_F_ADDR. */
+    /* Always reports node 0: the address is not queried. */
     *out_node = 0;
     return OC_OK;
 }
@@ -524,6 +521,5 @@ uint32_t oc_numa_recommended_threads(const OcNumaTopology *topo)
      * For multi-node: use CPUs from one node (avoid cross-node access). */
     if (topo->n_nodes == 1)
         return topo->n_cpus_total > 0 ? topo->n_cpus_total : 1;
-    /* For multi-node, recommend using half (one socket). */
     return topo->n_cpus_total / topo->n_nodes;
 }

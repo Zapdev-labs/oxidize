@@ -8,7 +8,7 @@
  * Design notes:
  *   - In-memory index: fixed-capacity open-addressing hash table using FNV-1a
  *     of the session_id string + linear probing. Capacity is `max_entries`
- *     rounded up to a power of two, capped to a sane minimum.
+ *     rounded up to a power of two, clamped to [OC_CC_MIN_CAP, OC_CC_MAX_CAP].
  *   - Each entry owns its `data` buffer (malloc) and its session_id string.
  *   - On-disk layout: see context_cache.h header comment. One file per
  *     session: `<cache_dir>/<session_id>.bin`.
@@ -46,9 +46,9 @@
 /* Internal types                                                      */
 /* ------------------------------------------------------------------ */
 
-/* A slot in the open-addressing table. `used' distinguishes occupied from
- * empty; tombstones are tracked by `deleted' (set when an entry is removed
- * and the slot becomes available for reuse). */
+/* A slot in the open-addressing table. A NULL `entry` is free; `deleted`
+ * marks a tombstone (set when an entry is removed so probing continues past
+ * it while the slot stays available for reuse). */
 typedef struct OcCcSlot {
     OcContextCacheEntry *entry;   /* NULL if empty                       */
     bool                 deleted; /* true if a tombstone                 */
@@ -106,7 +106,7 @@ static size_t oc_cc_round_up_pow2(size_t v) {
 }
 
 /* Copy `src` into a freshly malloc'd buffer. Returns NULL on OOM or if
- * `size == 0` with `src == NULL`. */
+ * `size > 0` with `src == NULL`. */
 static uint8_t *oc_cc_dup_data(const uint8_t *src, uint64_t size) {
     if (size == 0) {
         /* Allocate a 1-byte sentinel so free() is always valid. */
@@ -260,7 +260,6 @@ static OcContextCacheEntry *oc_cc_read_entry(const char *path) {
     ok &= (fread(&e.n_head_kv,  sizeof(e.n_head_kv),  1, f) == 1);
     ok &= (fread(&e.head_dim,   sizeof(e.head_dim),   1, f) == 1);
     ok &= (fread(&reserved, sizeof(reserved), 1, f) == 1);
-    (void)reserved;
     ok &= (fread(&e.created_at,    sizeof(e.created_at),    1, f) == 1);
     ok &= (fread(&e.last_accessed, sizeof(e.last_accessed), 1, f) == 1);
     ok &= (fread(&e.size_bytes,    sizeof(e.size_bytes),    1, f) == 1);
@@ -586,26 +585,16 @@ OcError oc_context_cache_store(OcContextCache *cc, const char *session_id,
     /* Find an insertion slot (reuse tombstone if possible). */
     ssize_t slot = oc_cc_find_slot(cc, session_id, true);
     if (slot < 0) {
-        /* Table is full of tombstones — fall back to scanning for any empty. */
-        slot = -1;
-        for (size_t i = 0; i < cc->cap; i++) {
-            if (cc->slots[i].entry == NULL) {
-                slot = (ssize_t)i;
-                break;
-            }
+        /* Every slot holds a live entry — evict LRU to make room. */
+        ssize_t lru = oc_cc_lru_index(cc);
+        if (lru < 0) {
+            oc_cc_entry_free(e);
+            pthread_mutex_unlock(&cc->mu);
+            return OC_ERR_OOM;
         }
-        if (slot < 0) {
-            /* Truly full — evict LRU to make room. */
-            ssize_t lru = oc_cc_lru_index(cc);
-            if (lru < 0) {
-                oc_cc_entry_free(e);
-                pthread_mutex_unlock(&cc->mu);
-                return OC_ERR_OOM;
-            }
-            oc_cc_drop_slot(cc, (size_t)lru);
-            cc->evictions++;
-            slot = lru;
-        }
+        oc_cc_drop_slot(cc, (size_t)lru);
+        cc->evictions++;
+        slot = lru;
     }
     cc->slots[(size_t)slot].entry    = e;
     cc->slots[(size_t)slot].deleted  = false;
@@ -681,8 +670,8 @@ OcError oc_context_cache_load(OcContextCache *cc, const char *session_id,
         return OC_OK;
     }
 
-    /* TTL re-check (defensive — sweep_ttl should have caught it, but a
-     * zero-time window is possible). */
+    /* TTL re-check: an entry hydrated from disk above was not covered by
+     * the sweep. */
     if (cc->cfg.ttl_seconds != 0) {
         uint64_t now = oc_cc_now();
         if (now > e->last_accessed &&

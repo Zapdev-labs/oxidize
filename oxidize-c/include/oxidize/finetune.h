@@ -2,9 +2,10 @@
  * finetune.h — LoRA/SFT finetuning utility stubs.
  *
  * Provides the API surface for fine-tuning models with LoRA adapters.
- * The actual training loop requires gradient computation (not yet
- * implemented in the C port), but the infrastructure for saving/loading
- * LoRA adapters and running SFT is provided.
+ * The training loop needs gradient computation, which the C port does not
+ * implement; oc_finetune_run validates the base model and returns
+ * OC_ERR_MODEL for every strategy except OC_FT_DISTILL. Saving/loading
+ * LoRA adapters, synthetic data generation, and dataset molding work.
  *
  * Port of oxidize-finetuning/ Rust crate.
  */
@@ -49,13 +50,10 @@ typedef struct OcFtConfig {
     bool        verbose;
 } OcFtConfig;
 
-/* Run a fine-tuning job. */
 OcError oc_finetune_run(const OcFtConfig *cfg);
 
-/* Save LoRA adapters to a file. */
 OcError oc_lora_save(const OcLoraModel *lm, const char *path);
 
-/* Load LoRA adapters from a file. */
 OcError oc_lora_load(const char *path, OcLoraModel *lm);
 
 /* Generate synthetic training data from the model (for self-training). */
@@ -82,7 +80,6 @@ OcError oc_finetune_mold_dataset(const char *input_path, const char *output_path
  * table (case, punctuation and whitespace are normalized first). */
 int oc_finetune_request_blocked(const char *text);
 
-/* Get the name of a fine-tuning strategy. */
 const char *oc_ft_strategy_name(OcFtStrategy s);
 
 #ifdef __cplusplus

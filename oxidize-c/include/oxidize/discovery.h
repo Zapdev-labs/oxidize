@@ -51,8 +51,11 @@ OcError oc_discovery_receive_peer(OcDiscoveryState *state, uint64_t id,
 OcError oc_discovery_tick(OcDiscoveryState *state, uint64_t current_ms);
 OcError oc_discovery_get_peers(const OcDiscoveryState *state,
                               const OcPeerInfo **out, uint32_t *count);
+/* Copy up to `cap` alive peers into `out`; `count` receives the number
+ * written. */
 OcError oc_discovery_get_alive_peers(const OcDiscoveryState *state,
-                                    const OcPeerInfo **out, uint32_t *count);
+                                    OcPeerInfo *out, uint32_t cap,
+                                    uint32_t *count);
 uint32_t oc_discovery_n_peers(const OcDiscoveryState *state);
 uint32_t oc_discovery_n_alive(const OcDiscoveryState *state);
 bool oc_discovery_has_peer(const OcDiscoveryState *state, uint64_t id);

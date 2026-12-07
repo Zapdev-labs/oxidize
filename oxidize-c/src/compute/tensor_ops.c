@@ -2,8 +2,6 @@
  * tensor_ops.c — High-level tensor operations implementation.
  *
  * All operations use plain C loops with no external dependencies.
- * SIMD-optimized versions can be added later via function pointers
- * or compile-time dispatch (matching the simd.h pattern).
  */
 #define _POSIX_C_SOURCE 200809L
 #include "oxidize/tensor_ops.h"
@@ -199,20 +197,16 @@ void oc_tensor_softmax_online_f32(const float *a, float *out, size_t n)
     /* Online softmax: track max and sum in one pass. */
     float max_val = a[0];
     float sum = 1.0f;
-    out[0] = 1.0f;
     for (size_t i = 1; i < n; i++) {
         float new_max = a[i] > max_val ? a[i] : max_val;
         float e = expf(a[i] - new_max);
         float rescale = expf(max_val - new_max);
         sum = sum * rescale + e;
-        for (size_t j = 0; j < i; j++)
-            out[j] *= rescale;
-        out[i] = e;
         max_val = new_max;
     }
     if (sum == 0.0f) sum = 1.0f;
     float inv = 1.0f / sum;
-    for (size_t i = 0; i < n; i++) out[i] *= inv;
+    for (size_t i = 0; i < n; i++) out[i] = expf(a[i] - max_val) * inv;
 }
 
 void oc_tensor_softmax_temp_f32(const float *a, float *out, size_t n, float temp)
@@ -369,10 +363,8 @@ void oc_tensor_attention_head_f32(const float *Q, const float *K,
         scores[i] = dot * scale;
     }
 
-    /* Softmax. */
     oc_tensor_softmax_f32(scores, scores, seq_len);
 
-    /* Weighted sum of V. */
     for (size_t d = 0; d < d_head; d++) {
         float sum = 0.0f;
         for (size_t i = 0; i < seq_len; i++)

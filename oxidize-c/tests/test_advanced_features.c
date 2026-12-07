@@ -231,6 +231,20 @@ Test(af, multi_model_n_loaded)
     oc_multi_model_free(&srv);
 }
 
+Test(af, multi_model_hot_swap_keeps_loaded_count)
+{
+    OcMultiModelConfig cfg = { .max_models = 2, .enable_hot_swap = true };
+    OcMultiModelServer srv;
+    cr_assert_eq(oc_multi_model_init(&srv, &cfg), OC_OK);
+    cr_assert_eq(oc_multi_model_load(&srv, "m1", "/p1", 100), OC_OK);
+    cr_assert_eq(oc_multi_model_load(&srv, "m2", "/p2", 200), OC_OK);
+    cr_assert_eq(oc_multi_model_load(&srv, "m3", "/p3", 300), OC_OK);
+    cr_assert_eq(oc_multi_model_n_loaded(&srv), 2,
+                 "two slots can hold at most two models, got %u",
+                 oc_multi_model_n_loaded(&srv));
+    oc_multi_model_free(&srv);
+}
+
 Test(af, multi_model_used_memory)
 {
     OcMultiModelServer srv;

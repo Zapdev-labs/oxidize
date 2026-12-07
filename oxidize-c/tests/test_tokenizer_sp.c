@@ -599,3 +599,36 @@ Test(tokenizer_sp, dispatch_by_model_key_gemma)
     oc_gguf_free(&gguf);
     free(buf);
 }
+
+/* GCC < 14 has no __has_feature, so it cannot share an #if with defined(). */
+#if defined(__SANITIZE_ADDRESS__)
+#define OC_TEST_SP_ASAN 1
+#elif defined(__has_feature)
+#if __has_feature(address_sanitizer)
+#define OC_TEST_SP_ASAN 1
+#endif
+#endif
+
+#if defined(__linux__) && defined(OC_TEST_SP_ASAN)
+#include <sanitizer/lsan_interface.h>
+#define OC_TEST_SP_HAS_LSAN 1
+#else
+#define OC_TEST_SP_HAS_LSAN 0
+#endif
+
+/* A failed constructor must release the vocab hashtable it allocated: the
+ * tokenizer struct lives in the caller's arena and is never returned. */
+Test(tokenizer_sp, new_failure_frees_vocab_table)
+{
+    OcArena *arena = oc_arena_new(0);
+    cr_assert_not_null(arena);
+    OcSpPiece pieces[] = { { "a", -1.0f }, { NULL, -1.0f } };
+    OcSentencePieceTokenizer *sp = NULL;
+    cr_assert_neq(oc_sp_new(pieces, 2, arena, &sp), OC_OK);
+    cr_assert_null(sp);
+    oc_arena_free(arena);
+#if OC_TEST_SP_HAS_LSAN
+    cr_assert_eq(__lsan_do_recoverable_leak_check(), 0,
+                 "oc_sp_new leaked its vocab hashtable");
+#endif
+}
