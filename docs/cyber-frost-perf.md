@@ -151,6 +151,24 @@ Phase profile per token (`OC_Q4E_PROF=1`, ~4.1 s/token):
 | HC + MoE HC | 50-55 | 1% | |
 | Embedding | 0.2 | 0% | |
 
+MoE sub-profile (same box, one fully cached token, `moe` split by
+`OC_Q4E_PROF`):
+
+| Sub-phase | ms | Notes |
+|---|---:|---|
+| expert stream touch (populate) | 76-175 | page-table walks over resident spans |
+| gate/up fused matvec | 15-26 | 18 projections, one Q8_K activation |
+| down multi-input matvec | 9-17 | 9 projections |
+| router matvec + softmax + top-8 | 2.5-3.5 | serial selection over 256 slots |
+| SwiGLU | 0.1 | already parallel |
+
+The eager `MADV_POPULATE_READ` pass dominates MoE whenever the page cache
+already holds the weights. `oc_expert_stream_touch` now tracks major faults
+and re-arms eager population only when a touch faults 64+ pages, with
+`OC_EXPERT_POPULATE=always|never` to override. Measured on .15: fault time
+drops to 0.2 ms on a cached token while a memory-starved run still populates
+(350-420 ms), which is the intended behaviour.
+
 Every phase runs at 300-1000 MB/s of effective weight throughput, i.e. storage
 speed, not DRAM speed. The profile is what a disk-bound engine looks like.
 

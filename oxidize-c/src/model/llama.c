@@ -4353,8 +4353,41 @@ static void geglu_parallel(float *gate, const float *up, size_t n)
     oc_parallel_for(n, swiglu_slice, &job);
 }
 
+/* ── qwen4exp phase profiler (OC_Q4E_PROF=1) ─────────────────────────
+ * Coarse wall-clock split of one decode token. Accumulates across the
+ * layer loop and prints one line per token from forward_qwen4exp. */
+typedef struct {
+    uint64_t embed, ple, hc, attn_rec, attn_full, moe, moe_hc, head, mtp;
+    uint64_t moe_router, moe_fault, moe_gu, moe_sw, moe_down;
+} Q4eProf;
+static Q4eProf g_q4e_prof;
+static int g_q4e_prof_on = -1;
+
+static bool q4e_prof_on(void)
+{
+    if (g_q4e_prof_on < 0)
+        g_q4e_prof_on = getenv("OC_Q4E_PROF") != NULL ? 1 : 0;
+    return g_q4e_prof_on != 0;
+}
+
+static inline uint64_t q4e_now_ns(void)
+{
+    struct timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return (uint64_t)t.tv_sec * 1000000000ull + (uint64_t)t.tv_nsec;
+}
+
+static long q4e_majflt(void)
+{
+    struct rusage ru;
+    getrusage(RUSAGE_SELF, &ru);
+    return ru.ru_majflt;
+}
+
 static void forward_moe_ffn(OcLlamaSession *s, const OcLlamaLayer *L)
 {
+    const bool q4e_prof = q4e_prof_on();
+    uint64_t q4e_t = q4e_prof ? q4e_now_ns() : 0;
     const OcLlamaConfig *c = &s->model->cfg;
     uint32_t n_exp = c->num_experts;
     uint32_t n_zero = c->zero_expert_count;
@@ -4421,8 +4454,11 @@ static void forward_moe_ffn(OcLlamaSession *s, const OcLlamaLayer *L)
         }
     }
 
+    if (q4e_prof) { const uint64_t t = q4e_now_ns(); g_q4e_prof.moe_router += t - q4e_t; q4e_t = t; }
+
     if (s->expert_stream && layer != UINT32_MAX)
         (void)oc_expert_stream_touch(s->expert_stream, layer, sel, k, false);
+    if (q4e_prof) { const uint64_t t = q4e_now_ns(); g_q4e_prof.moe_fault += t - q4e_t; q4e_t = t; }
 
     /* OC_MOE_DUMP=<path>: append "pos layer sel..." per MoE routing — used
      * offline to measure expert-set overlap across tokens/layers. */
@@ -4605,11 +4641,13 @@ static void forward_moe_ffn(OcLlamaSession *s, const OcLlamaLayer *L)
             gate_up_qtypes, gate_up_data, gate_up_rows, c->n_embd,
             gate_up_strides, n_gate_up, s->normed, gate_up_outputs,
             s->dequant_temp);
+        if (q4e_prof) { const uint64_t t = q4e_now_ns(); g_q4e_prof.moe_gu += t - q4e_t; q4e_t = t; }
 
         /* The n_mm gate/up outputs are contiguous, so one elementwise pass
          * covers them all. */
         swiglu_parallel(s->expert_gate_all, s->expert_up_all,
                         (size_t)n_mm * i_size);
+        if (q4e_prof) { const uint64_t t = q4e_now_ns(); g_q4e_prof.moe_sw += t - q4e_t; q4e_t = t; }
 
         routed = 0;
         for (uint32_t ei = 0; ei < k; ei++) {
@@ -4638,6 +4676,7 @@ static void forward_moe_ffn(OcLlamaSession *s, const OcLlamaLayer *L)
         oc_matvec_quantized_multi_input(
             down_qtypes, down_data, down_rows, i_size, down_strides,
             n_mm, down_inputs, down_outputs, s->dequant_temp);
+        if (q4e_prof) { const uint64_t t = q4e_now_ns(); g_q4e_prof.moe_down += t - q4e_t; q4e_t = t; }
 
         routed = 0;
         for (uint32_t ei = 0; ei < k; ei++) {
@@ -5685,36 +5724,6 @@ static void q4e_ple(OcLlamaSession *s, const OcLlamaLayer *L)
     q4e_ple_ctx(s, L, s->hc_resid, ctx);
 }
 
-/* ── qwen4exp phase profiler (OC_Q4E_PROF=1) ─────────────────────────
- * Coarse wall-clock split of one decode token. Accumulates across the
- * layer loop and prints one line per token from forward_qwen4exp. */
-typedef struct {
-    uint64_t embed, ple, hc, attn_rec, attn_full, moe, moe_hc, head, mtp;
-} Q4eProf;
-static Q4eProf g_q4e_prof;
-static int g_q4e_prof_on = -1;
-
-static bool q4e_prof_on(void)
-{
-    if (g_q4e_prof_on < 0)
-        g_q4e_prof_on = getenv("OC_Q4E_PROF") != NULL ? 1 : 0;
-    return g_q4e_prof_on != 0;
-}
-
-static inline uint64_t q4e_now_ns(void)
-{
-    struct timespec t;
-    clock_gettime(CLOCK_MONOTONIC, &t);
-    return (uint64_t)t.tv_sec * 1000000000ull + (uint64_t)t.tv_nsec;
-}
-
-static long q4e_majflt(void)
-{
-    struct rusage ru;
-    getrusage(RUSAGE_SELF, &ru);
-    return ru.ru_majflt;
-}
-
 static OcError forward_layer_qwen4exp(OcLlamaSession *s, uint32_t layer)
 {
     const OcLlamaConfig *c = &s->model->cfg;
@@ -5870,11 +5879,14 @@ static OcError forward_qwen4exp(OcLlamaSession *s, uint32_t token,
         fprintf(stderr,
                 "[q4e-prof] pos=%lld embed=%.1f ple=%.1f hc=%.1f "
                 "attn_rec=%.1f attn_full=%.1f moe_hc=%.1f moe=%.1f "
-                "head=%.1f total=%.1f ms majflt=%ld\n",
+                "head=%.1f total=%.1f ms majflt=%ld "
+                "[moe: rt=%.1f flt=%.1f gu=%.1f sw=%.1f dn=%.1f]\n",
                 (long long)s->pos, p->embed * 1e-6, p->ple * 1e-6,
                 p->hc * 1e-6, p->attn_rec * 1e-6, p->attn_full * 1e-6,
                 p->moe_hc * 1e-6, p->moe * 1e-6, p->head * 1e-6,
-                (double)(t - prof_t0) * 1e-6, q4e_majflt() - prof_maj);
+                (double)(t - prof_t0) * 1e-6, q4e_majflt() - prof_maj,
+                p->moe_router * 1e-6, p->moe_fault * 1e-6, p->moe_gu * 1e-6,
+                p->moe_sw * 1e-6, p->moe_down * 1e-6);
     }
     /* PLE history: shift right, newest first. */
     memmove(&s->ple_hist[1], &s->ple_hist[0],
