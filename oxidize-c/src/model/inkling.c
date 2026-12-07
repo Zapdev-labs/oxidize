@@ -712,7 +712,7 @@ OcError oc_inkling_session_use_gpu(OcInklingSession *s)
 {
     if (s->gpu) return OC_OK;
     if (s->n_past) return OC_ERR_INVALID_ARG;
-    OcError e = ink_gpu_new(s->m, s->n_ctx, s->n_taps, &s->gpu);
+    OcError e = ink_gpu_new(s->m, s->n_ctx, s->n_taps, 0, &s->gpu);
     if (e != OC_OK) return e;
     float *taps = calloc((size_t)INK_GPU_MAX_BATCH * (s->n_taps ? s->n_taps : 1) * s->m->n_embd, sizeof(float));
     if (!taps) {
@@ -724,6 +724,21 @@ OcError oc_inkling_session_use_gpu(OcInklingSession *s)
     s->taps = taps;
     s->max_batch = ink_gpu_batch(s->gpu);
     return OC_OK;
+}
+
+OcError ink_session_gpu_reserve(OcInklingSession *s, size_t reserve)
+{
+    if (!s->gpu || s->n_past) return OC_ERR_INVALID_ARG;
+    ink_gpu_free(s->gpu);
+    s->gpu = NULL;
+    OcError e = ink_gpu_new(s->m, s->n_ctx, s->n_taps, reserve, &s->gpu);
+    if (e != OC_OK && ink_gpu_new(s->m, s->n_ctx, s->n_taps, 0, &s->gpu) != OC_OK) {
+        s->gpu = NULL;
+        s->max_batch = OC_INK_MAX_BATCH;
+        return e;
+    }
+    s->max_batch = ink_gpu_batch(s->gpu);
+    return e;
 }
 
 const OcInklingModel *oc_inkling_session_model(const OcInklingSession *s) { return s->m; }

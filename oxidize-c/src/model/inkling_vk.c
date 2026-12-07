@@ -545,6 +545,7 @@ static void prof_report(InkGpu *s)
 }
 
 uint32_t ink_gpu_batch(const InkGpu *s) { return s->B; }
+size_t ink_gpu_draft_bytes(const OcInklingDraft *d, uint32_t n_ctx) { (void)d; (void)n_ctx; return 0; }
 
 void ink_gpu_free(InkGpu *s)
 {
@@ -560,8 +561,9 @@ void ink_gpu_free(InkGpu *s)
     free(s);
 }
 
-OcError ink_gpu_new(const OcInklingModel *m, uint32_t n_ctx, uint32_t n_taps, InkGpu **out)
+OcError ink_gpu_new(const OcInklingModel *m, uint32_t n_ctx, uint32_t n_taps, size_t reserve, InkGpu **out)
 {
+    (void)reserve;
     *out = NULL;
     if (!m->gpu) return OC_ERR_INVALID_ARG;
     InkGpu *s = calloc(1, sizeof *s);
@@ -1499,14 +1501,15 @@ OcError ink_gpu_draft_forward(InkGpuDraft *gd, const float *h, uint32_t nb, uint
 bool ink_gpu_compiled(void) { return false; }
 OcError ink_gpu_model_load(OcInklingModel *m) { (void)m; return OC_ERR_BACKEND; }
 void ink_gpu_model_free(OcInklingModel *m) { (void)m; }
-OcError ink_gpu_new(const OcInklingModel *m, uint32_t n_ctx, uint32_t n_taps, InkGpu **out)
+OcError ink_gpu_new(const OcInklingModel *m, uint32_t n_ctx, uint32_t n_taps, size_t reserve, InkGpu **out)
 {
-    (void)m; (void)n_ctx; (void)n_taps;
+    (void)m; (void)n_ctx; (void)n_taps; (void)reserve;
     *out = NULL;
     return OC_ERR_BACKEND;
 }
 void ink_gpu_free(InkGpu *g) { (void)g; }
 uint32_t ink_gpu_batch(const InkGpu *g) { (void)g; return INK_GPU_MAX_BATCH; }
+size_t ink_gpu_draft_bytes(const OcInklingDraft *d, uint32_t n_ctx) { (void)d; (void)n_ctx; return 0; }
 OcError ink_gpu_forward(InkGpu *g, const uint32_t *tokens, size_t n, uint32_t pos0, uint32_t keep,
                         float *logits, bool all_logits, const int32_t *tap_visits, uint32_t n_taps, float *taps)
 {

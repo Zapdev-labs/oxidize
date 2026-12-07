@@ -974,6 +974,99 @@ __global__ void k_attn(const float *q, const float *r, const KT *Kc, const KT *V
     if (i == 0) { pp[0] = M; pp[1] = L; }
 }
 
+/* k_attn for all HPG heads of KV group g (block (t, g, split)): each K/V
+ * row is read once for the group, not once per head. Same per-head math
+ * and order as k_attn. */
+template <typename KT, int HPG>
+__global__ void k_attn_g(const float *q, const float *r, const KT *Kc, const KT *Vc, const float *rel_bias_t,
+                         float *part, uint32_t pos0, const uint32_t *dpos, uint32_t NH, uint32_t NKV, uint32_t NR,
+                         uint32_t EXT, int swa, uint32_t cap, uint32_t n_swa, uint32_t chunk, uint32_t nsplit)
+{
+    __shared__ float sm[4][HPG], sl[4][HPG], sacc[4][HPG][HD];
+    const uint32_t t = blockIdx.x, g = blockIdx.y, sp = blockIdx.z;
+    const uint32_t lane = threadIdx.x & 31, w = threadIdx.x >> 5;
+    if (dpos) pos0 = *dpos;
+    const uint32_t p = pos0 + t;
+    const uint32_t lo = swa && p + 1 > n_swa ? p + 1 - n_swa : 0;
+    const uint32_t nk = p - lo + 1;
+    if (chunk == 0) chunk = (nk + nsplit - 1) / nsplit;
+    const uint32_t j0 = sp * chunk, j1 = min(nk, j0 + chunk);
+    const size_t QD = (size_t)NH * HD, KVr = (size_t)NKV * HD;
+    const float ks = rsqrtf((float)HD);
+    float4 qv[HPG];
+    float rl[HPG], m[HPG], l[HPG], a0[HPG], a1[HPG], a2[HPG], a3[HPG];
+#pragma unroll
+    for (int k = 0; k < HPG; k++) {
+        const uint32_t h = g * HPG + k;
+        qv[k] = *(const float4 *)(q + t * QD + (size_t)h * HD + lane * 4);
+        rl[k] = lane < NR ? r[((size_t)t * NH + h) * NR + lane] : 0.0f;
+        m[k] = -INFINITY;
+        l[k] = a0[k] = a1[k] = a2[k] = a3[k] = 0.0f;
+    }
+    for (uint32_t jk = j0 + w; jk < j1; jk += 4) {
+        const uint32_t pk = lo + jk, d = p - pk;
+        const size_t row = (size_t)(swa ? pk % cap : pk) * KVr + (size_t)g * HD + lane * 4;
+        const float4 kv = kv_ld4(Kc + row);
+        const float4 vv = kv_ld4(Vc + row);
+        const bool rb = d < EXT && lane < NR;
+        const float bt = rb ? rel_bias_t[(size_t)lane * EXT + d] : 0.0f;
+#pragma unroll
+        for (int k = 0; k < HPG; k++) {
+            float s = (qv[k].x * kv.x + qv[k].y * kv.y + qv[k].z * kv.z + qv[k].w * kv.w) * ks;
+            if (rb) s += rl[k] * bt;
+            s = warp_sum(s);
+            const float mn = fmaxf(m[k], s), corr = expf(m[k] - mn), e = expf(s - mn);
+            l[k] = l[k] * corr + e;
+            a0[k] = a0[k] * corr + e * vv.x;
+            a1[k] = a1[k] * corr + e * vv.y;
+            a2[k] = a2[k] * corr + e * vv.z;
+            a3[k] = a3[k] * corr + e * vv.w;
+            m[k] = mn;
+        }
+    }
+#pragma unroll
+    for (int k = 0; k < HPG; k++) {
+        if (lane == 0) { sm[w][k] = m[k]; sl[w][k] = l[k]; }
+        sacc[w][k][lane * 4] = a0[k];
+        sacc[w][k][lane * 4 + 1] = a1[k];
+        sacc[w][k][lane * 4 + 2] = a2[k];
+        sacc[w][k][lane * 4 + 3] = a3[k];
+    }
+    __syncthreads();
+    const uint32_t i = threadIdx.x;
+#pragma unroll
+    for (int k = 0; k < HPG; k++) {
+        float M = -INFINITY;
+        for (int j = 0; j < 4; j++) M = fmaxf(M, sm[j][k]);
+        float o = 0.0f, L = 0.0f;
+        for (int j = 0; j < 4; j++) {
+            const float sc = sm[j][k] == -INFINITY ? 0.0f : expf(sm[j][k] - M);
+            o += sacc[j][k][i] * sc;
+            L += sl[j][k] * sc;
+        }
+        float *pp = part + (((size_t)t * NH + g * HPG + k) * nsplit + sp) * (HD + 2);
+        pp[2 + i] = o;
+        if (i == 0) { pp[0] = M; pp[1] = L; }
+    }
+}
+
+template <typename KT>
+static bool attn_g_launch(dim3 grid, cudaStream_t st, uint32_t hpg, const float *q, const float *r, const KT *Kc,
+                          const KT *Vc, const float *rb, float *part, uint32_t pos0, const uint32_t *dp, uint32_t NH,
+                          uint32_t NKV, uint32_t NR, uint32_t EXT, int swa, uint32_t cap, uint32_t n_swa,
+                          uint32_t chunk, uint32_t nsplit)
+{
+#define AG(H) k_attn_g<KT, H><<<grid, 128, 0, st>>>(q, r, Kc, Vc, rb, part, pos0, dp, NH, NKV, NR, EXT, swa, cap, \
+                                                    n_swa, chunk, nsplit)
+    switch (hpg) {
+    case 2: AG(2); return true;
+    case 3: AG(3); return true;
+    case 4: AG(4); return true;
+    default: return false;
+    }
+#undef AG
+}
+
 /* Combine the splits of (t, h) with the sink logit and the sigmoid gate. */
 __global__ void k_attn_comb(const float *part, const float *sink, const float *gate, float *out, uint32_t NH,
                             uint32_t nsplit, uint32_t nsp_used)
@@ -1840,7 +1933,7 @@ struct InkGpu {
     bool     no_q_gemm; /* OC_INK_CUDA_NO_QGEMM=1: generic GEMM only */
     bool     no_mma;    /* OC_INK_CUDA_NO_MMA=1: skip k_mm */
     bool     no_split;  /* OC_INK_CUDA_NO_SPLIT=1: one-token kernels as for prefill */
-    bool     no_group;  /* OC_INK_CUDA_NO_GROUP=1: no expert-grouped small-batch MoE */
+    bool     no_group;  /* OC_INK_CUDA_NO_GROUP=1: no expert-grouped small-batch MoE, per-head attention */
     /* xh holds half(xh_src) while xh_keep: callers set xh_keep around runs
      * of GEMMs whose shared input is not written in between */
     bool         xh_keep;
@@ -1954,7 +2047,7 @@ template <typename P> static void carve(P **dst, uint8_t *base, size_t off) { *d
 #define SESSION_RESERVE ((size_t)640 << 20)
 
 static OcError gpu_new_b(const OcInklingModel *m, uint32_t n_ctx, uint32_t n_taps, uint32_t batch, bool kv16,
-                         bool last, InkGpu **out)
+                         size_t reserve, bool last, InkGpu **out)
 {
     *out = NULL;
     InkGpu *s = (InkGpu *)calloc(1, sizeof *s);
@@ -2057,7 +2150,7 @@ static OcError gpu_new_b(const OcInklingModel *m, uint32_t n_ctx, uint32_t n_tap
     {
         size_t fr = 0, tot = 0;
         cudaMemGetInfo(&fr, &tot);
-        if (e == OC_OK && fr < SESSION_RESERVE && !last) e = OC_ERR_OOM;
+        if (e == OC_OK && fr < (last ? 0 : SESSION_RESERVE) + reserve) e = OC_ERR_OOM;
         if (e == OC_OK || last)
             oc_log(e == OC_OK ? OC_LOG_INFO : OC_LOG_ERROR,
                    "inkling-cuda: session n_ctx %u, batch %u: KV %s %.2f GB, scratch %.2f GB, %.2f GB free", n_ctx,
@@ -2083,7 +2176,7 @@ static OcError gpu_new_b(const OcInklingModel *m, uint32_t n_ctx, uint32_t n_tap
 /* The prefill batch sizes the scratch and every sliding-window cache, so a
  * long context that does not fit at 4096 tokens per call halves it down to
  * 256 before giving up. OC_INK_GPU_BATCH caps the first try. */
-extern "C" OcError ink_gpu_new(const OcInklingModel *m, uint32_t n_ctx, uint32_t n_taps, InkGpu **out)
+extern "C" OcError ink_gpu_new(const OcInklingModel *m, uint32_t n_ctx, uint32_t n_taps, size_t reserve, InkGpu **out)
 {
     *out = NULL;
     if (!m->gpu) return OC_ERR_INVALID_ARG;
@@ -2099,7 +2192,7 @@ extern "C" OcError ink_gpu_new(const OcInklingModel *m, uint32_t n_ctx, uint32_t
         for (uint32_t b = b0;; b /= 2) {
             const bool last = b / 2 < floor;
             const bool very_last = last && (f16 || only32);
-            const OcError e = gpu_new_b(m, n_ctx, n_taps, b, f16 != 0, very_last, out);
+            const OcError e = gpu_new_b(m, n_ctx, n_taps, b, f16 != 0, reserve, very_last, out);
             if (e != OC_ERR_OOM) return e;
             if (last) break;
         }
@@ -2315,11 +2408,22 @@ static void d_attn(InkGpu *s, const DLayer *L, uint32_t vi, bool swa, uint32_t n
         chunk = 0;
     }
     const uint32_t *dp = s->graphing ? s->dpos : NULL;
-    if (s->kv16)
+    const uint32_t hpg = NH / m->n_head_kv;
+    const dim3 gg(n, m->n_head_kv, nsplit);
+    const bool grouped =
+        !s->no_group && NH % m->n_head_kv == 0 &&
+        (s->kv16 ? attn_g_launch<__half>(gg, s->st, hpg, s->q, s->r, (const __half *)s->kc[vi],
+                                         (const __half *)s->vc[vi], L->rel_bias_t, s->part, pos0, dp, NH,
+                                         m->n_head_kv, m->n_rel, m->rel_extent, swa, s->cap[vi], m->n_swa, chunk,
+                                         nsplit)
+                 : attn_g_launch<float>(gg, s->st, hpg, s->q, s->r, (const float *)s->kc[vi],
+                                        (const float *)s->vc[vi], L->rel_bias_t, s->part, pos0, dp, NH, m->n_head_kv,
+                                        m->n_rel, m->rel_extent, swa, s->cap[vi], m->n_swa, chunk, nsplit));
+    if (!grouped && s->kv16)
         k_attn<__half><<<dim3(n, NH, nsplit), 128, 0, s->st>>>(
             s->q, s->r, (const __half *)s->kc[vi], (const __half *)s->vc[vi], L->rel_bias_t, s->part, pos0, dp, NH,
             m->n_head_kv, m->n_rel, m->rel_extent, swa, s->cap[vi], m->n_swa, chunk, nsplit);
-    else
+    else if (!grouped)
         k_attn<float><<<dim3(n, NH, nsplit), 128, 0, s->st>>>(
             s->q, s->r, (const float *)s->kc[vi], (const float *)s->vc[vi], L->rel_bias_t, s->part, pos0, dp, NH,
             m->n_head_kv, m->n_rel, m->rel_extent, swa, s->cap[vi], m->n_swa, chunk, nsplit);
@@ -2856,6 +2960,26 @@ extern "C" void ink_gpu_draft_free(InkGpuDraft *gd)
     cudaFreeHost(gd->h_in);
     dmodel_free(gd->w);
     free(gd);
+}
+
+extern "C" size_t ink_gpu_draft_bytes(const OcInklingDraft *d, uint32_t n_ctx)
+{
+    const size_t E = d->n_embd, R = d->rank, V = d->n_vocab, F = sizeof(float);
+    const size_t KV = (size_t)d->n_head_kv * HD, QD = (size_t)d->n_head * HD, FF = d->n_ff, NJ = 2 * R + 2 * E;
+    size_t b = 0;
+    for (uint32_t l = 0; l < d->n_layer; l++) {
+        const OcInkDraftLayer *ly = &d->layers[l];
+        const OcInkMat *w[9] = { &ly->wq, &ly->wk, &ly->wv, &ly->wo, &ly->wk_ctx, &ly->wv_ctx, &ly->ffn_gate, &ly->ffn_up, &ly->ffn_down };
+        for (int k = 0; k < 9; k++) b += w[k]->mat_bytes * w[k]->n_mat;
+        b += (4 * E + 3 * HD) * F;
+        uint32_t cap = ly->swa ? d->n_swa + 64 : n_ctx;
+        if (cap > n_ctx) cap = n_ctx;
+        b += 2 * (size_t)cap * KV * F;
+    }
+    b += E * F + 3 * R * NJ * F + V * (R / 64 * 36) + 3 * R * F + V * F + V * R * sizeof(uint16_t);
+    b += (DS_IC * d->n_targets * E + DS_NB * E + DS_IC * E + 2 * DS_NB * QD + 2 * DS_IC * KV + DS_NB * E +
+          2 * DS_NB * FF + (DS_NB - 1) * V + R + NJ + 3 * R + R + V + E) * F;
+    return b + b / 50 + (64u << 20);   /* allocation padding */
 }
 
 extern "C" OcError ink_gpu_draft_new(InkGpu *s, const OcInklingDraft *d, uint32_t n_ctx, InkGpuDraft **out)

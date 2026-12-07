@@ -518,7 +518,14 @@ OcError oc_inkling_spec_new(const OcInklingDraft *d, OcInklingSession *target, u
     if (!sp->act.q || !sp->act.d) e = OC_ERR_OOM;
     if (e != OC_OK) { oc_inkling_spec_free(sp); return e; }
     InkGpu *g = ink_session_gpu(target);
-    if (g && !getenv("OC_INK_DS_CPU") && ink_gpu_draft_new(g, d, n_ctx, &sp->gd) != OC_OK) {
+    OcError ge = g && !getenv("OC_INK_DS_CPU") ? ink_gpu_draft_new(g, d, n_ctx, &sp->gd) : OC_OK;
+    if (ge == OC_ERR_OOM) {
+        /* long contexts: shrink the target's GPU session to make room */
+        const size_t need = ink_gpu_draft_bytes(d, n_ctx);
+        if (need && ink_session_gpu_reserve(target, need) == OC_OK && (g = ink_session_gpu(target)) != NULL)
+            ge = ink_gpu_draft_new(g, d, n_ctx, &sp->gd);
+    }
+    if (g && ge != OC_OK) {
         oc_log(OC_LOG_WARN, "inkling-draft: drafter does not fit the GPU path, drafting on the CPU");
         sp->gd = NULL;
     }

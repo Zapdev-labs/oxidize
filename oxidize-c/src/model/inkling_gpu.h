@@ -27,7 +27,8 @@ bool    ink_gpu_compiled(void);
 OcError ink_gpu_model_load(OcInklingModel *m);
 void    ink_gpu_model_free(OcInklingModel *m);
 
-OcError ink_gpu_new(const OcInklingModel *m, uint32_t n_ctx, uint32_t n_taps, InkGpu **out);
+/* reserve: device bytes to leave free beyond the backend's own margin */
+OcError ink_gpu_new(const OcInklingModel *m, uint32_t n_ctx, uint32_t n_taps, size_t reserve, InkGpu **out);
 void    ink_gpu_free(InkGpu *g);
 uint32_t ink_gpu_batch(const InkGpu *g);   /* tokens per forward the session was sized for */
 
@@ -53,6 +54,11 @@ typedef struct InkGpuDraft InkGpuDraft;
 
 /* The session's GPU forward, or NULL when it runs on the CPU. */
 InkGpu *ink_session_gpu(const OcInklingSession *s);
+/* Rebuild an unused session's GPU state leaving reserve bytes free (for a
+ * drafter); on failure the session keeps a GPU state without the reserve. */
+OcError ink_session_gpu_reserve(OcInklingSession *s, size_t reserve);
+/* Device bytes ink_gpu_draft_new needs for d at n_ctx; 0 = unknown. */
+size_t  ink_gpu_draft_bytes(const OcInklingDraft *d, uint32_t n_ctx);
 
 /* Drafter weights, K/V caches and scratch on the target session's GPU. */
 OcError ink_gpu_draft_new(InkGpu *g, const OcInklingDraft *d, uint32_t n_ctx, InkGpuDraft **out);
