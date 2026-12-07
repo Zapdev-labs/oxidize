@@ -145,6 +145,12 @@ other workloads), so the 33 GB checkpoint cannot be cached.
 | 256-token prefill (warm) | 9.93 tok/s |
 | Major faults | 150k-160k per token (~600 MB/token re-read from storage) |
 
+Reference on the same box, llama.cpp Vulkan (`qwen4-dflash2.service`:
+Qwen4-35B-A3B UD-IQ2_XS + DFlash2, 100% GPU-resident, 14.7 GB GPU memory,
+262k ctx): **12.3 tok/s decode** (32 tokens in 2.51 s, 2.67 tokens per decode
+call with the drafter) and **28.1 tok/s prefill** on a 30-token prompt. That is
+the number an oxidize-c Vulkan path has to beat or match on this hardware.
+
 `bench` reports zero decode tokens for this model: the synthetic prompt makes the
 greedy next token EOS, and `oc_dspark_advance` returns no tokens. Use the
 `prompt` subcommand for decode timing, or `bench` only for prefill.
