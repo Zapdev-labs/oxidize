@@ -482,7 +482,10 @@ OcError oc_expert_stream_touch(OcExpertStreamPool *pool, uint32_t layer,
     bool populate = pool->quiet < 32u;
     if (force != NULL && strcmp(force, "always") == 0) populate = true;
     else if (force != NULL && strcmp(force, "never") == 0) populate = false;
-    populate = populate || prefetch;
+    /* Prefetch calls default to WILLNEED-only, but an explicit override wins. */
+    if (force == NULL ||
+        (strcmp(force, "always") != 0 && strcmp(force, "never") != 0))
+        populate = populate || prefetch;
     OcMmapAdvice advice = OC_MMAP_ADVICE_WILLNEED;
     /* Issue all WILLNEED hints first so the kernel's async readahead pipeline
      * is primed for every selected expert before we start faulting. */

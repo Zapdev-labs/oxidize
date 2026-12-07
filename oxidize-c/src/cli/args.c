@@ -215,7 +215,8 @@ static bool parse_value_flag(OcCliArgs *a, const char *arg, const char *val,
     else if (match(arg, "--quantize"))     { a->quantize_input = val; *consumed_val = true; }
     else if (match(arg, "--output"))       { a->quantize_output = val; *consumed_val = true; }
     else if (match(arg, "--quant-type"))   { a->quantize_type = val; *consumed_val = true; }
-    else if (match(arg, "--backend"))       { a->backend = val; *consumed_val = true; }    else if (match(arg, "--min-p"))         { a->min_p = (float)atof(val); *consumed_val = true; }
+    else if (match(arg, "--backend"))       { a->backend = val; *consumed_val = true; }
+    else if (match(arg, "--min-p"))         { a->min_p = (float)atof(val); *consumed_val = true; }
     else if (match(arg, "--mirostat-tau"))  { a->mirostat_tau = (float)atof(val); *consumed_val = true; }
     else if (match(arg, "--mirostat-eta"))  { a->mirostat_eta = (float)atof(val); *consumed_val = true; }
     else if (match(arg, "--bench-iters"))   { a->bench_iterations = val[0] == '-' ? 0 : atoi(val); *consumed_val = true; }
@@ -364,7 +365,12 @@ bool oc_cli_context_parse(int argc, char **argv, OcCliContext *ctx)
             i++;
         }
         else if (match(arg, "--mtp-model"))      { ctx->mtp_model = val; i++; }
-        else if (match(arg, "--draft-tokens"))   { ctx->draft_tokens = atoi(val); i++; }
+        else if (match(arg, "--draft-tokens")) {
+            uint32_t n;
+            if (!oc_parse_u32(val, &n) || n > 16) cli_bad_value(arg, val);
+            else ctx->draft_tokens = (int)n;
+            i++;
+        }
         else if (match(arg, "--kv-compress"))    { ctx->kv_compress = val; i++; }
         else if (match(arg, "--prefill-chunk-size")) {
             parse_prefill_chunk_size(&ctx->prefill_chunk_size, val);

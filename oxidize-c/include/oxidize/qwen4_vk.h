@@ -24,7 +24,9 @@ typedef struct OcQ4Gpu OcQ4Gpu;
  * shader, or the device cannot host it; the session then keeps the CPU path. */
 OcError oc_q4_vk_attach(struct OcLlamaSession *s);
 
-/* y = lm_head * x on the GPU. OC_ERR_BACKEND when g is NULL or a submit fails. */
+/* y = lm_head * x on the GPU. Returns OC_ERR_INVALID_ARG for NULL arguments
+ * in Vulkan builds; OC_ERR_BACKEND when Vulkan is unavailable or a GPU
+ * operation fails. */
 OcError oc_q4_vk_lm_head(OcQ4Gpu *g, const float *x, float *y);
 
 void oc_q4_vk_free(OcQ4Gpu *g);

@@ -152,6 +152,8 @@ static void print_help(void)
 "  --backend cpu|cuda     Compute backend (default cpu)\n"
 "  --cuda-selftest        Run CUDA kernel self-test (no GGUF) and exit\n"
 "  --stream-experts       SSD expert offload (no whole-file readahead/mlock)\n"
+"  --gpu                  Offload to the GPU where the architecture supports it\n"
+"                         (qwen4exp: output head on Vulkan)\n"
 "  --expert-cache-mb N    Expert working set budget; 0/unset = let the kernel\n"
 "                         page cache manage eviction (recommended)\n"
 "  --prerouter PATH       Edge0 prerouter.safetensors (prediction is routing)\n"
@@ -373,7 +375,7 @@ static OcError run_generation(const OcCliArgs *args)
 
     /* qwen4exp: --gpu offloads the output head to Vulkan (prototype; the
      * rest of the model stays on the CPU). */
-    if (args->gpu && model.cfg.is_qwen4exp) {
+    if (args->gpu && !use_cuda && model.cfg.is_qwen4exp) {
         OcError ge = oc_q4_vk_attach(&sess);
         if (ge != OC_OK)
             oc_log(OC_LOG_WARN, "gpu: qwen4exp head offload unavailable (%s)",

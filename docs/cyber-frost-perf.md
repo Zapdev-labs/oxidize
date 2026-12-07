@@ -95,15 +95,17 @@ count one row.
 
 | Component | MB/token |
 |---|---:|
-| Dense block weights (attention, GDN, QSA, shared-expert except below) | 1242 |
-| Routed experts (8/256 of 20.0 GB) | 626 |
+| Dense block weights, all 40 layers (attention, GDN, QSA, HC, shared expert, SSM/PLE projections) | 1242 |
+|   of which hyper-connections | 214 |
+|   of which shared expert | 79 |
+|   of which SSM/PLE projections and convs | 160 |
+| Routed experts (8/256 of the 20.0 GB expert tensors) | 626 |
 | lm_head (Q6_K, read in full) | 420 |
-| Hyper-connections | 214 |
-| Shared expert | 79 |
-| SSM/PLE projections and convs | 160 |
-| Embedding (one row) | ~0 |
-| PLE table (24 rows of 72 B) | ~0 |
+| Embedding (one row), PLE table (24 rows of 72 B) | ~0 |
 | **Total** | **~2290** |
+
+The 1242 MB row is the sum over every non-expert `blk.*` tensor; the three
+"of which" rows are its breakdown and must not be added again.
 
 Roofline at 64.9 GB/s: **28.4 tok/s**. At the CPU's 43.3 GB/s: **19.0 tok/s**.
 
@@ -147,8 +149,9 @@ other workloads), so the 33 GB checkpoint cannot be cached.
 
 Reference on the same box, llama.cpp Vulkan (`qwen4-dflash2.service`:
 Qwen4-35B-A3B UD-IQ2_XS + DFlash2, 100% GPU-resident, 14.7 GB GPU memory,
-262k ctx): **12.3 tok/s decode** (32 tokens in 2.51 s, 2.67 tokens per decode
-call with the drafter) and **28.1 tok/s prefill** on a 30-token prompt. That is
+262k ctx): **12.7 tok/s decode** (32 tokens in 2.51 s, i.e. 2.67 tokens per
+decode call with the drafter; the server's own gauge reported 12.3 tok/s) and
+**28.1 tok/s prefill** on a 30-token prompt. That is
 the number an oxidize-c Vulkan path has to beat or match on this hardware.
 
 `bench` reports zero decode tokens for this model: the synthetic prompt makes the
@@ -230,9 +233,10 @@ Key quantitative warnings from the analysis:
   thrashes. Pinning pays only with a policy that prevents streamed experts from
   evicting the pinned pages.
 - Multi-draft verification multiplies the *expert union*: 4 positions x top-8/256
-  is ~30 distinct experts without correlation, i.e. 4.34 GB of expert reads per
-  step; correlated MTP routing cuts it to ~12-16. That is why cold MTP runs showed
-  no gain. Cap k so the union stays <= 2x top-8.
+  is ~30 distinct experts without routing correlation, i.e. ~2.34 GB of expert
+  reads per step (30 x 20.0 GB / 256); correlated MTP routing cuts it to ~12-16
+  experts. That is why cold MTP runs showed no gain. Cap k so the union stays
+  <= 2x top-8.
 - QSA is a correctness gate that changes the attention op in both backends, so it
   should land before the Vulkan path, not after.
 - `RLIMIT_MEMLOCK` is 8 MiB (hard limit) on both test boxes, so `mlock()` of the
@@ -267,7 +271,7 @@ memory-starved box, where the GPU buffer is pinned while the CPU page cache thra
 
 ### 7.2 New code
 
-`src/model/qwen4_vk.c` (+ `include/oxidize/qwen4_gpu.h`), parallel to
+`src/model/qwen4_vk.c` (+ `include/oxidize/qwen4_vk.h`), parallel to
 `inkling_vk.c` rather than folded into it:
 
 - `kquant_mv.comp` / `kquant_mm.comp`: K-quant x int8 GEMV/GEMM, one pipeline per
@@ -406,15 +410,18 @@ economics:
   plus a catch-up pass. At k=4 that is ~1.25 GB of extra lm_head reads per step,
   which is why more drafts is not automatically better on a bandwidth-bound box.
 - The expert union also grows: 4 verify positions x top-8/256 is ~30 distinct
-  experts without routing correlation (4.34 GB of expert reads), versus ~12-16
-  correlated. Cap k so the union stays <= 2x top-8.
+  experts without routing correlation (~2.34 GB of expert reads at 20.0 GB /
+  256 experts), versus ~12-16 with correlated routing. Cap k so the union
+  stays <= 2x top-8.
 - The obvious fix for draft cost: `q4e_mtp_head_argmax` always runs a full
   vocab matvec. Threading the top-k candidate ids from the last verify logits
   into it (vLLM-style index sharing) reduces a 417 MB read to k x 2048 weights
   per draft. The verify `mm_batch` must stay full for exact greedy acceptance.
-- Robustness bugs found: the verify error path does not roll back recurrent/PLE
-  state; RQ KV with `window <= k+1` silently corrupts the ring under MTP; the
-  debug print reads uninitialized `g[k+1..4]`.
+- Robustness bugs found and fixed in this branch: the verify error path left
+  recurrent/PLE state past P (the head is now poisoned so a retry fails
+  loudly), RQ KV with `window <= k+1` could silently corrupt the ring (the
+  draft is now shrunk to the window or refused), and the debug print read
+  uninitialized `g[k+1..4]` (now prints only initialized entries).
 
 DFlash2 is the stronger drafter (395M params, 5 layers, block 8, AL ~4.3 on the
 official card) and its GGUF on this box is hidden-size compatible with the target

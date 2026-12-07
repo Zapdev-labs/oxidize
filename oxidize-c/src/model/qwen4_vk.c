@@ -43,6 +43,16 @@ OcError oc_q4_vk_attach(OcLlamaSession *s)
                "qwen4-vk: output head is not Q6_K; keeping the CPU path");
         return OC_ERR_BACKEND;
     }
+    /* The shader stages at most 2048 activation values, one 32-value slice
+     * per lane, and assumes whole 256-value superblocks. */
+    if (m->output.cols == 0 || m->output.cols > 2048 ||
+        m->output.cols % 256u != 0 ||
+        m->output.row_bytes != (size_t)(m->output.cols / 256u) * 210u) {
+        oc_log(OC_LOG_INFO,
+               "qwen4-vk: unsupported output head shape (cols %zu, row %zu)",
+               m->output.cols, m->output.row_bytes);
+        return OC_ERR_BACKEND;
+    }
 
     OcQ4Gpu *g = calloc(1, sizeof *g);
     if (g == NULL) return OC_ERR_OOM;
@@ -57,6 +67,12 @@ OcError oc_q4_vk_attach(OcLlamaSession *s)
 
     OcError e = oc_vk_init(&g->vk);
     if (e != OC_OK) goto fail;
+    if (oc_vk_info(g->vk)->subgroup_size < 8u) {
+        oc_log(OC_LOG_INFO, "qwen4-vk: subgroup size %u is too small",
+               oc_vk_info(g->vk)->subgroup_size);
+        e = OC_ERR_BACKEND;
+        goto fail;
+    }
 
     const size_t wbytes = (size_t)g->rows * g->row_bytes;
     e = oc_vk_buf_new(g->vk, wbytes, OC_VK_MEM_DEVICE, &g->w);
@@ -105,6 +121,7 @@ fail:
 OcError oc_q4_vk_lm_head(OcQ4Gpu *g, const float *x, float *y)
 {
     if (g == NULL || x == NULL || y == NULL) return OC_ERR_INVALID_ARG;
+    if (g->a.map == NULL || g->y.map == NULL) return OC_ERR_BACKEND;
     memcpy(g->a.map, x, (size_t)g->cols * sizeof(float));
     const Q4VkPush push = {
         .w = g->w.addr, .a = g->a.addr, .y = g->y.addr,

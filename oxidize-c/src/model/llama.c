@@ -49,6 +49,8 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <fcntl.h>
+#include <unistd.h>
 
 struct OcK2Mtp;
 static void k2_mtp_free(struct OcK2Mtp *k);
@@ -4365,8 +4367,10 @@ static int g_q4e_prof_on = -1;
 
 static bool q4e_prof_on(void)
 {
-    if (g_q4e_prof_on < 0)
-        g_q4e_prof_on = getenv("OC_Q4E_PROF") != NULL ? 1 : 0;
+    if (g_q4e_prof_on < 0) {
+        const char *v = getenv("OC_Q4E_PROF");
+        g_q4e_prof_on = v != NULL && strcmp(v, "1") == 0;
+    }
     return g_q4e_prof_on != 0;
 }
 
@@ -5848,7 +5852,8 @@ static OcError forward_qwen4exp(OcLlamaSession *s, uint32_t token,
                                        logits_out) == OC_OK;
         if (!gpu_head)
             matvec(&m->output, s->normed, logits_out, s->dequant_temp);
-        if (gpu_head && getenv("OC_Q4E_GPU_CHECK") != NULL) {
+        const char *gpu_check = getenv("OC_Q4E_GPU_CHECK");
+        if (gpu_head && gpu_check != NULL && strcmp(gpu_check, "1") == 0) {
             /* A/B against the CPU head: max abs diff and top-1 agreement. */
             float *ref = malloc(m->output.rows * sizeof(float));
             if (ref != NULL) {
@@ -5868,7 +5873,12 @@ static OcError forward_qwen4exp(OcLlamaSession *s, uint32_t token,
                         top_cpu == top_gpu ? "OK" : "MISMATCH");
                 const char *dump = getenv("OC_Q4E_GPU_CHECK_FILE");
                 if (dump != NULL) {
-                    FILE *fp = fopen(dump, "ab");
+                    /* Prompt-derived logits and activations: owner-only. */
+                    FILE *fp = NULL;
+                    const int fd = open(dump, O_WRONLY | O_CREAT | O_APPEND,
+                                        0600);
+                    if (fd >= 0) fp = fdopen(fd, "ab");
+                    if (fp == NULL && fd >= 0) close(fd);
                     if (fp != NULL) {
                         fwrite(ref, sizeof(float), m->output.rows, fp);
                         fwrite(logits_out, sizeof(float), m->output.rows, fp);

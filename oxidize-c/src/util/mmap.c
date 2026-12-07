@@ -423,11 +423,17 @@ bool oc_mmap_mlock_range(void *addr, size_t len)
         .rlim_max = RLIM_INFINITY,
     };
     (void)setrlimit(RLIMIT_MEMLOCK, &unlimited);
+    /* Headroom is checked against everything locked so far: callers lock
+     * many spans under one budget, and each span alone can look safe. */
+    static size_t locked;
     uint64_t available = 0;
     if (oc_linux_mem_available_bytes(&available) &&
-        (uint64_t)len >= (available * 7ull) / 10ull)
+        (uint64_t)len + (uint64_t)locked >= (available * 7ull) / 10ull)
         return false;
-    if (mlock(addr, len) == 0) return true;
+    if (mlock(addr, len) == 0) {
+        locked += len;
+        return true;
+    }
     oc_log(OC_LOG_WARN, "mmap: mlock(%zu bytes) failed: %s",
            len, strerror(errno));
     return false;

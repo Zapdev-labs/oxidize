@@ -30,7 +30,7 @@ void main()
 
     /* Stage the activation: the weight loop reads each value once per row,
      * and scalar global reads of host memory are the measured bottleneck. */
-    for (uint t = tid; t < 512u; t += 256u) {
+    for (uint t = tid; t < p.n_super * 64u; t += 256u) {
         const vec4 v = FV4(p.a).v[t];
         xs[t * 4u] = v.x; xs[t * 4u + 1u] = v.y;
         xs[t * 4u + 2u] = v.z; xs[t * 4u + 3u] = v.w;
