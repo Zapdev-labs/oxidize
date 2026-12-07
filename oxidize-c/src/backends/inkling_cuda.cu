@@ -54,6 +54,15 @@ extern "C" {
         }                                                                                         \
     } while (0)
 
+/* CK for void enqueue paths: log, the next synchronize reports the failure */
+#define CK_V(x)                                                                                   \
+    do {                                                                                          \
+        cudaError_t ce_ = (x);                                                                    \
+        if (ce_ != cudaSuccess)                                                                   \
+            oc_log(OC_LOG_ERROR, "inkling-cuda: %s failed: %s (%s:%d)", #x, cudaGetErrorString(ce_), \
+                   __FILE__, __LINE__);                                                           \
+    } while (0)
+
 /* ─── weights ───────────────────────────────────────────────────────────── */
 
 struct DMat {
@@ -2016,6 +2025,7 @@ struct InkGpu {
     cudaStream_t st;
     uint32_t n_ctx, B, NC, vstride, n_taps, max_split;
     uint32_t part_rows; /* token rows x splits the attention partials hold */
+    uint32_t dec_swa_chunk, dec_max_split; /* one-token graph attention splits */
     uint32_t attn_qt;   /* query tiles per k_attn_tc block (OC_INK_CUDA_ATTN_QT) */
     uint32_t last_n;
     bool     last_big;
@@ -2036,6 +2046,10 @@ struct InkGpu {
     bool     graphing;  /* capturing the one-token graph: positions come from dpos */
     bool     no_graph;
     cudaGraphExec_t gexec;
+    /* one-token loop controllers q/k/v run as parallel branches */
+    cudaStream_t fst[2];
+    cudaEvent_t  fev[3];
+    bool         no_fork;   /* OC_INK_CUDA_NO_FORK=1: one stream */
     uint32_t *dpos, *h_pos;
     void    *kc[OC_INK_MAX_VISITS], *vc[OC_INK_MAX_VISITS];   /* element type kvt[vi] */
     uint8_t  kvt[OC_INK_MAX_VISITS];                         /* KV_F32 / KV_F16 / KV_Q8 */
@@ -2134,6 +2148,8 @@ extern "C" void ink_gpu_free(InkGpu *s)
     cudaFree(s->hist);
     cudaFree(s->arena);
     cudaFreeHost(s->h_x);
+    for (int i = 0; i < 2; i++) if (s->fst[i]) cudaStreamDestroy(s->fst[i]);
+    for (int i = 0; i < 3; i++) if (s->fev[i]) cudaEventDestroy(s->fev[i]);
     if (s->st) cudaStreamDestroy(s->st);
     free(s);
 }
@@ -2176,6 +2192,8 @@ static OcError gpu_new_b(const OcInklingModel *m, uint32_t n_ctx, uint32_t n_tap
     OcError e = OC_OK;
 #define TRY(x) do { if (e == OC_OK && (x) != cudaSuccess) e = OC_ERR_OOM; } while (0)
     TRY(cudaStreamCreateWithFlags(&s->st, cudaStreamDefault));
+    for (int i = 0; i < 2; i++) TRY(cudaStreamCreateWithFlags(&s->fst[i], cudaStreamNonBlocking));
+    for (int i = 0; i < 3; i++) TRY(cudaEventCreateWithFlags(&s->fev[i], cudaEventDisableTiming));
     {
         int dev = 0, major = 0;
         cudaGetDevice(&dev);
@@ -2279,6 +2297,12 @@ static OcError gpu_new_b(const OcInklingModel *m, uint32_t n_ctx, uint32_t n_tap
     {
         const char *ng = getenv("OC_INK_CUDA_NO_GRAPH");
         s->no_graph = ng && *ng == '1';
+        const char *nf = getenv("OC_INK_CUDA_NO_FORK");
+        s->no_fork = nf && *nf == '1';
+        const char *sc = getenv("OC_INK_CUDA_DEC_SWA_CHUNK"), *ms = getenv("OC_INK_CUDA_DEC_MAX_SPLIT");
+        s->dec_swa_chunk = sc && atoi(sc) > 0 ? (uint32_t)atoi(sc) : 64;
+        s->dec_max_split = ms && atoi(ms) > 0 ? (uint32_t)atoi(ms) : 64;
+        if (s->dec_max_split > s->part_rows) s->dec_max_split = s->part_rows;
     }
     *out = s;
     return OC_OK;
@@ -2395,11 +2419,11 @@ static void push_block(InkGpu *s, GBlocks *bl, const float *x, uint32_t n)
 
 /* cur[k] <- (1 - tanh forget) cur[k] + tanh gain msg[k] for controllers ctrl[k]. */
 static void d_ctrl(InkGpu *s, const DLayer *L, const int *ctrl, int nc, float *const *cur, const float *const *msg,
-                   uint32_t n)
+                   uint32_t n, int slot0 = 0)
 {
     const uint32_t E = s->m->n_embd, R = s->m->gate_rank;
     const size_t BE = (size_t)s->B * E;
-    for (int k = 0; k < nc; k++) {
+    for (int k = slot0; k < slot0 + nc; k++) {
         float *cat = s->cat + (size_t)k * s->B * 2 * E, *gl = s->gl + (size_t)k * s->B * R;
         k_ctrl_cat<<<n, n < 16 ? 1024 : 256, 0, s->st>>>(cur[k], msg[k], E, cat);
         d_linear(s, &L->cdown[ctrl[k]], 0, cat, 2 * E, n, gl, R);
@@ -2537,8 +2561,10 @@ static void d_attn(InkGpu *s, const DLayer *L, uint32_t vi, bool swa, uint32_t n
     if (s->graphing) {
         /* one token, any position: a fixed split count, chunk derived on the device */
         const uint32_t span = swa ? m->n_swa : s->cap[vi];
-        nsplit = cdiv(span, ATT_CHUNK);
-        if (nsplit > 64) nsplit = 64;
+        /* one warp walks its keys serially: short windows take more splits so
+         * the grid fills the GPU (OC_INK_CUDA_DEC_SWA_CHUNK=128 is the old order) */
+        nsplit = cdiv(span, swa ? s->dec_swa_chunk : ATT_CHUNK);
+        if (nsplit > s->dec_max_split) nsplit = s->dec_max_split;
         if (nsplit < 1) nsplit = 1;
         chunk = 0;
     }
@@ -2571,23 +2597,40 @@ static void visit(InkGpu *s, uint32_t vi, uint32_t il, uint32_t n, uint32_t pos0
 
     float *in[3] = { s->in3, s->in3 + BE, s->in3 + 2 * BE };
     const int n_in = shared ? 1 : 3;
+    /* source of input k before its controller and norm */
+    const float *src[3];
     if (L->attn_res_query) {
         d_mix(s, bl->blk, bl->rs, bl->n_blk, s->cur, n, L->attn_res_query, ly->n_attn_res_query, s->mixed);
-        for (int k = 0; k < n_in; k++) d_copy(s, in[k], s->mixed + (size_t)(ly->swa ? 0 : k) * nE, nE);
+        for (int k = 0; k < n_in; k++) src[k] = s->mixed + (size_t)(ly->swa ? 0 : k) * nE;
     } else {
-        for (int k = 0; k < n_in; k++) d_copy(s, in[k], s->cur, nE);
+        for (int k = 0; k < n_in; k++) src[k] = s->cur;
     }
+    const float *nw[3] = { L->q_inp_norm, L->k_inp_norm, L->v_inp_norm };
+    if (ly->swa) nw[0] = nw[1] = nw[2] = L->attn_norm;
     if (msgs) {
+        /* the controllers update in[k] in place */
         static const int ctrl_qkv[3] = { 0, 1, 2 };
         const float *mg[3] = { msgs, msgs + nE, msgs + 2 * nE };
-        d_ctrl(s, L, ctrl_qkv, 3, in, mg, n);
-    }
-    if (ly->swa) {
-        for (int k = 0; k < n_in; k++) d_norm(s, in[k], E, L->attn_norm, m->eps, in[k], E, E, n);
+        const bool fork = n == 1 && !s->no_fork && !s->no_split;
+        if (fork) CK_V(cudaEventRecord(s->fev[0], s->st));
+        cudaStream_t main_st = s->st;
+        for (int k = 0; k < n_in; k++) {
+            if (fork && k > 0) {
+                s->st = s->fst[k - 1];
+                CK_V(cudaStreamWaitEvent(s->st, s->fev[0], 0));
+            }
+            d_copy(s, in[k], src[k], nE);
+            d_ctrl(s, L, ctrl_qkv, 1, in, mg, n, k);
+            d_norm(s, in[k], E, nw[k], m->eps, in[k], E, E, n);
+            if (fork && k > 0) {
+                CK_V(cudaEventRecord(s->fev[k], s->st));
+                s->st = main_st;
+            }
+        }
+        if (fork)
+            for (int k = 1; k < n_in; k++) CK_V(cudaStreamWaitEvent(s->st, s->fev[k], 0));
     } else {
-        d_norm(s, in[0], E, L->q_inp_norm, m->eps, in[0], E, E, n);
-        d_norm(s, in[1], E, L->k_inp_norm, m->eps, in[1], E, E, n);
-        d_norm(s, in[2], E, L->v_inp_norm, m->eps, in[2], E, E, n);
+        for (int k = 0; k < n_in; k++) d_norm(s, src[k], E, nw[k], m->eps, in[k], E, E, n);
     }
     const float *kin = shared ? in[0] : in[1], *vin = shared ? in[0] : in[2];
     if (n == 1 && !s->no_split) {
