@@ -722,9 +722,7 @@ OcError oc_inkling_session_use_gpu(OcInklingSession *s)
     }
     free(s->taps);
     s->taps = taps;
-    s->max_batch = INK_GPU_MAX_BATCH;
-    const char *mb = getenv("OC_INK_GPU_BATCH");
-    if (mb && atoi(mb) > 0 && atoi(mb) <= INK_GPU_MAX_BATCH) s->max_batch = (uint32_t)atoi(mb);
+    s->max_batch = ink_gpu_batch(s->gpu);
     return OC_OK;
 }
 

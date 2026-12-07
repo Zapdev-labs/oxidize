@@ -544,6 +544,8 @@ static void prof_report(InkGpu *s)
                 tot > 0 ? 100.0 * s->prof_ns[i] / tot : 0.0, s->prof_ns[i] * 1e-6 / (double)s->prof_calls);
 }
 
+uint32_t ink_gpu_batch(const InkGpu *s) { return s->B; }
+
 void ink_gpu_free(InkGpu *s)
 {
     if (!s) return;
@@ -570,6 +572,8 @@ OcError ink_gpu_new(const OcInklingModel *m, uint32_t n_ctx, uint32_t n_taps, In
     s->prof = getenv("OC_INK_PROF") != NULL && oc_vk_info(s->vk)->timestamp_ns > 0.0;
     s->n_ctx = n_ctx;
     s->B = INK_GPU_MAX_BATCH;
+    const char *mb = getenv("OC_INK_GPU_BATCH");
+    if (mb && atoi(mb) > 0 && (uint32_t)atoi(mb) < s->B) s->B = (uint32_t)atoi(mb);
     s->n_taps = n_taps;
     for (uint32_t vi = 0; vi < m->n_visits; vi++) if (m->visit_layer[vi] % m->res_block == 0) s->n_pool++;
     if (s->n_pool > N_POOL) { free(s); return OC_ERR_MODEL; }
@@ -1502,6 +1506,7 @@ OcError ink_gpu_new(const OcInklingModel *m, uint32_t n_ctx, uint32_t n_taps, In
     return OC_ERR_BACKEND;
 }
 void ink_gpu_free(InkGpu *g) { (void)g; }
+uint32_t ink_gpu_batch(const InkGpu *g) { (void)g; return INK_GPU_MAX_BATCH; }
 OcError ink_gpu_forward(InkGpu *g, const uint32_t *tokens, size_t n, uint32_t pos0, uint32_t keep,
                         float *logits, bool all_logits, const int32_t *tap_visits, uint32_t n_taps, float *taps)
 {

@@ -866,10 +866,22 @@ __global__ void k_commit(float *hist, uint32_t n_visits, uint32_t NC, uint32_t v
     h[2 * (size_t)NC] = c;
 }
 
+/* KV cache rows are F32, or F16 for long contexts. */
+__device__ __forceinline__ float4 kv_ld4(const float *p) { return *(const float4 *)p; }
+__device__ __forceinline__ float4 kv_ld4(const __half *p)
+{
+    const uint2 u = *(const uint2 *)p;
+    const float2 a = __half22float2(*(const __half2 *)&u.x), b = __half22float2(*(const __half2 *)&u.y);
+    return make_float4(a.x, a.y, b.x, b.y);
+}
+__device__ __forceinline__ void kv_st(float *p, float v) { *p = v; }
+__device__ __forceinline__ void kv_st(__half *p, float v) { *p = __float2half_rn(v); }
+
 /* Q and R clip with log scaling (blocks y < NH), K clip and V norm plus the
  * cache write (blocks y >= NH). blockDim = HD. */
+template <typename KT>
 __global__ void k_qk_post(float *q, float *r, const float *kx, const float *vx, const float *qclip, const float *rclip,
-                          float *Kc, float *Vc, uint32_t pos0, const uint32_t *dpos, uint32_t NH, uint32_t NKV,
+                          KT *Kc, KT *Vc, uint32_t pos0, const uint32_t *dpos, uint32_t NH, uint32_t NKV,
                           uint32_t NR, int swa,
                           uint32_t cap, uint32_t log_floor, float qk_clip, float rel_clip, float log_alpha, float eps)
 {
@@ -897,16 +909,17 @@ __global__ void k_qk_post(float *q, float *r, const float *kx, const float *vx, 
     const uint32_t slot = swa ? p % cap : p;
     const float kv = kx[t * KVr + (size_t)g * HD + i];
     const float f = qk_clip / (sqrtf(block_sum(kv * kv, sh)) + 1e-6f);
-    Kc[(size_t)slot * KVr + (size_t)g * HD + i] = kv * fminf(f, 1.0f);
+    kv_st(Kc + (size_t)slot * KVr + (size_t)g * HD + i, kv * fminf(f, 1.0f));
     const float vv = vx[t * KVr + (size_t)g * HD + i];
     const float rs = rsqrtf(block_sum(vv * vv, sh) / (float)HD + eps);
-    Vc[(size_t)slot * KVr + (size_t)g * HD + i] = vv * rs;
+    kv_st(Vc + (size_t)slot * KVr + (size_t)g * HD + i, vv * rs);
 }
 
 /* Attention partials: block (t, h, split) runs keys [lo + split * chunk,
  * ...) of token t with an online softmax per warp and writes (m, l, acc[HD])
  * to part. 4 warps, each lane owns 4 dims. */
-__global__ void k_attn(const float *q, const float *r, const float *Kc, const float *Vc, const float *rel_bias_t,
+template <typename KT>
+__global__ void k_attn(const float *q, const float *r, const KT *Kc, const KT *Vc, const float *rel_bias_t,
                        float *part, uint32_t pos0, const uint32_t *dpos, uint32_t NH, uint32_t NKV, uint32_t NR,
                        uint32_t EXT, int swa,
                        uint32_t cap, uint32_t n_swa, uint32_t chunk, uint32_t nsplit)
@@ -928,12 +941,12 @@ __global__ void k_attn(const float *q, const float *r, const float *Kc, const fl
     for (uint32_t jk = j0 + w; jk < j1; jk += 4) {
         const uint32_t pk = lo + jk, d = p - pk;
         const size_t row = (size_t)(swa ? pk % cap : pk) * KVr + (size_t)g * HD + lane * 4;
-        const float4 kv = *(const float4 *)(Kc + row);
+        const float4 kv = kv_ld4(Kc + row);
         float s = (qv.x * kv.x + qv.y * kv.y + qv.z * kv.z + qv.w * kv.w) * ks;
         if (d < EXT && lane < NR) s += rl * rel_bias_t[(size_t)lane * EXT + d];
         s = warp_sum(s);
         const float mn = fmaxf(m, s), corr = expf(m - mn), e = expf(s - mn);
-        const float4 vv = *(const float4 *)(Vc + row);
+        const float4 vv = kv_ld4(Vc + row);
         l = l * corr + e;
         a0 = a0 * corr + e * vv.x;
         a1 = a1 * corr + e * vv.y;
@@ -1431,7 +1444,8 @@ __device__ __forceinline__ void ldsm4t(uint32_t *r, const void *p)
  * relative-bias rows for the chunk's distances are staged beside it. Same
  * math as k_attn + k_attn_comb (relative bias, sliding window, sink,
  * sigmoid gate). */
-__global__ void __launch_bounds__(ATQ) k_attn_tc(const float *q, const float *r, const float *Kc, const float *Vc,
+template <typename KT>
+__global__ void __launch_bounds__(ATQ) k_attn_tc(const float *q, const float *r, const KT *Kc, const KT *Vc,
                                                  const float *rel_bias_t, const float *sink, const float *gate,
                                                  float *out, uint32_t n, uint32_t pos0, uint32_t NH, uint32_t NKV,
                                                  uint32_t NR, uint32_t EXT, int swa, uint32_t cap, uint32_t n_swa)
@@ -1487,14 +1501,14 @@ __global__ void __launch_bounds__(ATQ) k_attn_tc(const float *q, const float *r,
         for (uint32_t i = threadIdx.x; i < AK * HD / 4; i += blockDim.x) {
             const uint32_t kr = i / (HD / 4), d4 = (i % (HD / 4)) * 4, pk = kb + kr;
             float4 kv = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
-            if (pk <= p_hi) kv = *(const float4 *)(Kc + (size_t)(swa ? pk % cap : pk) * KVr + (size_t)g * HD + d4);
+            if (pk <= p_hi) kv = kv_ld4(Kc + (size_t)(swa ? pk % cap : pk) * KVr + (size_t)g * HD + d4);
             *(__half2 *)&Ks[kr][d4] = __floats2half2_rn(kv.x, kv.y);
             *(__half2 *)&Ks[kr][d4 + 2] = __floats2half2_rn(kv.z, kv.w);
         }
         for (uint32_t i = threadIdx.x; i < AK * HD / 4; i += blockDim.x) {
             const uint32_t kr = i / (HD / 4), d4 = (i % (HD / 4)) * 4, pk = kb + kr;
             float4 vv = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
-            if (pk <= p_hi) vv = *(const float4 *)(Vc + (size_t)(swa ? pk % cap : pk) * KVr + (size_t)g * HD + d4);
+            if (pk <= p_hi) vv = kv_ld4(Vc + (size_t)(swa ? pk % cap : pk) * KVr + (size_t)g * HD + d4);
             *(__half2 *)&Vs[kr][d4] = __floats2half2_rn(vv.x, vv.y);
             *(__half2 *)&Vs[kr][d4 + 2] = __floats2half2_rn(vv.z, vv.w);
         }
@@ -1839,10 +1853,13 @@ struct InkGpu {
     bool     no_graph;
     cudaGraphExec_t gexec;
     uint32_t *dpos, *h_pos;
-    float   *kc[OC_INK_MAX_VISITS], *vc[OC_INK_MAX_VISITS];
+    void    *kc[OC_INK_MAX_VISITS], *vc[OC_INK_MAX_VISITS];   /* float, or __half when kv16 */
+    bool     kv16;
+    size_t   kv_es;     /* bytes per cache element */
     uint32_t cap[OC_INK_MAX_VISITS];
     float   *hist;
-    float   *saved[OC_INK_SAVE_SLOTS], *saved_swa[OC_INK_SAVE_SLOTS];
+    float   *saved[OC_INK_SAVE_SLOTS];
+    uint8_t *saved_swa[OC_INK_SAVE_SLOTS];
     float   *cur, *inp_sa, *in3, *mixed, *q, *kx, *vx, *kxc, *vxc, *r, *gt, *sink, *kdyn, *vdyn, *o, *a, *ac;
     float   *xm, *msg, *cat, *gl, *gn, *fg, *prelude, *bank_out, *router, *wsel, *act, *dn, *comb, *part, *logits;
     int32_t *sel, *perm, *n_tiles;
@@ -1933,16 +1950,21 @@ extern "C" void ink_gpu_free(InkGpu *s)
 
 template <typename P> static void carve(P **dst, uint8_t *base, size_t off) { *dst = (P *)(base + off); }
 
-extern "C" OcError ink_gpu_new(const OcInklingModel *m, uint32_t n_ctx, uint32_t n_taps, InkGpu **out)
+/* left free after a session for the drafter and the runtime */
+#define SESSION_RESERVE ((size_t)640 << 20)
+
+static OcError gpu_new_b(const OcInklingModel *m, uint32_t n_ctx, uint32_t n_taps, uint32_t batch, bool kv16,
+                         bool last, InkGpu **out)
 {
     *out = NULL;
-    if (!m->gpu) return OC_ERR_INVALID_ARG;
     InkGpu *s = (InkGpu *)calloc(1, sizeof *s);
     if (!s) return OC_ERR_OOM;
     s->m = m;
     s->g = (DModel *)m->gpu;
     s->n_ctx = n_ctx;
-    s->B = INK_GPU_MAX_BATCH;
+    s->B = batch;
+    s->kv16 = kv16;
+    s->kv_es = kv16 ? sizeof(__half) : sizeof(float);
     s->n_taps = n_taps;
     uint32_t n_pool = 0;
     for (uint32_t vi = 0; vi < m->n_visits; vi++) if (m->visit_layer[vi] % m->res_block == 0) n_pool++;
@@ -1990,13 +2012,15 @@ extern "C" OcError ink_gpu_new(const OcInklingModel *m, uint32_t n_ctx, uint32_t
         const char *ng2 = getenv("OC_INK_CUDA_NO_GROUP");
         s->no_group = ng2 && *ng2 == '1';
     }
+    size_t kv_bytes = 0;
     for (uint32_t vi = 0; vi < m->n_visits && e == OC_OK; vi++) {
         const OcInkLayer *ly = &m->layers[m->visit_layer[vi]];
         uint32_t cap = ly->swa ? m->n_swa + (uint32_t)B : n_ctx;
         if (cap > n_ctx) cap = n_ctx;
         s->cap[vi] = cap;
-        TRY(cudaMalloc((void **)&s->kc[vi], 2 * (size_t)cap * KV * F));
-        if (e == OC_OK) s->vc[vi] = s->kc[vi] + (size_t)cap * KV;
+        kv_bytes += 2 * (size_t)cap * KV * s->kv_es;
+        TRY(cudaMalloc(&s->kc[vi], 2 * (size_t)cap * KV * s->kv_es));
+        if (e == OC_OK) s->vc[vi] = (uint8_t *)s->kc[vi] + (size_t)cap * KV * s->kv_es;
     }
     TRY(cudaMalloc((void **)&s->hist, (size_t)m->n_visits * s->vstride * F));
     TRY(cudaMemset(s->hist, 0, (size_t)m->n_visits * s->vstride * F));
@@ -2030,8 +2054,18 @@ extern "C" OcError ink_gpu_new(const OcInklingModel *m, uint32_t n_ctx, uint32_t
     const size_t ht = B * (n_taps ? n_taps : 1) * E * F;
     TRY(cudaMallocHost((void **)&s->h_x, hx + hl + ht + 256));
 #undef TRY
+    {
+        size_t fr = 0, tot = 0;
+        cudaMemGetInfo(&fr, &tot);
+        if (e == OC_OK && fr < SESSION_RESERVE && !last) e = OC_ERR_OOM;
+        if (e == OC_OK || last)
+            oc_log(e == OC_OK ? OC_LOG_INFO : OC_LOG_ERROR,
+                   "inkling-cuda: session n_ctx %u, batch %u: KV %s %.2f GB, scratch %.2f GB, %.2f GB free", n_ctx,
+                   s->B, kv16 ? "f16" : "f32", kv_bytes / 1e9, off / 1e9, fr / 1e9);
+    }
     if (e != OC_OK) {
-        oc_log(OC_LOG_ERROR, "inkling-cuda: cannot allocate the session (n_ctx %u)", n_ctx);
+        (void)cudaGetLastError();
+        if (last) oc_log(OC_LOG_ERROR, "inkling-cuda: cannot allocate the session (n_ctx %u)", n_ctx);
         ink_gpu_free(s);
         return e;
     }
@@ -2045,6 +2079,35 @@ extern "C" OcError ink_gpu_new(const OcInklingModel *m, uint32_t n_ctx, uint32_t
     *out = s;
     return OC_OK;
 }
+
+/* The prefill batch sizes the scratch and every sliding-window cache, so a
+ * long context that does not fit at 4096 tokens per call halves it down to
+ * 256 before giving up. OC_INK_GPU_BATCH caps the first try. */
+extern "C" OcError ink_gpu_new(const OcInklingModel *m, uint32_t n_ctx, uint32_t n_taps, InkGpu **out)
+{
+    *out = NULL;
+    if (!m->gpu) return OC_ERR_INVALID_ARG;
+    uint32_t b0 = INK_GPU_MAX_BATCH;
+    const char *mb = getenv("OC_INK_GPU_BATCH");
+    if (mb && atoi(mb) > 0 && (uint32_t)atoi(mb) < b0) b0 = (uint32_t)atoi(mb);
+    /* OC_INK_CUDA_KV=f16|f32; by default F32 while it fits with batches of
+     * 1024+ tokens (short contexts stay bit-identical), then F16 */
+    const char *kv = getenv("OC_INK_CUDA_KV");
+    const bool only16 = kv && !strcmp(kv, "f16"), only32 = kv && !strcmp(kv, "f32");
+    for (int f16 = only16 ? 1 : 0; f16 <= (only32 ? 0 : 1); f16++) {
+        const uint32_t floor = f16 || only32 ? 256 : 1024;
+        for (uint32_t b = b0;; b /= 2) {
+            const bool last = b / 2 < floor;
+            const bool very_last = last && (f16 || only32);
+            const OcError e = gpu_new_b(m, n_ctx, n_taps, b, f16 != 0, very_last, out);
+            if (e != OC_ERR_OOM) return e;
+            if (last) break;
+        }
+    }
+    return OC_ERR_OOM;
+}
+
+extern "C" uint32_t ink_gpu_batch(const InkGpu *s) { return s->B; }
 
 /* ─── launch helpers ────────────────────────────────────────────────────── */
 
@@ -2223,9 +2286,15 @@ static void d_attn(InkGpu *s, const DLayer *L, uint32_t vi, bool swa, uint32_t n
     const uint32_t NH = m->n_head;
     if (s->tca && n >= AQ && NH / m->n_head_kv <= 4 && m->n_rel <= 16) {
         const uint32_t hpg = NH / m->n_head_kv, qt = 12 / hpg < 4 ? 12 / hpg : 4;
-        k_attn_tc<<<dim3(cdiv(n, AQ * qt), m->n_head_kv), 32 * hpg * qt, 0, s->st>>>(
-            s->q, s->r, s->kc[vi], s->vc[vi], L->rel_bias_t, s->sink, s->gt, s->o, n, pos0, NH, m->n_head_kv, m->n_rel,
-            m->rel_extent, swa, s->cap[vi], m->n_swa);
+        const dim3 grid(cdiv(n, AQ * qt), m->n_head_kv);
+        if (s->kv16)
+            k_attn_tc<__half><<<grid, 32 * hpg * qt, 0, s->st>>>(
+                s->q, s->r, (const __half *)s->kc[vi], (const __half *)s->vc[vi], L->rel_bias_t, s->sink, s->gt, s->o,
+                n, pos0, NH, m->n_head_kv, m->n_rel, m->rel_extent, swa, s->cap[vi], m->n_swa);
+        else
+            k_attn_tc<float><<<grid, 32 * hpg * qt, 0, s->st>>>(
+                s->q, s->r, (const float *)s->kc[vi], (const float *)s->vc[vi], L->rel_bias_t, s->sink, s->gt, s->o,
+                n, pos0, NH, m->n_head_kv, m->n_rel, m->rel_extent, swa, s->cap[vi], m->n_swa);
         return;
     }
     /* the longest key range of the call is the last token's */
@@ -2245,10 +2314,15 @@ static void d_attn(InkGpu *s, const DLayer *L, uint32_t vi, bool swa, uint32_t n
         if (nsplit < 1) nsplit = 1;
         chunk = 0;
     }
-    k_attn<<<dim3(n, NH, nsplit), 128, 0, s->st>>>(s->q, s->r, s->kc[vi], s->vc[vi], L->rel_bias_t, s->part, pos0,
-                                                    s->graphing ? s->dpos : NULL, NH,
-                                                    m->n_head_kv, m->n_rel, m->rel_extent, swa, s->cap[vi], m->n_swa,
-                                                    chunk, nsplit);
+    const uint32_t *dp = s->graphing ? s->dpos : NULL;
+    if (s->kv16)
+        k_attn<__half><<<dim3(n, NH, nsplit), 128, 0, s->st>>>(
+            s->q, s->r, (const __half *)s->kc[vi], (const __half *)s->vc[vi], L->rel_bias_t, s->part, pos0, dp, NH,
+            m->n_head_kv, m->n_rel, m->rel_extent, swa, s->cap[vi], m->n_swa, chunk, nsplit);
+    else
+        k_attn<float><<<dim3(n, NH, nsplit), 128, 0, s->st>>>(
+            s->q, s->r, (const float *)s->kc[vi], (const float *)s->vc[vi], L->rel_bias_t, s->part, pos0, dp, NH,
+            m->n_head_kv, m->n_rel, m->rel_extent, swa, s->cap[vi], m->n_swa, chunk, nsplit);
     k_attn_comb<<<dim3(n, NH), HD, 0, s->st>>>(s->part, s->sink, s->gt, s->o, NH, nsplit, nsplit);
 }
 
@@ -2318,10 +2392,16 @@ static void visit(InkGpu *s, uint32_t vi, uint32_t il, uint32_t n, uint32_t pos0
     }
     d_conv(s, vi, 0, KV, s->kx, s->kxc, n, L->conv_t[0], kdyn, NKV);
     d_conv(s, vi, KV, KV, s->vx, s->vxc, n, L->conv_t[1], vdyn, NKV);
-    k_qk_post<<<dim3(n, NH + NKV), HD, 0, s->st>>>(s->q, s->r, s->kxc, s->vxc, L->q_clip, L->rel_clip, s->kc[vi],
-                                                   s->vc[vi], pos0, s->graphing ? s->dpos : NULL, NH, NKV,
-                                                   m->n_rel, ly->swa, s->cap[vi],
-                                                   m->log_floor, m->qk_clip, m->rel_clip, m->log_alpha, m->eps);
+    if (s->kv16)
+        k_qk_post<__half><<<dim3(n, NH + NKV), HD, 0, s->st>>>(
+            s->q, s->r, s->kxc, s->vxc, L->q_clip, L->rel_clip, (__half *)s->kc[vi], (__half *)s->vc[vi], pos0,
+            s->graphing ? s->dpos : NULL, NH, NKV, m->n_rel, ly->swa, s->cap[vi], m->log_floor, m->qk_clip,
+            m->rel_clip, m->log_alpha, m->eps);
+    else
+        k_qk_post<float><<<dim3(n, NH + NKV), HD, 0, s->st>>>(
+            s->q, s->r, s->kxc, s->vxc, L->q_clip, L->rel_clip, (float *)s->kc[vi], (float *)s->vc[vi], pos0,
+            s->graphing ? s->dpos : NULL, NH, NKV, m->n_rel, ly->swa, s->cap[vi], m->log_floor, m->qk_clip,
+            m->rel_clip, m->log_alpha, m->eps);
     d_attn(s, L, vi, ly->swa, n, pos0);
 
     d_linear(s, &L->wo, 0, s->o, QD, n, s->a, E);
@@ -2497,26 +2577,27 @@ static size_t swa_visits(const OcInklingModel *m)
 
 /* Copy the sliding-window rows before pos between the caches and buf
  * ([swa visits][K, V][n_swa][KV]). */
-static OcError swa_window(InkGpu *s, float *buf, uint32_t pos, bool save)
+static OcError swa_window(InkGpu *s, uint8_t *buf, uint32_t pos, bool save)
 {
     const OcInklingModel *m = s->m;
-    const size_t KV = (size_t)m->n_head_kv * HD, W = m->n_swa, F = sizeof(float);
+    const size_t F = s->kv_es, KV = (size_t)m->n_head_kv * HD * F, W = m->n_swa;
+    /* KV and offsets below are in bytes; the copy sizes multiply by 1 */
     const uint32_t n = pos < m->n_swa ? pos : m->n_swa;
     for (uint32_t vi = 0; vi < m->n_visits; vi++) {
         if (!m->layers[m->visit_layer[vi]].swa) continue;
-        float *bk = buf, *bv = buf + W * KV;
+        uint8_t *bk = buf, *bv = buf + W * KV;
         buf += 2 * W * KV;
         for (uint32_t r = 0; r < n;) {
             const uint32_t slot = (pos - n + r) % s->cap[vi];
             uint32_t run = s->cap[vi] - slot;
             if (run > n - r) run = n - r;
-            float *ck = s->kc[vi] + (size_t)slot * KV, *cv = s->vc[vi] + (size_t)slot * KV;
+            uint8_t *ck = (uint8_t *)s->kc[vi] + (size_t)slot * KV, *cv = (uint8_t *)s->vc[vi] + (size_t)slot * KV;
             if (save) {
-                CK(cudaMemcpyAsync(bk + r * KV, ck, run * KV * F, cudaMemcpyDeviceToDevice, s->st));
-                CK(cudaMemcpyAsync(bv + r * KV, cv, run * KV * F, cudaMemcpyDeviceToDevice, s->st));
+                CK(cudaMemcpyAsync(bk + r * KV, ck, run * KV, cudaMemcpyDeviceToDevice, s->st));
+                CK(cudaMemcpyAsync(bv + r * KV, cv, run * KV, cudaMemcpyDeviceToDevice, s->st));
             } else {
-                CK(cudaMemcpyAsync(ck, bk + r * KV, run * KV * F, cudaMemcpyDeviceToDevice, s->st));
-                CK(cudaMemcpyAsync(cv, bv + r * KV, run * KV * F, cudaMemcpyDeviceToDevice, s->st));
+                CK(cudaMemcpyAsync(ck, bk + r * KV, run * KV, cudaMemcpyDeviceToDevice, s->st));
+                CK(cudaMemcpyAsync(cv, bv + r * KV, run * KV, cudaMemcpyDeviceToDevice, s->st));
             }
             r += run;
         }
@@ -2532,7 +2613,8 @@ extern "C" OcError ink_gpu_save(InkGpu *s, uint32_t keep, uint32_t slot, uint32_
     const size_t nsw = swa_visits(m), KV = (size_t)m->n_head_kv * HD;
     /* allocate first: a failure must leave the pending commit unapplied */
     if (!s->saved[slot]) CK(cudaMalloc((void **)&s->saved[slot], m->n_visits * row3 * F));
-    if (nsw && !s->saved_swa[slot]) CK(cudaMalloc((void **)&s->saved_swa[slot], nsw * 2 * m->n_swa * KV * F));
+    if (nsw && !s->saved_swa[slot])
+        CK(cudaMalloc((void **)&s->saved_swa[slot], nsw * 2 * m->n_swa * KV * s->kv_es));
     OcError e = commit(s, keep);
     if (e != OC_OK) return e;
     CK(cudaMemcpy2DAsync(s->saved[slot], row3 * F, s->hist, (size_t)s->vstride * F, row3 * F, m->n_visits,

@@ -29,6 +29,7 @@ void    ink_gpu_model_free(OcInklingModel *m);
 
 OcError ink_gpu_new(const OcInklingModel *m, uint32_t n_ctx, uint32_t n_taps, InkGpu **out);
 void    ink_gpu_free(InkGpu *g);
+uint32_t ink_gpu_batch(const InkGpu *g);   /* tokens per forward the session was sized for */
 
 /* One forward of n <= INK_GPU_MAX_BATCH tokens at positions pos0... keep > 0
  * first commits the conv history of the previous call's first keep tokens
