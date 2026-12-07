@@ -867,6 +867,16 @@ __global__ void k_commit(float *hist, uint32_t n_visits, uint32_t NC, uint32_t v
 }
 
 /* KV cache rows are F32, or F16 for long contexts. */
+/* Q8: int8 rows of HD with one float scale per (slot, KV head), the scales
+ * after the cap * KVr bytes of the cache. K rows are norm-clipped and V
+ * rows RMS-normalized, so a row's absmax scale loses little. idx is the
+ * element index (slot * KVr + g * HD + d). */
+__device__ __forceinline__ float4 kv_ld4(const int8_t *b, size_t idx, uint32_t cap, size_t KVr)
+{
+    const char4 c = *(const char4 *)(b + idx);
+    const float sc = ((const float *)(b + (size_t)cap * KVr))[idx / HD];
+    return make_float4(c.x * sc, c.y * sc, c.z * sc, c.w * sc);
+}
 __device__ __forceinline__ float4 kv_ld4(const float *p) { return *(const float4 *)p; }
 __device__ __forceinline__ float4 kv_ld4(const __half *p)
 {
@@ -876,6 +886,31 @@ __device__ __forceinline__ float4 kv_ld4(const __half *p)
 }
 __device__ __forceinline__ void kv_st(float *p, float v) { *p = v; }
 __device__ __forceinline__ void kv_st(__half *p, float v) { *p = __float2half_rn(v); }
+template <typename KT>
+__device__ __forceinline__ float4 kv_ld4(const KT *b, size_t idx, uint32_t, size_t) { return kv_ld4(b + idx); }
+
+__device__ float block_max(float v, float *sh)
+{
+    const int lane = threadIdx.x & 31, w = threadIdx.x >> 5, nw = blockDim.x >> 5;
+    for (int o = 16; o; o >>= 1) v = fmaxf(v, __shfl_xor_sync(0xffffffffu, v, o));
+    __syncthreads();
+    if (lane == 0) sh[w] = v;
+    __syncthreads();
+    v = lane < nw ? sh[lane] : 0.0f;
+    for (int o = 16; o; o >>= 1) v = fmaxf(v, __shfl_xor_sync(0xffffffffu, v, o));
+    return v;
+}
+
+/* Store element idx of a head row; every thread of the (HD-thread) block calls. */
+template <typename KT>
+__device__ __forceinline__ void kv_row_st(KT *b, size_t idx, uint32_t, size_t, float v, float *) { kv_st(b + idx, v); }
+__device__ __forceinline__ void kv_row_st(int8_t *b, size_t idx, uint32_t cap, size_t KVr, float v, float *sh)
+{
+    const float amax = block_max(fabsf(v), sh);
+    const float sc = amax > 0.0f ? amax / 127.0f : 1.0f;
+    b[idx] = (int8_t)__float2int_rn(fminf(fmaxf(v / sc, -127.0f), 127.0f));
+    if ((idx % HD) == 0) ((float *)(b + (size_t)cap * KVr))[idx / HD] = sc;
+}
 
 /* Q and R clip with log scaling (blocks y < NH), K clip and V norm plus the
  * cache write (blocks y >= NH). blockDim = HD. */
@@ -909,10 +944,10 @@ __global__ void k_qk_post(float *q, float *r, const float *kx, const float *vx, 
     const uint32_t slot = swa ? p % cap : p;
     const float kv = kx[t * KVr + (size_t)g * HD + i];
     const float f = qk_clip / (sqrtf(block_sum(kv * kv, sh)) + 1e-6f);
-    kv_st(Kc + (size_t)slot * KVr + (size_t)g * HD + i, kv * fminf(f, 1.0f));
+    kv_row_st(Kc, (size_t)slot * KVr + (size_t)g * HD + i, cap, KVr, kv * fminf(f, 1.0f), sh);
     const float vv = vx[t * KVr + (size_t)g * HD + i];
     const float rs = rsqrtf(block_sum(vv * vv, sh) / (float)HD + eps);
-    kv_st(Vc + (size_t)slot * KVr + (size_t)g * HD + i, vv * rs);
+    kv_row_st(Vc, (size_t)slot * KVr + (size_t)g * HD + i, cap, KVr, vv * rs, sh);
 }
 
 /* Attention partials: block (t, h, split) runs keys [lo + split * chunk,
@@ -941,12 +976,12 @@ __global__ void k_attn(const float *q, const float *r, const KT *Kc, const KT *V
     for (uint32_t jk = j0 + w; jk < j1; jk += 4) {
         const uint32_t pk = lo + jk, d = p - pk;
         const size_t row = (size_t)(swa ? pk % cap : pk) * KVr + (size_t)g * HD + lane * 4;
-        const float4 kv = kv_ld4(Kc + row);
+        const float4 kv = kv_ld4(Kc, row, cap, KVr);
         float s = (qv.x * kv.x + qv.y * kv.y + qv.z * kv.z + qv.w * kv.w) * ks;
         if (d < EXT && lane < NR) s += rl * rel_bias_t[(size_t)lane * EXT + d];
         s = warp_sum(s);
         const float mn = fmaxf(m, s), corr = expf(m - mn), e = expf(s - mn);
-        const float4 vv = kv_ld4(Vc + row);
+        const float4 vv = kv_ld4(Vc, row, cap, KVr);
         l = l * corr + e;
         a0 = a0 * corr + e * vv.x;
         a1 = a1 * corr + e * vv.y;
@@ -1006,8 +1041,8 @@ __global__ void k_attn_g(const float *q, const float *r, const KT *Kc, const KT 
     for (uint32_t jk = j0 + w; jk < j1; jk += 4) {
         const uint32_t pk = lo + jk, d = p - pk;
         const size_t row = (size_t)(swa ? pk % cap : pk) * KVr + (size_t)g * HD + lane * 4;
-        const float4 kv = kv_ld4(Kc + row);
-        const float4 vv = kv_ld4(Vc + row);
+        const float4 kv = kv_ld4(Kc, row, cap, KVr);
+        const float4 vv = kv_ld4(Vc, row, cap, KVr);
         const bool rb = d < EXT && lane < NR;
         const float bt = rb ? rel_bias_t[(size_t)lane * EXT + d] : 0.0f;
 #pragma unroll
@@ -1594,14 +1629,14 @@ __global__ void __launch_bounds__(ATQ) k_attn_tc(const float *q, const float *r,
         for (uint32_t i = threadIdx.x; i < AK * HD / 4; i += blockDim.x) {
             const uint32_t kr = i / (HD / 4), d4 = (i % (HD / 4)) * 4, pk = kb + kr;
             float4 kv = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
-            if (pk <= p_hi) kv = kv_ld4(Kc + (size_t)(swa ? pk % cap : pk) * KVr + (size_t)g * HD + d4);
+            if (pk <= p_hi) kv = kv_ld4(Kc, (size_t)(swa ? pk % cap : pk) * KVr + (size_t)g * HD + d4, cap, KVr);
             *(__half2 *)&Ks[kr][d4] = __floats2half2_rn(kv.x, kv.y);
             *(__half2 *)&Ks[kr][d4 + 2] = __floats2half2_rn(kv.z, kv.w);
         }
         for (uint32_t i = threadIdx.x; i < AK * HD / 4; i += blockDim.x) {
             const uint32_t kr = i / (HD / 4), d4 = (i % (HD / 4)) * 4, pk = kb + kr;
             float4 vv = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
-            if (pk <= p_hi) vv = kv_ld4(Vc + (size_t)(swa ? pk % cap : pk) * KVr + (size_t)g * HD + d4);
+            if (pk <= p_hi) vv = kv_ld4(Vc, (size_t)(swa ? pk % cap : pk) * KVr + (size_t)g * HD + d4, cap, KVr);
             *(__half2 *)&Vs[kr][d4] = __floats2half2_rn(vv.x, vv.y);
             *(__half2 *)&Vs[kr][d4 + 2] = __floats2half2_rn(vv.z, vv.w);
         }
@@ -1946,9 +1981,10 @@ struct InkGpu {
     bool     no_graph;
     cudaGraphExec_t gexec;
     uint32_t *dpos, *h_pos;
-    void    *kc[OC_INK_MAX_VISITS], *vc[OC_INK_MAX_VISITS];   /* float, or __half when kv16 */
-    bool     kv16;
-    size_t   kv_es;     /* bytes per cache element */
+    void    *kc[OC_INK_MAX_VISITS], *vc[OC_INK_MAX_VISITS];   /* element type kvt[vi] */
+    uint8_t  kvt[OC_INK_MAX_VISITS];                         /* KV_F32 / KV_F16 / KV_Q8 */
+    int      kv_mode;   /* 0 f32, 1 f16, 2 q8 full-attention + f16 sliding-window */
+    size_t   kv_es;     /* bytes per sliding-window cache element */
     uint32_t cap[OC_INK_MAX_VISITS];
     float   *hist;
     float   *saved[OC_INK_SAVE_SLOTS];
@@ -2046,7 +2082,10 @@ template <typename P> static void carve(P **dst, uint8_t *base, size_t off) { *d
 /* left free after a session for the drafter and the runtime */
 #define SESSION_RESERVE ((size_t)640 << 20)
 
-static OcError gpu_new_b(const OcInklingModel *m, uint32_t n_ctx, uint32_t n_taps, uint32_t batch, bool kv16,
+enum { KV_F32, KV_F16, KV_Q8 };
+static const char *const kv_mode_name[3] = { "f32", "f16", "q8+f16" };
+
+static OcError gpu_new_b(const OcInklingModel *m, uint32_t n_ctx, uint32_t n_taps, uint32_t batch, int kv_mode,
                          size_t reserve, bool last, InkGpu **out)
 {
     *out = NULL;
@@ -2056,8 +2095,8 @@ static OcError gpu_new_b(const OcInklingModel *m, uint32_t n_ctx, uint32_t n_tap
     s->g = (DModel *)m->gpu;
     s->n_ctx = n_ctx;
     s->B = batch;
-    s->kv16 = kv16;
-    s->kv_es = kv16 ? sizeof(__half) : sizeof(float);
+    s->kv_mode = kv_mode;
+    s->kv_es = kv_mode ? sizeof(__half) : sizeof(float);
     s->n_taps = n_taps;
     uint32_t n_pool = 0;
     for (uint32_t vi = 0; vi < m->n_visits; vi++) if (m->visit_layer[vi] % m->res_block == 0) n_pool++;
@@ -2111,9 +2150,12 @@ static OcError gpu_new_b(const OcInklingModel *m, uint32_t n_ctx, uint32_t n_tap
         uint32_t cap = ly->swa ? m->n_swa + (uint32_t)B : n_ctx;
         if (cap > n_ctx) cap = n_ctx;
         s->cap[vi] = cap;
-        kv_bytes += 2 * (size_t)cap * KV * s->kv_es;
-        TRY(cudaMalloc(&s->kc[vi], 2 * (size_t)cap * KV * s->kv_es));
-        if (e == OC_OK) s->vc[vi] = (uint8_t *)s->kc[vi] + (size_t)cap * KV * s->kv_es;
+        s->kvt[vi] = kv_mode == 0 ? KV_F32 : kv_mode == 2 && !ly->swa ? KV_Q8 : KV_F16;
+        const size_t half = s->kvt[vi] == KV_Q8 ? (size_t)cap * KV + (size_t)cap * m->n_head_kv * F
+                                                : (size_t)cap * KV * (s->kvt[vi] == KV_F32 ? F : sizeof(__half));
+        kv_bytes += 2 * half;
+        TRY(cudaMalloc(&s->kc[vi], 2 * half));
+        if (e == OC_OK) s->vc[vi] = (uint8_t *)s->kc[vi] + half;
     }
     TRY(cudaMalloc((void **)&s->hist, (size_t)m->n_visits * s->vstride * F));
     TRY(cudaMemset(s->hist, 0, (size_t)m->n_visits * s->vstride * F));
@@ -2154,7 +2196,7 @@ static OcError gpu_new_b(const OcInklingModel *m, uint32_t n_ctx, uint32_t n_tap
         if (e == OC_OK || last)
             oc_log(e == OC_OK ? OC_LOG_INFO : OC_LOG_ERROR,
                    "inkling-cuda: session n_ctx %u, batch %u: KV %s %.2f GB, scratch %.2f GB, %.2f GB free", n_ctx,
-                   s->B, kv16 ? "f16" : "f32", kv_bytes / 1e9, off / 1e9, fr / 1e9);
+                   s->B, kv_mode_name[kv_mode], kv_bytes / 1e9, off / 1e9, fr / 1e9);
     }
     if (e != OC_OK) {
         (void)cudaGetLastError();
@@ -2183,16 +2225,19 @@ extern "C" OcError ink_gpu_new(const OcInklingModel *m, uint32_t n_ctx, uint32_t
     uint32_t b0 = INK_GPU_MAX_BATCH;
     const char *mb = getenv("OC_INK_GPU_BATCH");
     if (mb && atoi(mb) > 0 && (uint32_t)atoi(mb) < b0) b0 = (uint32_t)atoi(mb);
-    /* OC_INK_CUDA_KV=f16|f32; by default F32 while it fits with batches of
-     * 1024+ tokens (short contexts stay bit-identical), then F16 */
+    /* OC_INK_CUDA_KV=f32|f16|q8 forces a cache type; by default F32 while it
+     * fits with batches of 1024+ tokens (short contexts stay bit-identical),
+     * then F16 down to 512-token batches, then int8 full-attention caches */
     const char *kv = getenv("OC_INK_CUDA_KV");
-    const bool only16 = kv && !strcmp(kv, "f16"), only32 = kv && !strcmp(kv, "f32");
-    for (int f16 = only16 ? 1 : 0; f16 <= (only32 ? 0 : 1); f16++) {
-        const uint32_t floor = f16 || only32 ? 256 : 1024;
+    int m0 = 0, m1 = 2;
+    if (kv && !strcmp(kv, "f32")) m0 = m1 = 0;
+    if (kv && !strcmp(kv, "f16")) m0 = m1 = 1;
+    if (kv && !strcmp(kv, "q8")) m0 = m1 = 2;
+    for (int mode = m0; mode <= m1; mode++) {
+        const uint32_t floor = mode == m1 ? 256 : mode == 0 ? 1024 : 512;
         for (uint32_t b = b0;; b /= 2) {
             const bool last = b / 2 < floor;
-            const bool very_last = last && (f16 || only32);
-            const OcError e = gpu_new_b(m, n_ctx, n_taps, b, f16 != 0, reserve, very_last, out);
+            const OcError e = gpu_new_b(m, n_ctx, n_taps, b, mode, reserve, last && mode == m1, out);
             if (e != OC_ERR_OOM) return e;
             if (last) break;
         }
@@ -2373,6 +2418,16 @@ static void d_moe(InkGpu *s, const DLayer *L, const float *x, uint32_t n, float 
     k_combine<<<cdiv((size_t)n * E, 256), 256, 0, s->st>>>(s->dn, s->wsel, K, E, n, out);
 }
 
+/* Run the statement with KT the element type of visit vi's cache. */
+#define KV_DISPATCH(vi, ...)                                                        \
+    do {                                                                            \
+        switch (s->kvt[vi]) {                                                       \
+        case KV_F16: { typedef __half KT; __VA_ARGS__; } break;                     \
+        case KV_Q8:  { typedef int8_t KT; __VA_ARGS__; } break;                     \
+        default:     { typedef float KT; __VA_ARGS__; } break;                      \
+        }                                                                           \
+    } while (0)
+
 static void d_attn(InkGpu *s, const DLayer *L, uint32_t vi, bool swa, uint32_t n, uint32_t pos0)
 {
     const OcInklingModel *m = s->m;
@@ -2380,14 +2435,9 @@ static void d_attn(InkGpu *s, const DLayer *L, uint32_t vi, bool swa, uint32_t n
     if (s->tca && n >= AQ && NH / m->n_head_kv <= 4 && m->n_rel <= 16) {
         const uint32_t hpg = NH / m->n_head_kv, qt = 12 / hpg < 4 ? 12 / hpg : 4;
         const dim3 grid(cdiv(n, AQ * qt), m->n_head_kv);
-        if (s->kv16)
-            k_attn_tc<__half><<<grid, 32 * hpg * qt, 0, s->st>>>(
-                s->q, s->r, (const __half *)s->kc[vi], (const __half *)s->vc[vi], L->rel_bias_t, s->sink, s->gt, s->o,
-                n, pos0, NH, m->n_head_kv, m->n_rel, m->rel_extent, swa, s->cap[vi], m->n_swa);
-        else
-            k_attn_tc<float><<<grid, 32 * hpg * qt, 0, s->st>>>(
-                s->q, s->r, (const float *)s->kc[vi], (const float *)s->vc[vi], L->rel_bias_t, s->sink, s->gt, s->o,
-                n, pos0, NH, m->n_head_kv, m->n_rel, m->rel_extent, swa, s->cap[vi], m->n_swa);
+        KV_DISPATCH(vi, k_attn_tc<KT><<<grid, 32 * hpg * qt, 0, s->st>>>(
+                            s->q, s->r, (const KT *)s->kc[vi], (const KT *)s->vc[vi], L->rel_bias_t, s->sink, s->gt,
+                            s->o, n, pos0, NH, m->n_head_kv, m->n_rel, m->rel_extent, swa, s->cap[vi], m->n_swa));
         return;
     }
     /* the longest key range of the call is the last token's */
@@ -2410,23 +2460,16 @@ static void d_attn(InkGpu *s, const DLayer *L, uint32_t vi, bool swa, uint32_t n
     const uint32_t *dp = s->graphing ? s->dpos : NULL;
     const uint32_t hpg = NH / m->n_head_kv;
     const dim3 gg(n, m->n_head_kv, nsplit);
-    const bool grouped =
-        !s->no_group && NH % m->n_head_kv == 0 &&
-        (s->kv16 ? attn_g_launch<__half>(gg, s->st, hpg, s->q, s->r, (const __half *)s->kc[vi],
-                                         (const __half *)s->vc[vi], L->rel_bias_t, s->part, pos0, dp, NH,
-                                         m->n_head_kv, m->n_rel, m->rel_extent, swa, s->cap[vi], m->n_swa, chunk,
-                                         nsplit)
-                 : attn_g_launch<float>(gg, s->st, hpg, s->q, s->r, (const float *)s->kc[vi],
-                                        (const float *)s->vc[vi], L->rel_bias_t, s->part, pos0, dp, NH, m->n_head_kv,
-                                        m->n_rel, m->rel_extent, swa, s->cap[vi], m->n_swa, chunk, nsplit));
-    if (!grouped && s->kv16)
-        k_attn<__half><<<dim3(n, NH, nsplit), 128, 0, s->st>>>(
-            s->q, s->r, (const __half *)s->kc[vi], (const __half *)s->vc[vi], L->rel_bias_t, s->part, pos0, dp, NH,
-            m->n_head_kv, m->n_rel, m->rel_extent, swa, s->cap[vi], m->n_swa, chunk, nsplit);
-    else if (!grouped)
-        k_attn<float><<<dim3(n, NH, nsplit), 128, 0, s->st>>>(
-            s->q, s->r, (const float *)s->kc[vi], (const float *)s->vc[vi], L->rel_bias_t, s->part, pos0, dp, NH,
-            m->n_head_kv, m->n_rel, m->rel_extent, swa, s->cap[vi], m->n_swa, chunk, nsplit);
+    bool grouped = false;
+    if (!s->no_group && NH % m->n_head_kv == 0)
+        KV_DISPATCH(vi, grouped = attn_g_launch<KT>(gg, s->st, hpg, s->q, s->r, (const KT *)s->kc[vi],
+                                                    (const KT *)s->vc[vi], L->rel_bias_t, s->part, pos0, dp, NH,
+                                                    m->n_head_kv, m->n_rel, m->rel_extent, swa, s->cap[vi], m->n_swa,
+                                                    chunk, nsplit));
+    if (!grouped)
+        KV_DISPATCH(vi, k_attn<KT><<<dim3(n, NH, nsplit), 128, 0, s->st>>>(
+                            s->q, s->r, (const KT *)s->kc[vi], (const KT *)s->vc[vi], L->rel_bias_t, s->part, pos0,
+                            dp, NH, m->n_head_kv, m->n_rel, m->rel_extent, swa, s->cap[vi], m->n_swa, chunk, nsplit));
     k_attn_comb<<<dim3(n, NH), HD, 0, s->st>>>(s->part, s->sink, s->gt, s->o, NH, nsplit, nsplit);
 }
 
@@ -2496,16 +2539,10 @@ static void visit(InkGpu *s, uint32_t vi, uint32_t il, uint32_t n, uint32_t pos0
     }
     d_conv(s, vi, 0, KV, s->kx, s->kxc, n, L->conv_t[0], kdyn, NKV);
     d_conv(s, vi, KV, KV, s->vx, s->vxc, n, L->conv_t[1], vdyn, NKV);
-    if (s->kv16)
-        k_qk_post<__half><<<dim3(n, NH + NKV), HD, 0, s->st>>>(
-            s->q, s->r, s->kxc, s->vxc, L->q_clip, L->rel_clip, (__half *)s->kc[vi], (__half *)s->vc[vi], pos0,
-            s->graphing ? s->dpos : NULL, NH, NKV, m->n_rel, ly->swa, s->cap[vi], m->log_floor, m->qk_clip,
-            m->rel_clip, m->log_alpha, m->eps);
-    else
-        k_qk_post<float><<<dim3(n, NH + NKV), HD, 0, s->st>>>(
-            s->q, s->r, s->kxc, s->vxc, L->q_clip, L->rel_clip, (float *)s->kc[vi], (float *)s->vc[vi], pos0,
-            s->graphing ? s->dpos : NULL, NH, NKV, m->n_rel, ly->swa, s->cap[vi], m->log_floor, m->qk_clip,
-            m->rel_clip, m->log_alpha, m->eps);
+    KV_DISPATCH(vi, k_qk_post<KT><<<dim3(n, NH + NKV), HD, 0, s->st>>>(
+                        s->q, s->r, s->kxc, s->vxc, L->q_clip, L->rel_clip, (KT *)s->kc[vi], (KT *)s->vc[vi], pos0,
+                        s->graphing ? s->dpos : NULL, NH, NKV, m->n_rel, ly->swa, s->cap[vi], m->log_floor,
+                        m->qk_clip, m->rel_clip, m->log_alpha, m->eps));
     d_attn(s, L, vi, ly->swa, n, pos0);
 
     d_linear(s, &L->wo, 0, s->o, QD, n, s->a, E);
