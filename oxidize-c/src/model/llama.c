@@ -5546,6 +5546,28 @@ static void q4e_norm_streams(const OcLlamaConfig *c, const float *res,
  * xn = norm(res); lo = silu(W_down·xn / hc); gate = W_up·lo;
  * out[e] = (1/hc) Σ_c xn[c][e]·sigmoid(gate[c][e]).
  * When inject_w is present, inject_out gets W_inject·xn for hc_combine. */
+typedef struct {
+    const float *xn, *gate;
+    float *out;
+    uint32_t hc;
+    size_t d;
+    float inv_h;
+} HcFoldJob;
+
+/* out[e] = (1/H) * sum_c xn[c][e] * sigmoid(gate[c][e]) */
+static void hc_fold_slice(size_t begin, size_t end, size_t tid, void *ud)
+{
+    (void)tid;
+    const HcFoldJob *j = (const HcFoldJob *)ud;
+    for (size_t e = begin; e < end; e++) {
+        float acc = 0.0f;
+        for (uint32_t cc = 0; cc < j->hc; cc++)
+            acc += j->xn[(size_t)cc * j->d + e] *
+                   qwen35_sigmoid(j->gate[(size_t)cc * j->d + e]);
+        j->out[e] = acc * j->inv_h;
+    }
+}
+
 static void q4e_hc_mix_row(OcLlamaSession *s, const float *resid,
                            const float *norm_w, const OcWeightView *down,
                            const OcWeightView *up,
@@ -5564,14 +5586,10 @@ static void q4e_hc_mix_row(OcLlamaSession *s, const float *resid,
         s->hc_lo[i] = lo * qwen35_sigmoid(lo);          /* silu */
     }
     matvec(up, s->hc_lo, s->hc_gate, s->dequant_temp);
-    memset(out, 0, D * sizeof(float));
-    for (uint32_t cc = 0; cc < H; cc++) {
-        const float *xn = s->hc_xn + (size_t)cc * D;
-        const float *gt = s->hc_gate + (size_t)cc * D;
-        for (size_t e = 0; e < D; e++)
-            out[e] += xn[e] * qwen35_sigmoid(gt[e]);
-    }
-    for (size_t e = 0; e < D; e++) out[e] *= inv_h;
+    /* The sigmoid-weighted stream mean is H*D scalar expf on the caller
+     * thread, twice per layer; split it across the pool like the matvecs. */
+    HcFoldJob fold = { s->hc_xn, s->hc_gate, out, H, D, inv_h };
+    oc_parallel_for(D, hc_fold_slice, &fold);
     if (inject_out != NULL) {
         if (inject_w != NULL && inject_w->data != NULL)
             matvec(inject_w, s->hc_xn, inject_out, s->dequant_temp);
