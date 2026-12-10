@@ -1,16 +1,10 @@
-/target/
-/dist/
-/dist/wasm/
+# Build artifacts are ignored by oxidize-c/.gitignore.
 
-# Rust/profiling artifacts
-*.profraw
-*.profdata
+# Profiling output
 *.perf.data
 perf.data*
-rust_out
-*.vsix
 
-# Python caches
+# Python caches (scripts/)
 __pycache__/
 *.py[cod]
 
@@ -18,34 +12,8 @@ __pycache__/
 .env
 .env.*
 /models/
-
-# btca local data
-.btca/
-
-# Local k8s deployment scripts (not part of upstream)
-deploy/
-/bench_results.json
 /results/
-# Local benchmark/audit run logs (output, not source)
-/.audit/
-/evidence/
-/plans/
-/specs/
-
-# Go build output
-oxidize-golang/oxidize
-
-# Agent audit dumps
-.audit/
-
-# IDE / agent session artifacts (never commit)
-.cursor/
-.claire/
-.commandcode/
-.crew/
-.firecrawl/
-.omo/
-docs/superpowers/
+/bench_results.json
 
 # oxidize-training generated data / checkpoints / binaries
 oxidize-training/data/
@@ -53,7 +21,26 @@ oxidize-training/out/
 oxidize-training/bin/
 # Kaggle TPU build output (contains secrets.json)
 scripts/kaggle_tpu_k2/build/
-# One-off scripts belong in scripts/ or scripts/local/ (ignored). Never dump at repo root.
+
+# One-off scripts belong in scripts/local/ (ignored). Never dump at repo root.
 /modal_*.py
-/modal_*.py.tmp.*
 scripts/local/
+
+# IDE / agent session artifacts (never commit)
+.audit/
+.btca/
+.claire/
+.codegraph
+.commandcode/
+.crew/
+.cursor/
+.firecrawl/
+.omo/
+/evidence/
+/plans/
+/specs/
+
+# Editor / OS
+*.swp
+*~
+.DS_Store

@@ -75,7 +75,6 @@ OcError oc_finetune_run(const OcFtConfig *cfg)
      */
 
     fprintf(stderr, "finetune: training loop not yet implemented (requires autograd)\n");
-    fprintf(stderr, "  Use the Rust oxidize-finetuning crate for actual training.\n");
     fprintf(stderr, "  The C port supports LoRA adapter inference (see lora.h).\n");
 
     /* Validate that the base model loads, but do not emit a placeholder

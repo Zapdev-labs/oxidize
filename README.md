@@ -1,388 +1,149 @@
 # oxidize
 
-`oxidize` is a local-first LLM inference stack. A Rust workspace holds the core
-engine and every interface around it; sibling directories carry ports of the
-engine to Go, Python, C, and C++.
+`oxidize` is a local-first LLM inference engine written in C11. The default
+build has no dependencies beyond libc, libm and pthreads. It loads GGUF models
+and native EXL3 checkpoints, runs them on CPU (AVX2, AVX-512, NEON) or on a GPU
+(CUDA, Vulkan), and serves an OpenAI-compatible HTTP and WebSocket API.
 
-## Workspace layout
+The engine lives in [`oxidize-c/`](oxidize-c/).
+[`oxidize-training/`](oxidize-training/) is a separate from-scratch GPT trainer
+in C (CPU, OpenBLAS) with its corpus and evaluation tools.
 
-### Rust crates
-
-| Crate | Purpose |
-|-------|---------|
-| `oxidize-core` | Engine: GGUF/SafeTensors loading, tokenizers, tensor + quantization kernels, KV cache, sampling, generation, GPU backends, paged attention, distributed mesh, vision/video multimodal, autotune, speculative decoding |
-| `oxidize-cli` | Ollama-style CLI (`oxidize run`, `serve`, `list`, `gpu-cluster`) plus benchmarking/profiling and diagnostic binaries |
-| `oxidize-server` | OpenAI-compatible HTTP/WebSocket API (Axum) |
-| `oxidize-quantize` | Offline weight quantization utility |
-| `oxidize-convert` | SafeTensors → GGUF conversion (with optional pruning) |
-| `oxidize-prune` | Wanda/magnitude pruning |
-| `oxidize-merge` | Checkpoint merging (linear/SLERP) |
-| `oxidize-finetuning` | LoRA / SFT / self-train / DPO / PPO |
-| `oxidize-kernels` | OXK hand-tuned CPU GEMV kernels (bit-exact Q4_K×Q8_K) |
-| `oxidize-ffi` | C-ABI FFI over `oxidize-core` |
-| `oxidize-py` | Python bindings (PyO3 + maturin) |
-| `oxidize-train` | CSV classifier + video training |
-
-### Ports and front ends
-
-| Directory | What it is |
-|-----------|------------|
-| `oxidize-tui` | OpenTUI/Bun terminal UI — a pure client over the HTTP/SSE API |
-| `oxidize-golang` | Go port of `oxidize-core` (`run`, `chat`, `bench`, `inspect`, `list`, `serve`) |
-| `oxidize-python` | Pure-Python port (uv/pytest), mirrors `oxidize-golang` |
-| `oxidize-c` | Dependency-free C11 port, including native EXL3 inference |
-| `oxidize-cpp` | C++20 Llama-family engine; llama.cpp-parity CPU path + optional CUDA/ROCm |
-| `oxidize-training` | Standalone C training stack (GPT trainer + corpus/eval tools) |
-
-## Install with your AI agent
-
-Copy and paste the prompt below into your agent (Claude, Cursor, Codex, etc.) and it will install `oxidize` for you.
-
-```text
-Install the oxidize LLM inference workspace from https://github.com/Zapdev-labs/oxidize.git.
-
-Follow the exact steps in HOW_TO_INSTALL.md in the repo root. Before building, verify that rustup, cargo, make, and git are available and that the Rust toolchain supports edition 2024. Build the workspace from source with `make build` (prefix cargo commands with `sfw` if your environment uses Socket Firewall Free). After building, run a smoke test with `target/release/oxidize run <path-or-hf-repo> "What is 2+2?"` and confirm there is no panic. Report back the install method used, the path to the `oxidize` binary, and the verification output. If anything fails, pause and ask before proceeding.
-```
-
-## Quick start
-
-### Prerequisites
-
-- Rust toolchain (`rustup`, `cargo`) with edition 2024 support
-- `make`
-- Optional for WASM builds: `wasm-bindgen-cli`
-- Optional for the TUI: `bun`
-
-### Clone and build
+## Build
 
 ```bash
-git clone https://github.com/Zapdev-labs/oxidize.git oxidize
+git clone https://github.com/Zapdev-labs/oxidize.git
 cd oxidize
-make build
+make            # CPU build, writes oxidize-c/oxidize-c
 ```
 
-Or install the `oxidize` binary directly:
+The root `Makefile` forwards every target to `oxidize-c/Makefile`.
+
+| Target | Result |
+|---|---|
+| `make` / `make build` | CPU binary `oxidize-c/oxidize-c` |
+| `make lib` | Static library `oxidize-c/liboxidize-c.a` |
+| `make avx512` | CPU binary with the AVX-512 kernels compiled in |
+| `make cuda` | CUDA build (needs `nvcc`; `CUDA_ARCHS=89` for a single-arch build) |
+| `make vulkan` | Vulkan compute build (needs `glslc` and `libvulkan`) |
+| `make test` | Build and run the test suite under ASan and UBSan |
+| `make lint` | clang-tidy over the library sources |
+| `make clean` | Remove build output |
+
+For a tuned CPU binary, override the flags:
 
 ```bash
-cargo install --git https://github.com/Zapdev-labs/oxidize.git oxidize-cli --bin oxidize
+make -C oxidize-c clean build CFLAGS='-std=c11 -O3 -march=native -DNDEBUG'
 ```
 
-### Run a model
+## Run
+
+The commands below are run from `oxidize-c/`.
 
 ```bash
-# Local GGUF file, interactive chat + local API server
-oxidize run ./models/Qwen3-4B-Q4_K_M.gguf
+# One-shot prompt
+./oxidize-c --model /path/to/model.gguf --prompt "Hello" --n-predict 64
 
-# One-shot prompt (no server)
-oxidize run ./models/model.gguf "What is 2+2?"
+# Wrap the prompt with the model's chat template
+./oxidize-c --model /path/to/model.gguf --chat --prompt "Explain mmap in two sentences."
 
-# Hugging Face GGUF repo (downloads to the local HF cache)
-oxidize run Qwen/Qwen2.5-0.5B-Instruct-GGUF \
-  --file qwen2.5-0.5b-instruct-q4_k_m.gguf --chat
+# Let autotune pick threads and NUMA policy, or just print its plan
+./oxidize-c --model /path/to/model.gguf --auto --prompt "Hello"
+./oxidize-c --model /path/to/model.gguf --print-plan
+
+# GPU
+./oxidize-c --model /path/to/model.gguf --backend cuda --prompt "Hello"
+
+# Benchmark prefill and decode throughput
+./oxidize-c bench --model /path/to/model.gguf --threads 16 \
+  --bench-prompt-tokens 64 --bench-decode-tokens 32 --json
 ```
 
-`oxidize run` accepts a local `.gguf` path or a `user/repo` Hugging Face spec.
-HF repos that only ship SafeTensors weights are converted to GGUF on the fly.
-With no prompt it enters chat mode and starts the OpenAI-compatible API server
-(`--no-api` disables the server). Autotune is on by default — inspect the
-resolved plan with `--print-plan yes` (or `json`) or opt out with `--no-auto`.
+Other subcommands: `chat`, `serve`, `serve-realtime`, `inspect`, `tokenize`,
+`detokenize`, `perplexity`, `quantize`, `convert`, `merge`, `prune`, `finetune`,
+`list`, `download`, and the `eagle4` drafter tools. `./oxidize-c --help` lists
+every flag.
 
-Other commands: `oxidize list` (models in `./models`), `oxidize serve [model]`
-(server only), `oxidize gpu-cluster`, and `oxidize --help`.
-
-### Run tests and lint
+### Server
 
 ```bash
-make test
-make lint
+./oxidize-c --model /path/to/model.gguf --serve-api --host 127.0.0.1 --port 8080
 ```
 
-### Fast local validation
+Routes: `/v1/chat/completions`, `/v1/completions`, `/v1/responses`,
+`/v1/embeddings`, `/v1/models`, the realtime WebSocket at `/v1/realtime`, and
+`/healthz`, `/livez`, `/readyz`, `/metrics`. The server binds to localhost by
+default. `--api-key`, `--rate-limit` and `--cors-origin` are off until set.
 
 ```bash
-make fmt
-make check
+curl http://127.0.0.1:8080/v1/chat/completions \
+  -H 'Content-Type: application/json' \
+  -d '{"messages":[{"role":"user","content":"hello"}]}'
 ```
 
-## Features
+### Speculative decoding
 
-- **Model formats:** GGUF v3 and SafeTensors (memory-mapped); four tokenizer
-  families (SentencePiece, WordPiece, BPE, Tiktoken)
-- **Architectures:** Llama, Mistral, Mixtral, DeepSeek (V2/V3/MoE), Qwen
-  (incl. Qwen3/Qwen3.5 dense + MoE), Gemma, Phi, Falcon, GPT-2/GPT-J/GPT-NeoX,
-  MiniMax, LFM2 (+MoE), GLM MoE (DSA), Hunyuan MoE
-- **Quantization:** F32/F16/BF16, legacy quants (`Q4_0`–`Q8_0`), k-quants
-  (`Q2_K`–`Q6_K`), i-quants (`IQ*`), `AL*`, NVFP4
-- **Backends:** CPU (scalar/AVX2/AVX-512 via OXK kernels, NEON SIMD in core),
-  CUDA, ROCm, Metal, MLX (macOS), Vulkan, Intel Arc; WebGPU for WASM/browser targets
-- **KV cache:** TurboQuant block quantization by default for q4/q8 caches
-  (`--no-turboquant` for the legacy asymmetric quantizer); `f32`/`f16`/`q8`/`q4`
-  dtypes via `--kv-cache-dtype`
-- **Speculative decoding:** DFlash draft models (`--draft-model`,
-  `--draft-tokens`), native in-GGUF MTP/nextn (`--no-mtp` disables), QuantSpec
-  self-speculation (`--quantspec`)
-- **Autotune:** hardware detection + tuning plan resolves threads, context
-  size, KV dtype, GPU offload, and mmap strategy (`--auto`, `--no-auto`,
-  `--print-plan`)
-- **Serving:** OpenAI-compatible endpoints + realtime WebSocket, continuous
-  batching, a vLLM-style paged-attention scheduler, Prometheus metrics
-- **Scale-out:** libp2p mesh inference (`--mesh`), two-node pipeline-parallel
-  decode (`--pipe-head`/`--pipe-tail`), multi-GPU tensor/pipeline parallelism
-- **Multimodal:** CLIP-style vision encoder (`--vision --image <path>`), plus a
-  video frame-sampling path in `oxidize-core`
+`--spec-type none|mtp|dspark` selects the mode, and `--draft-tokens N` sets the
+draft block size. A GGUF that carries an MTP head defaults to `dspark`.
+K2-Horizon models take `--mtp`, with the head loaded from a sidecar via
+`--mtp-model`.
 
-## Common usage
+### Large MoE models
 
-### CLI single prompt
+`--stream-experts` turns on SSD expert offload: expert weights stay
+memory-mapped with no whole-file readahead or mlock, and the kernel page cache
+holds the working set. `--expert-cache-mb` sets an explicit budget for it.
 
-```bash
-cargo run -p oxidize-cli -- --model /path/to/model.gguf --prompt "hello"
+## Layout
+
+```
+oxidize-c/
+├── include/oxidize/   public headers (oc.h is the umbrella)
+├── src/
+│   ├── core/          arena, errors, logging, SIMD dispatch
+│   ├── format/        GGUF reader and writer, SafeTensors, tokenizers
+│   ├── compute/       quantization, fused GEMV kernels, attention, KV caches
+│   ├── model/         architectures, generation, sampling, speculative decoding
+│   ├── backends/      CUDA (.cu) and Vulkan (GLSL compute shaders)
+│   ├── server/        HTTP, SSE, WebSocket, OpenAI-compatible routes
+│   ├── paged/         paged attention and continuous batching
+│   ├── autotune/      hardware detection and the tuning plan
+│   ├── vision/ video/ multimodal encoders
+│   ├── mesh/ cluster/ distributed inference
+│   ├── util/          mmap, NUMA, Hugging Face hub client, conversion tools
+│   └── cli/           argument parsing and the entry point
+├── tests/             Criterion suite, one test_<module>.c per source file
+└── scripts/           parity and benchmark drivers
+oxidize-training/      standalone C GPT trainer (own Makefile, needs OpenBLAS)
+scripts/               remote benchmark, quantization and Modal GPU harnesses
+docs/                  research notes and design reports
+notebooks/             Colab and Kaggle notebooks
 ```
 
-### CLI chat mode
+## Testing
 
 ```bash
-cargo run -p oxidize-cli -- --model /path/to/model.gguf --chat
+make test                                   # everything, ASan + UBSan
+make -C oxidize-c test TEST_FILTER='gguf/*' # one suite
+make -C oxidize-c test SANITIZE=0           # hosts without libasan
 ```
 
-### CLI with model loading + GPU planning
+Each Criterion worker can use about 3 GB. On a machine with less than 64 GB of
+RAM, cap the workers instead of running the suite at its default parallelism:
 
 ```bash
-cargo run -p oxidize-cli -- --model /path/to/model.gguf --backend cuda \
-  --n-gpu-layers 20 --gpus 2 --parallelism pipeline
+cd oxidize-c && make test_runner && ./test_runner --jobs 3
 ```
 
-### Speculative decoding with a DFlash draft model
+See [`oxidize-c/CONTRIBUTING.md`](oxidize-c/CONTRIBUTING.md) for code and test
+conventions.
+
+## EXL3 on CPU
+
+Load the native EXL3 checkpoint directory:
 
 ```bash
-cargo run -p oxidize-cli -- --model /path/to/target.gguf \
-  --draft-model /path/to/draft.gguf --draft-tokens 4 \
-  --prompt "Write a haiku about borrow checkers"
-```
-
-### Terminal UI
-
-`oxidize-tui` is a full-screen console over the engine: chat with streaming, a
-GGUF model browser, live server metrics, and the server log — with a `ctrl+k`
-command palette. It drives `oxidize serve` for you, or attaches to a server you
-already have running.
-
-```bash
-cd oxidize-tui && bun install
-bun run start                                   # browse and load a model
-bun run start -- /path/to/model.gguf --backend cuda
-bun run start -- --api http://127.0.0.1:8080    # attach to a running server
-```
-
-### Server (OpenAI-compatible endpoints)
-
-```bash
-# via the CLI
-oxidize serve /path/to/model.gguf --host 127.0.0.1 --port 8080
-
-# or the dedicated binary
-cargo run -p oxidize-server -- --model /path/to/model.gguf --host 127.0.0.1 --port 8080
-```
-
-Endpoints:
-
-- `POST /v1/chat/completions` (SSE streaming supported)
-- `POST /v1/completions`
-- `GET  /v1/models`
-- `POST /v1/embeddings`
-- `GET  /v1/realtime` (WebSocket)
-- `POST /v1/mesh/chat/completions` (mesh master nodes)
-- `GET  /healthz` `/livez` `/readyz` `/metrics` `/openapi.json`
-
-Health checks:
-
-```bash
-curl http://127.0.0.1:8080/healthz
-curl http://127.0.0.1:8080/openapi.json
-```
-
-### Quantization utility
-
-```bash
-cargo run -p oxidize-quantize -- \
-  --input /path/to/input.bin \
-  --output /path/to/output.bin \
-  --source F32 \
-  --target F16
-```
-
-#### Quantization guide
-
-1. Start from a floating-point model file (`F32` or `F16`) and pick a target that matches your latency/quality tradeoff.
-2. Use `F16` for a low-risk size reduction, or lower-bit targets (`Q8_0`, `Q4_0`, `Q4_1`, `Q5_0`, `Q5_1`) for stronger memory savings.
-3. Quantize to a new output path and keep the source model unchanged so you can benchmark both variants.
-4. Run inference/perplexity checks on representative prompts before promoting the quantized model.
-
-Example:
-
-```bash
-cargo run -p oxidize-quantize -- \
-  --input /models/model-f32.bin \
-  --output /models/model-q4_0.bin \
-  --source F32 \
-  --target Q4_0
-```
-
-## Examples
-
-### Basic inference
-
-```bash
-cargo run -p oxidize-cli -- \
-  --model /path/to/model.gguf \
-  --prompt "Summarize Rust ownership in one paragraph."
-```
-
-### Chat completion
-
-```bash
-cargo run -p oxidize-cli -- \
-  --model /path/to/model.gguf \
-  --chat
-```
-
-### Streaming generation
-
-```bash
-curl -N http://127.0.0.1:8080/v1/chat/completions \
-  -H "Content-Type: application/json" \
-  -d '{
-    "model": "default",
-    "messages": [{"role":"user","content":"Write a short poem about systems programming."}],
-    "stream": true
-  }'
-```
-
-### SafeTensors → GGUF conversion
-
-```bash
-cargo run -p oxidize-convert -- \
-  --input /path/to/model-dir \
-  --output /path/to/model.gguf \
-  --target Q4_K_M
-```
-
-### Custom sampling
-
-```bash
-cargo run -p oxidize-cli -- \
-  --model /path/to/model.gguf \
-  --prompt "Generate a release note title." \
-  --temperature 0.7 \
-  --top-p 0.9 \
-  --top-k 40
-```
-
-### Embedding extraction
-
-```bash
-curl http://127.0.0.1:8080/v1/embeddings \
-  -H "Content-Type: application/json" \
-  -d '{
-    "model": "default",
-    "input": ["Rust is fast.", "Rust is memory-safe."]
-  }'
-```
-
-### WASM build
-
-```bash
-make wasm
-```
-
-WASM artifacts are written to `dist/wasm`.
-
-## Performance tuning guide
-
-Use this loop for predictable, low-risk tuning:
-
-1. Start with a stable baseline and record tokens/sec and latency:
-   ```bash
-   cargo run -p oxidize-cli -- --model /path/to/model.gguf --prompt "benchmark prompt"
-   ```
-2. Let the autotuner pick a plan, then inspect what it chose:
-   ```bash
-   cargo run -p oxidize-cli -- --model /path/to/model.gguf --prompt "benchmark prompt" --print-plan yes
-   ```
-3. Profile one run to find bottlenecks:
-   ```bash
-   cargo run -p oxidize-cli -- --model /path/to/model.gguf --prompt "benchmark prompt" --profile perf
-   ```
-4. Increase GPU offload gradually (`--n-gpu-layers`) and compare throughput after each step.
-5. If using multiple GPUs, test both parallel strategies and keep the faster one for your hardware:
-   ```bash
-   cargo run -p oxidize-cli -- --model /path/to/model.gguf --gpus 2 --n-gpu-layers 20 --parallelism pipeline
-   cargo run -p oxidize-cli -- --model /path/to/model.gguf --gpus 2 --n-gpu-layers 20 --parallelism tensor
-   ```
-6. Try speculative decoding (`--draft-model`, `--quantspec`) and a quantized KV
-   cache (`--kv-cache-dtype f16` or `q8`) before reaching for weight
-   quantization; then re-run the same benchmark prompts and check quality.
-
-Practical tuning priorities:
-
-- **Largest speed gains first:** GPU layer offload, multi-GPU strategy, and speculative decoding.
-- **Memory pressure next:** KV cache dtype (`f16`, `q8`, `q4` with TurboQuant), then weight quantization.
-- **Stability before peak speed:** benchmark with representative prompts, not one short prompt.
-- **Measure every change:** keep a small log of config -> tokens/sec -> latency -> quality notes.
-
-## Troubleshooting guide
-
-- **Model path errors:** verify the model file exists and is readable, then rerun with an absolute path to avoid shell-relative path mistakes. HF specs must be `user/repo`; use `--file` when the repo ships several GGUF variants.
-- **Slow or no GPU acceleration:** check that the matching backend feature was compiled in, increase `--n-gpu-layers` gradually, and compare throughput after each change; if speed does not improve, fall back to `--backend cpu` and confirm baseline correctness.
-- **Server auth failures (`401`):** set `OXIDIZE_API_KEY` before starting `oxidize-server`, then send the same value with `x-api-key` or `Authorization: Bearer <key>`.
-- **WASM build failures:** install the wasm target (`rustup target add wasm32-unknown-unknown`) and ensure `wasm-bindgen` is available, then run `make wasm` again.
-- **Unexpected output quality after quantization:** keep the original model, benchmark both variants on representative prompts, and move to a less aggressive target if quality regresses.
-- **Whole-workspace build issues:** `cargo build --workspace` covers every crate; if one crate fails you can still build the core product crates individually (`cargo build -p oxidize-cli -p oxidize-server`).
-
-## Workspace commands
-
-- Build workspace crates (release): `make build`
-- Test all targets: `make test`
-- Lint with denied warnings: `make lint`
-- Format check: `make fmt`
-- License/security audit (cargo-deny): `make audit`
-- Unused dependency check (nightly + cargo-udeps): `make udeps`
-- fmt + lint + audit + test: `make check`
-- Full CI-equivalent check + build: `make ci`
-- WASM build to `dist/wasm`: `make wasm`
-
-## Environment variables
-
-- `OXIDIZE_API_KEY` / `OXIDIZE_API_KEYS`: optional API key(s) for `oxidize-server` `/v1/*` routes. Supports `x-api-key` or `Authorization: Bearer <key>`.
-- `OXIDIZE_PROFILE_CHILD`: internal flag used by `oxidize-cli` profiling flow.
-
-Hugging Face downloads and converted models are cached under
-`~/.cache/oxidize/hf`.
-
-## Architecture
-
-`oxidize` is organized as a layered workspace:
-
-- **Core compute layer (`oxidize-core`)**: owns GGUF/SafeTensors parsing, tensor + quantization primitives, model loading, token generation loop, KV cache and paged attention, speculative decoding, multimodal encoders, the distributed mesh, and backend-specific execution paths (CPU, CUDA, ROCm, Metal, MLX, Vulkan, WebGPU, WASM).
-- **Interface layer (`oxidize-cli`, `oxidize-server`, `oxidize-py`, `oxidize-ffi`)**: exposes core capabilities through the `oxidize` CLI, OpenAI-compatible HTTP/WebSocket routes, Python bindings, and a C ABI without duplicating inference logic.
-- **Utility layer (`oxidize-quantize`, `oxidize-convert`, `oxidize-prune`, `oxidize-merge`, `oxidize-finetuning`, `oxidize-train`, `oxidize-kernels`)**: offline weight workflows (conversion, quantization, pruning, merging), training tools, and the OXK CPU kernel crate.
-- **Terminal UI (`oxidize-tui`)**: an OpenTUI/Bun front end that talks to `oxidize-server` over HTTP/SSE rather than linking the engine, so it stays a pure client.
-- **Language ports (`oxidize-golang`, `oxidize-python`, `oxidize-c`, `oxidize-cpp`, `oxidize-training`)**: independent reimplementations that mirror the Rust structure for cross-platform deployment; they do not link the Rust crates at runtime.
-
-At runtime, request flow is: input prompt -> interface crate -> `oxidize-core` model/session setup -> token generation + sampling -> streamed or buffered output to the caller.
-
-Design goals:
-
-- Keep inference and model logic centralized in `oxidize-core` so all frontends share the same behavior.
-- Keep transport/UI concerns at the edge crates (`oxidize-cli`, `oxidize-server`, `oxidize-py`) for maintainability.
-- Support multiple acceleration targets behind stable core APIs to keep feature parity across platforms.
-
-### EXL3 on CPU in oxidize-c
-
-Build with `make -C oxidize-c`, then load the native EXL3 checkpoint directory:
-
-```bash
-./oxidize-c/oxidize-c --model /path/to/exl3/ \
+./oxidize-c --model /path/to/exl3/ \
   --prompt "Hello" --n-predict 64 --threads 16
 ```
 
@@ -418,7 +179,7 @@ CPU decoding.
 
 Format reference: [ExLlamaV3 CPU oracle](https://github.com/turboderp-org/exllamav3/blob/058b8630fd081f3ff46fce6246955b157c3a2e3b/tests/testlib/trellis.py).
 
-### Grouped latent MoE and IQ2_VQ in oxidize-c
+## Grouped latent MoE and IQ2_VQ
 
 The C CPU runtime supports grouped latent experts in `qwen4exp` GGUFs.
 Set `qwen4exp.expert_latent_length` and `qwen4exp.expert_latent_group_count`, and
@@ -434,8 +195,7 @@ each selected group once,
 combine its weighted expert outputs, then project back to the residual width.
 
 ```bash
-make -C oxidize-c
-./oxidize-c/oxidize-c --model /path/to/latent.gguf \
+./oxidize-c --model /path/to/latent.gguf \
   --threads 16 --stream-experts --kv f32 --spec-type none --prompt "Hello"
 ```
 
@@ -446,9 +206,19 @@ standard IQ2 formats and requires a compatible converter. Reduced file size
 does not establish a speed or quality improvement; compare the same checkpoint
 and workload before replacing a higher-precision model.
 
+## History
+
+This repository used to hold a Rust workspace and ports of the engine to Go,
+Python and C++. They were removed so the C code is the whole project. The
+last commit with all of them is tagged `pre-c-only`. Source comments that say
+"port of `oxidize-core/src/...`" refer to files at that tag, and so do the
+older reports in `docs/` and some scripts under `scripts/`.
+
 ## Security
 
-See [SECURITY_MODEL.md](SECURITY_MODEL.md) for the threat model, trust boundaries, and existing controls.
+See [SECURITY_MODEL.md](SECURITY_MODEL.md) for the threat model and trust
+boundaries. It was written for the multi-language tree; the sections on the C
+server and parsers are the ones that still apply.
 
 ## License
 

@@ -22,7 +22,7 @@ image = (
     modal.Image.from_registry("nvidia/cuda:12.4.1-devel-ubuntu22.04", add_python="3.11")
     .apt_install("build-essential", "wget")
     .add_local_dir("oxidize-c", "/src", copy=True)
-    .run_commands("cd /src && make cuda CC=gcc && ls -la oxidize-c-cuda")
+    .run_commands("cd /src && make cuda CC=gcc && ls -la oxidize-c")
 )
 
 
@@ -59,9 +59,9 @@ def serve():
         raise RuntimeError("missing OXIDIZE_API_KEY or OXIDIZE_API_KEYS")
     subprocess.Popen(
         [
-            "/src/oxidize-c-cuda",
+            "/src/oxidize-c",
             "--model", MODEL_PATH,
-            "--serve", "--host", "0.0.0.0", "--port", "8090",
+            "--serve-api", "--host", "0.0.0.0", "--port", "8090",
             "--temperature", "0.7", "--ctx", "16384",
         ]
     )
@@ -73,7 +73,7 @@ def debug():
     import subprocess
     ensure_model()
     r = subprocess.run(
-        ["/src/oxidize-c-cuda", "--model", MODEL_PATH, "--prompt",
+        ["/src/oxidize-c", "--model", MODEL_PATH, "--prompt",
          "The capital of France is a beautiful city with a long history and", "--max-tokens", "64", "--ctx", "8192"],
         capture_output=True, text=True, timeout=1500,
     )
@@ -84,11 +84,11 @@ def debug():
 
 @app.function(image=image, gpu="A10G", volumes={"/models": vol}, timeout=1800)
 def debug_serve():
-    """Start --serve, probe with urllib (curl absent), capture real behavior."""
+    """Start --serve-api, probe with urllib (curl absent), capture real behavior."""
     import subprocess, time, json, urllib.request, socket
     ensure_model()
     p = subprocess.Popen(
-        ["/src/oxidize-c-cuda", "--model", MODEL_PATH, "--serve",
+        ["/src/oxidize-c", "--model", MODEL_PATH, "--serve-api",
          "--host", "127.0.0.1", "--port", "8090", "--ctx", "8192"],
         stderr=subprocess.STDOUT)
     # wait for port to open

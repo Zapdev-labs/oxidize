@@ -4,112 +4,176 @@ on:
   push:
     branches: ["master"]
   pull_request:
-    branches: ["master"]
 
 permissions:
   contents: read
 
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+defaults:
+  run:
+    working-directory: oxidize-c
+
 jobs:
-  rust:
-    name: Build and test (${{ matrix.os }})
-    runs-on: ${{ matrix.os }}
+  # ─── CPU build + test (Linux, gcc and clang) ────────────────────────────
+  # ubuntu-24.04 (glibc 2.39): the vendored tests/criterion/lib/libcriterion.a
+  # is built against glibc >= 2.38 (it references __isoc23_strtol), so it does
+  # not link on ubuntu-22.04's glibc 2.35.
+  linux:
+    name: Build + Test (ubuntu-24.04, ${{ matrix.cc }})
+    runs-on: ubuntu-24.04
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
-
+        cc: [gcc, clang]
+    env:
+      CC: ${{ matrix.cc }}
     steps:
-      - name: Checkout
-        uses: actions/checkout@v4
+      - uses: actions/checkout@v4
 
-      - name: Setup Rust
-        uses: dtolnay/rust-toolchain@stable
+      - name: Install build tools
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq build-essential clang
+
+      - name: Build (CPU-only)
+        run: make -j"$(nproc)" build
+
+      - name: Verify binary runs
+        run: |
+          ./oxidize-c --version
+          ./oxidize-c --help
+
+      - name: Test (ASan + UBSan)
+        run: make -j"$(nproc)" test
+
+  # ─── CPU build + test (macOS) ───────────────────────────────────────────
+  macos:
+    name: Build + Test (macOS)
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install build tools
+        run: brew install criterion pkgconf
+
+      - name: Build (CPU-only)
+        run: make build
+
+      - name: Test (ASan smoke)
+        run: |
+          make test_runner
+          ./test_runner --jobs 1 --filter 'error/*'
+
+      - name: Verify binary runs
+        run: ./oxidize-c --version
+
+  # ─── Static library ─────────────────────────────────────────────────────
+  static-lib:
+    name: Static Library
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build static library
+        run: make -j"$(nproc)" lib
+
+      - name: Verify library was created
+        run: |
+          test -f liboxidize-c.a
+          ar t liboxidize-c.a | head -5
+          echo "Library size: $(du -h liboxidize-c.a | cut -f1)"
+
+  # ─── AVX-512 build (compile-only) ───────────────────────────────────────
+  avx512:
+    name: AVX-512 Build
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build with AVX-512 flags
+        run: make avx512
+
+      - name: Verify binary exists
+        run: test -f oxidize-c
+
+  # ─── CUDA build (compile-only, no GPU needed) ───────────────────────────
+  cuda:
+    name: CUDA Build (compile-only)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install CUDA toolkit
+        uses: Jimver/cuda-toolkit@v0.2.35
         with:
-          components: rustfmt, clippy
+          cuda: "12.9.1"
+          method: network
+          sub-packages: '["nvcc", "cudart-dev"]'
 
-      - name: Cache cargo
-        uses: Swatinem/rust-cache@v2
+      - name: Build with CUDA
+        run: |
+          export PATH="/usr/local/cuda/bin:$PATH"
+          export LD_LIBRARY_PATH="/usr/local/cuda/lib64:$LD_LIBRARY_PATH"
+          make cuda
 
-      - name: Install cargo-deny
-        run: cargo install cargo-deny --locked
+      - name: Verify binary exists
+        run: test -f oxidize-c
 
-      - name: Check formatting
-        run: cargo fmt --all --check
-
-      - name: Lint
-        run: cargo clippy --workspace --all-targets -- -D warnings
-
-      - name: Dependency/license audit
-        run: cargo deny check
-
-      - name: Run tests
-        run: cargo test --workspace --all-targets
-
-      - name: Build
-        run: cargo build --workspace --release
-
-  dead-code:
-    name: Dead code detection (cargo-udeps)
-    runs-on: ubuntu-latest
+  # ─── Cross-compile (aarch64, compile-only) ──────────────────────────────
+  aarch64:
+    name: Cross-compile (aarch64)
+    runs-on: ubuntu-24.04
     steps:
-      - name: Checkout
-        uses: actions/checkout@v4
+      - uses: actions/checkout@v4
 
-      - name: Setup Rust (nightly for cargo-udeps)
-        uses: dtolnay/rust-toolchain@nightly
+      - name: Install cross-compiler
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq gcc-aarch64-linux-gnu
 
-      - name: Cache cargo
-        uses: Swatinem/rust-cache@v2
+      - name: Build for aarch64
+        run: make -j"$(nproc)" CC=aarch64-linux-gnu-gcc build
 
-      - name: Install cargo-udeps
-        run: cargo install cargo-udeps --locked
-
-      - name: Detect unused dependencies
-        run: ./scripts/check-udeps.sh
-
-  docker:
-    name: Docker build smoke tests
-    runs-on: ubuntu-latest
+  # ─── Lint (advisory) ────────────────────────────────────────────────────
+  lint:
+    name: clang-tidy (advisory)
+    runs-on: ubuntu-24.04
+    continue-on-error: true
     steps:
-      - name: Checkout
-        uses: actions/checkout@v4
+      - uses: actions/checkout@v4
 
-      - name: Build server image
-        run: docker build -f Dockerfile.server -t oxidize-server:test .
+      - name: Install clang-tidy
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq clang-tidy
 
-      - name: Build CLI image
-        run: docker build -f Dockerfile.cli -t oxidize-cli:test .
+      - name: Run clang-tidy
+        run: make lint
 
-  benchmarks:
-    name: Benchmarks and regression detection
+  # ─── GPU test (Modal T4, pushes to master only) ─────────────────────────
+  gpu-test:
+    name: GPU Test (Modal T4)
     runs-on: ubuntu-latest
+    needs: [linux]
+    if: github.event_name == 'push'
+    defaults:
+      run:
+        working-directory: .
+    env:
+      MODAL_TOKEN_ID: ${{ secrets.MODAL_TOKEN_ID }}
+      MODAL_TOKEN_SECRET: ${{ secrets.MODAL_TOKEN_SECRET }}
     steps:
-      - name: Checkout
-        uses: actions/checkout@v4
+      - uses: actions/checkout@v4
 
-      - name: Setup Rust
-        uses: dtolnay/rust-toolchain@stable
-
-      - name: Cache cargo
-        uses: Swatinem/rust-cache@v2
-
-      - name: Run benchmark regression checker unit tests
-        run: python3 -m unittest scripts/test_ci_benchmark_regression.py
-
-      - name: Run benchmark dashboard unit tests
-        run: python3 -m unittest scripts/test_ci_benchmark_dashboard.py
-
-      - name: Run criterion benchmarks
-        run: cargo bench -p oxidize-core --bench criterion -- --noplot
-
-      - name: Detect benchmark regressions
-        run: python3 scripts/ci_benchmark_regression.py
-
-      - name: Generate benchmark dashboard
-        run: python3 scripts/ci_benchmark_dashboard.py
-
-      - name: Upload benchmark dashboard
-        uses: actions/upload-artifact@v4
-        with:
-          name: benchmark-dashboard
-          path: target/benchmark-dashboard
+      - name: Run CUDA build and GPU inference test on Modal
+        run: |
+          if [ -z "$MODAL_TOKEN_ID" ] || [ -z "$MODAL_TOKEN_SECRET" ]; then
+            echo "Modal secrets not configured, skipping GPU test"
+            exit 0
+          fi
+          python -m pip install modal
+          modal run scripts/modal_c_app.py::cuda_build
+          modal run scripts/modal_c_app.py::gpu_test

@@ -1,38 +1,32 @@
 ---
 name: Bug report
-about: Create a report to help us improve
+about: Wrong output, a crash, or a build failure
 title: ''
 labels: ''
 assignees: ''
 
 ---
 
-**Describe the bug**
-A clear and concise description of what the bug is.
+**What happened**
+What you saw, and what you expected instead.
 
-**To Reproduce**
-Steps to reproduce the behavior:
-1. Go to '...'
-2. Click on '....'
-3. Scroll down to '....'
-4. See error
+**To reproduce**
+The exact command line, and the model it was run on (Hugging Face repo and
+file name, or the architecture and quantization type if it is private).
 
-**Expected behavior**
-A clear and concise description of what you expected to happen.
+```
+./oxidize-c --model ... --prompt ...
+```
 
-**Screenshots**
-If applicable, add screenshots to help explain your problem.
+**Build**
+- `./oxidize-c --version`:
+- Build target (`make`, `make avx512`, `make cuda`, `make vulkan`):
+- Compiler and version:
 
-**Desktop (please complete the following information):**
- - OS: [e.g. iOS]
- - Browser [e.g. chrome, safari]
- - Version [e.g. 22]
+**System**
+- OS and kernel:
+- CPU:
+- GPU and driver, if a GPU backend is involved:
 
-**Smartphone (please complete the following information):**
- - Device: [e.g. iPhone6]
- - OS: [e.g. iOS8.1]
- - Browser [e.g. stock browser, safari]
- - Version [e.g. 22]
-
-**Additional context**
-Add any other context about the problem here.
+**Output**
+The error text, or the log from a run with `--verbose`.
