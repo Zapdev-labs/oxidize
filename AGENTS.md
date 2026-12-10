@@ -78,7 +78,7 @@ make -C oxidize-training && make -C oxidize-training smoke
 ## NOTES
 - The dev desktop has no libasan: use `SANITIZE=0` locally. CI runs the ASan + UBSan build.
 - `models/` is gitignored.
-- `docs/`, `SECURITY_MODEL.md`, `PRD.md` and several `scripts/` (for example `modal_app.py`, `bench-ai-box.sh`, `bench_iq_remote.sh`, `bench_al5_remote.sh`) still describe or drive the removed Rust/C++ code and need the tag `pre-c-only` to work.
+- `docs/`, `SECURITY_MODEL.md` and several `scripts/` (for example `modal_app.py`, `bench-ai-box.sh`, `bench_iq_remote.sh`, `bench_al5_remote.sh`) still describe or drive the removed Rust/C++ code and need the tag `pre-c-only` to work.
 
 ## Learned User Preferences
 - Never run the full `oxidize-c/test_runner` suite at default parallelism: each Criterion worker peaks near 3 GB and the default worker count OOMs the 28 GiB desktop. Use `--jobs 3` or less (or `CRITERION_JOBS=3`), and prefer `--filter` for targeted runs.
