@@ -308,6 +308,7 @@ const char *oc_cli_command_name(OcCliCommand cmd)
     case OC_CLI_CMD_EAGLE4_EXPORT:  return "eagle4-export";
     case OC_CLI_CMD_INKLING_CONVERT: return "inkling-convert";
     case OC_CLI_CMD_INKLING:        return "inkling";
+    case OC_CLI_CMD_ERGO:           return "ergo";
     case OC_CLI_CMD_NONE:           break;
     }
     return "none";
@@ -344,6 +345,7 @@ OcCliCommand oc_cli_command_parse(const char *name)
     if (ieq(name, "eagle4-export"))   return OC_CLI_CMD_EAGLE4_EXPORT;
     if (ieq(name, "inkling-convert")) return OC_CLI_CMD_INKLING_CONVERT;
     if (ieq(name, "inkling"))         return OC_CLI_CMD_INKLING;
+    if (ieq(name, "ergo"))            return OC_CLI_CMD_ERGO;
     return OC_CLI_CMD_NONE;
 }
 
@@ -372,6 +374,7 @@ void oc_cli_context_defaults(OcCliContext *ctx)
     ctx->bench_iterations = 3;
     ctx->draft_max = 5;
     ctx->draft_p_min = 0.5f;
+    ctx->ergo_cache_gb = -1.0f;
     ctx->effort = 0.9f;
     ctx->bench_warmup     = 5;
     ctx->bench_tokens     = 50;
@@ -402,6 +405,7 @@ OcError oc_cli_command_run(OcCliContext *ctx)
      * native-path check does not apply to it. An explicit --exl3 still
      * goes through the gate so it is rejected rather than ignored. */
     if (!((ctx->command == OC_CLI_CMD_DFLASH2 ||
+           ctx->command == OC_CLI_CMD_ERGO ||
            ctx->command == OC_CLI_CMD_EAGLE4 ||
            ctx->command == OC_CLI_CMD_EAGLE4_TRAIN ||
            ctx->command == OC_CLI_CMD_EAGLE4_EXPORT) && !ctx->exl3_path) &&
@@ -430,6 +434,7 @@ OcError oc_cli_command_run(OcCliContext *ctx)
     case OC_CLI_CMD_EAGLE4_EXPORT:  return oc_cli_run_eagle4_export(ctx);
     case OC_CLI_CMD_INKLING_CONVERT: return oc_cli_run_inkling_convert(ctx);
     case OC_CLI_CMD_INKLING:        return oc_cli_run_inkling(ctx);
+    case OC_CLI_CMD_ERGO:           return oc_cli_run_ergo(ctx);
     /* PROMPT and CHAT are handled by the generation path in main.c. */
     case OC_CLI_CMD_PROMPT:
     case OC_CLI_CMD_CHAT:
@@ -471,6 +476,7 @@ void oc_cli_command_help(void)
 "  eagle4           Benchmark the EAGLE-4 drafter (no checkpoint)\n"
 "  eagle4-train     Train an EAGLE-4 draft from SafeTensors\n"
 "  eagle4-export    Export a SafeTensors draft to GGUF\n"
+"  ergo             Generate from an Amazon Ergo EXL3 checkpoint directory\n"
 "\n"
 "COMMON OPTIONS:\n"
 "  --model PATH          GGUF file or native EXL3 checkpoint directory/file\n"
@@ -608,6 +614,24 @@ void oc_cli_command_help_for(OcCliCommand cmd)
                "  --chat               Wrap the prompt in the Inkling chat template\n"
                "  --effort F           Thinking effort for --chat in [0, 0.99] (default 0.9)\n"
                "  --bench-iters N      Repeat generation N times and report the best\n");
+        break;
+    case OC_CLI_CMD_ERGO:
+        printf("Amazon Ergo generation from a native EXL3 checkpoint\n\n"
+               "USAGE: oxidize-c ergo --model <dir> --prompt \"ID ID ...\" [--n-predict N] \\\n"
+               "       [--ctx N] [--threads N] [--expert-cache-gb G] [--preload] \\\n"
+               "       [--io-threads N] [--patch FILE] [--draft-max N] [--json]\n\n"
+               "The directory holds config.json and either layer-NNN.safetensors +\n"
+               "top.safetensors (ergoq-1) or model-NNNNN-of-MMMMM.safetensors shards.\n"
+               "The prompt is token ids separated by spaces or commas; output is ids.\n\n"
+               "  --expert-cache-gb G  RAM for cached routed experts (default: from the\n"
+               "                       cgroup or free-memory limit). Experts beyond it\n"
+               "                       stream from storage as tokens route to them.\n"
+               "  --preload            Read the cache full before the first token\n"
+               "  --io-threads N       Storage read threads (default 16)\n"
+               "  --patch FILE         SafeTensors whose tensors override the checkpoint\n"
+               "  --draft-max N        Tokens proposed per round by the n-gram drafter and\n"
+               "                       verified in one forward, 0 = off (default 5)\n"
+               "  --prompt-file PATH   Read the token ids from a file\n");
         break;
     case OC_CLI_CMD_EAGLE4_EXPORT:
         printf("Export a trained EAGLE-4 draft to GGUF\n\n"
@@ -2700,3 +2724,170 @@ done:
     return e;
 }
 
+
+/* ─── Ergo ──────────────────────────────────────────────────────────────── */
+
+#include "oxidize/ergo.h"
+#include "oxidize/util/file.h"
+
+static void ergo_info(const char *fmt, ...)
+{
+    va_list ap;
+    va_start(ap, fmt);
+    fprintf(stderr, "[ergo] ");
+    vfprintf(stderr, fmt, ap);
+    fprintf(stderr, "\n");
+    va_end(ap);
+}
+
+/* Token ids separated by spaces, commas or newlines. */
+static OcError ergo_parse_ids(const char *text, uint32_t **out, size_t *n_out)
+{
+    size_t cap = 64, n = 0;
+    uint32_t *ids = malloc(cap * sizeof(*ids));
+    if (!ids) return OC_ERR_OOM;
+    for (const char *p = text; *p;) {
+        if (*p == ' ' || *p == ',' || *p == '\n' || *p == '\t' || *p == '\r') { p++; continue; }
+        char *end = NULL;
+        unsigned long v = strtoul(p, &end, 10);
+        if (end == p || *p == '-' || v > UINT32_MAX) { free(ids); return OC_ERR_INVALID_ARG; }
+        if (n == cap) {
+            uint32_t *grown = realloc(ids, (cap *= 2) * sizeof(*ids));
+            if (!grown) { free(ids); return OC_ERR_OOM; }
+            ids = grown;
+        }
+        ids[n++] = (uint32_t)v;
+        p = end;
+    }
+    *out = ids;
+    *n_out = n;
+    return OC_OK;
+}
+
+static bool ergo_emit(uint32_t tok, void *user)
+{
+    if (*(bool *)user) {
+        printf("%u ", tok);
+        fflush(stdout);
+    }
+    return true;
+}
+
+OcError oc_cli_run_ergo(OcCliContext *ctx)
+{
+    if (!ctx->model_path || (!ctx->prompt && !ctx->prompt_file)) {
+        cli_error("ergo needs --model <checkpoint dir> and --prompt \"ID ID ...\"");
+        return OC_ERR_INVALID_ARG;
+    }
+    uint8_t *file_text = NULL;
+    size_t file_len = 0;
+    uint32_t *ids = NULL;
+    size_t n_ids = 0;
+    OcError e = OC_OK;
+    if (ctx->prompt_file) {
+        e = oc_file_read_all(ctx->prompt_file, &file_text, &file_len);
+        if (e == OC_OK) {
+            char *text = malloc(file_len + 1);
+            if (!text) e = OC_ERR_OOM;
+            else {
+                memcpy(text, file_text, file_len);
+                text[file_len] = 0;
+                e = ergo_parse_ids(text, &ids, &n_ids);
+                free(text);
+            }
+        }
+        free(file_text);
+    } else {
+        e = ergo_parse_ids(ctx->prompt, &ids, &n_ids);
+    }
+    if (e != OC_OK || !n_ids) {
+        cli_error("ergo: the prompt must be token ids separated by spaces or commas");
+        free(ids);
+        return e != OC_OK ? e : OC_ERR_INVALID_ARG;
+    }
+
+    if (ctx->threads_set) oc_parallel_set_threads((size_t)ctx->threads);
+    OcErgoLoadOptions opt;
+    oc_ergo_load_options_init(&opt);
+    opt.patch_file = ctx->ergo_patch;
+    opt.preload = ctx->ergo_preload;
+    if (ctx->ergo_cache_gb >= 0.0f)
+        opt.cache.ram_bytes = (uint64_t)((double)ctx->ergo_cache_gb * (double)(1ull << 30));
+    if (ctx->ergo_io_threads) opt.cache.io_threads = ctx->ergo_io_threads;
+    /* An explicit zero budget must not fall back to the automatic one. */
+    if (ctx->ergo_cache_gb >= 0.0f && !opt.cache.ram_bytes) opt.cache.ram_bytes = 1;
+
+    OcErgoModel *m = NULL;
+    double t0 = dflash2_now_sec();
+    e = oc_ergo_load(ctx->model_path, &opt, &m);
+    if (e != OC_OK) {
+        cli_error("failed to load %s (%s)", ctx->model_path, oc_error_msg(e));
+        free(ids);
+        return e;
+    }
+    const OcErgoConfig *c = oc_ergo_config(m);
+    OcExpertTier *tier = oc_ergo_expert_cache(m);
+    ergo_info("loaded in %.1f s (%u layers, %u experts, %u cached per layer%s, %u threads)",
+             dflash2_now_sec() - t0, c->n_layers, c->n_experts,
+             oc_expert_tier_device_slots(tier, 0) + oc_expert_tier_ram_slots(tier),
+             oc_expert_tier_all_in_memory(tier) ? ", zero disk" : "",
+             (unsigned)oc_parallel_n_threads());
+
+    uint64_t want_ctx = ctx->n_ctx ? ctx->n_ctx : (uint64_t)n_ids + ctx->n_predict + 1;
+    OcErgoSession *s = NULL;
+    if (want_ctx > UINT32_MAX || n_ids >= want_ctx) {
+        cli_error("ergo: %zu prompt tokens do not fit --ctx %llu", n_ids,
+                  (unsigned long long)want_ctx);
+        e = OC_ERR_INVALID_ARG;
+    }
+    if (e == OC_OK) e = oc_ergo_session_new(m, (uint32_t)want_ctx, NULL, 0, &s);
+    if (e == OC_OK) {
+        OcErgoKvPlan plan;
+        oc_ergo_kv_plan(c, (uint32_t)want_ctx, 1, sizeof(float), &plan);
+        ergo_info("KV %.1f MiB for %llu tokens (%u global + %u windowed layers; %.1f MiB if "
+                 "every layer kept the context)",
+                 (double)oc_ergo_session_kv_bytes(s) / 1048576.0, (unsigned long long)want_ctx,
+                 plan.n_global, plan.n_local, (double)plan.uniform_bytes / 1048576.0);
+        bool print = ctx->output_format != OC_CLI_OUTPUT_JSON;
+        OcErgoNgramDrafter drafter = {.ngram = 3};
+        OcErgoGenStats st = {0};
+        e = oc_ergo_generate(s, ids, n_ids, ctx->n_predict,
+                             ctx->draft_max ? oc_ergo_ngram_draft : NULL, &drafter,
+                             ctx->draft_max, ergo_emit, &print, &st);
+        if (print) { printf("\n"); fflush(stdout); }
+        OcExpertTierStats ts;
+        oc_expert_tier_stats(tier, &ts);
+        const double pp = st.t_prefill > 0 ? (double)st.n_prompt / st.t_prefill : 0.0;
+        const double tg = st.t_decode > 0 ? (double)st.emitted / st.t_decode : 0.0;
+        const double looks = (double)(ts.device_hits + ts.ram_hits + ts.disk_reads);
+        if (e != OC_OK) {
+            cli_error("ergo: generation failed (%s)", oc_error_msg(e));
+        } else if (!print) {
+            printf("{\"prompt_tokens\":%llu,\"prefill_tps\":%.3f,\"emitted\":%llu,"
+                   "\"decode_tps\":%.3f,\"rounds\":%llu,\"drafted\":%llu,\"accepted\":%llu,"
+                   "\"cache_hits\":%llu,\"disk_reads\":%llu,\"disk_bytes\":%llu}\n",
+                   (unsigned long long)st.n_prompt, pp, (unsigned long long)st.emitted, tg,
+                   (unsigned long long)st.rounds, (unsigned long long)st.drafted,
+                   (unsigned long long)st.accepted,
+                   (unsigned long long)(ts.device_hits + ts.ram_hits),
+                   (unsigned long long)ts.disk_reads, (unsigned long long)ts.disk_bytes);
+        } else {
+            fprintf(stderr, "[ergo] prefill %llu tok %.3f tok/s | decode %llu tok %.3f tok/s | "
+                    "experts %.1f%% cached, %.2f GiB read",
+                    (unsigned long long)st.n_prompt, pp, (unsigned long long)st.emitted, tg,
+                    looks > 0 ? 100.0 * (double)(ts.device_hits + ts.ram_hits) / looks : 0.0,
+                    (double)ts.disk_bytes / (double)(1ull << 30));
+            if (st.drafted)
+                fprintf(stderr, " | drafts %.2f tok/round, accept %.1f%%",
+                        (double)st.emitted / (double)(st.rounds ? st.rounds : 1),
+                        100.0 * (double)st.accepted / (double)st.drafted);
+            fprintf(stderr, "\n");
+        }
+    } else if (e != OC_ERR_INVALID_ARG) {
+        cli_error("ergo: session setup failed (%s)", oc_error_msg(e));
+    }
+    oc_ergo_session_free(s);
+    oc_ergo_free(m);
+    free(ids);
+    return e;
+}
