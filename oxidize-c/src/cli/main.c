@@ -811,6 +811,7 @@ int main(int argc, char **argv)
          * native-path check does not apply to it. An explicit --exl3
          * still goes through the gate so it is rejected, not ignored. */
         if (!((ctx.command == OC_CLI_CMD_DFLASH2 ||
+               ctx.command == OC_CLI_CMD_ERGO ||
                ctx.command == OC_CLI_CMD_EAGLE4 ||
                ctx.command == OC_CLI_CMD_EAGLE4_TRAIN ||
                ctx.command == OC_CLI_CMD_EAGLE4_EXPORT) && !ctx.exl3_path) &&

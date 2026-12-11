@@ -322,6 +322,7 @@ bool oc_cli_context_parse(int argc, char **argv, OcCliContext *ctx)
         if (match(arg, "--mtp"))        { ctx->mtp = true; continue; }
         if (match(arg, "--chat"))       { ctx->chat = true; continue; }
         if (match(arg, "--gpu"))        { ctx->gpu = true; continue; }
+        if (match(arg, "--preload"))    { ctx->ergo_preload = true; continue; }
 
         const char *val = (i + 1 < argc) ? argv[i + 1] : NULL;
         if (match(arg, "--exl3") && (!val || val[0] == '-')) {
@@ -442,6 +443,9 @@ bool oc_cli_context_parse(int argc, char **argv, OcCliContext *ctx)
         else if (match(arg, "--draft-type"))     { ctx->draft_type = val; i++; }
         else if (match(arg, "--draft-max"))      { ctx->draft_max = (uint32_t)strtoul(val, NULL, 10); i++; }
         else if (match(arg, "--p-min"))          { ctx->draft_p_min = strtof(val, NULL); i++; }
+        else if (match(arg, "--patch"))          { ctx->ergo_patch = val; i++; }
+        else if (match(arg, "--expert-cache-gb")) { ctx->ergo_cache_gb = val ? strtof(val, NULL) : -1.0f; i++; }
+        else if (match(arg, "--io-threads"))     { ctx->ergo_io_threads = val ? (uint32_t)strtoul(val, NULL, 10) : 0; i++; }
         else if (match(arg, "--effort"))         { ctx->effort = strtof(val, NULL); i++; }
         else if (match(arg, "--experts-per-tok")) {
             uint32_t n;
