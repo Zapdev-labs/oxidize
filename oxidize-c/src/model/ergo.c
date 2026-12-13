@@ -23,6 +23,8 @@
 
 #include <dirent.h>
 #include <math.h>
+#include <pthread.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -137,9 +139,14 @@ OcError oc_ergo_config_parse(const char *json, size_t len, OcErgoConfig *out)
         ok = ok && u32_field(root, "eos_token_id", 0, &c.eos[0]);
         c.n_eos = 1;
     } else if (eos && eos->type == OC_JSON_ARRAY) {
-        for (const OcJson *it = eos->child; it && c.n_eos < OC_ERGO_MAX_EOS; it = it->next)
-            if (it->type == OC_JSON_NUMBER && it->number >= 0 && it->number < 4294967296.0)
-                c.eos[c.n_eos++] = (uint32_t)it->number;
+        for (const OcJson *it = eos->child; it; it = it->next) {
+            if (it->type != OC_JSON_NUMBER || !(it->number >= 0 && it->number < 4294967296.0) ||
+                floor(it->number) != it->number || c.n_eos >= OC_ERGO_MAX_EOS) {
+                ok = false;
+                break;
+            }
+            c.eos[c.n_eos++] = (uint32_t)it->number;
+        }
     }
     oc_arena_free(arena);
 
@@ -153,6 +160,15 @@ OcError oc_ergo_config_parse(const char *json, size_t len, OcErgoConfig *out)
                  !c.moe_intermediate || !c.shared_intermediate ||
                  (c.n_dense_blocks && !c.first_dense_intermediate))) ||
         (!moe && !c.intermediate_size))
+        return OC_ERR_MODEL;
+    /* Bound batched scratch dimensions before forming size_t products. */
+    const uint64_t heads = (uint64_t)c.n_heads + 2ull * c.n_kv_heads;
+    const size_t batch_limit = SIZE_MAX / sizeof(float) / OC_ERGO_MAX_BATCH;
+    if (heads > batch_limit / c.head_dim ||
+        c.hidden_size > batch_limit / OC_ERGO_MAX_TAPS ||
+        c.n_experts > batch_limit || c.top_k > batch_limit / 4 ||
+        c.intermediate_size > batch_limit / 2 || c.moe_intermediate > batch_limit ||
+        c.shared_intermediate > batch_limit || c.first_dense_intermediate > batch_limit)
         return OC_ERR_MODEL;
     *out = c;
     return OC_OK;
@@ -182,7 +198,8 @@ void oc_ergo_kv_plan(const OcErgoConfig *c, uint32_t context_length, uint32_t n_
     for (uint32_t l = 0; l < c->n_layers; ++l) {
         if (oc_ergo_layer_is_local(c, l)) out->n_local++; else out->n_global++;
     }
-    uint32_t win = context_length < c->local_window ? context_length : c->local_window;
+    uint64_t slack = (uint64_t)c->local_window + 2ull * OC_ERGO_MAX_BATCH;
+    uint32_t win = slack < context_length ? (uint32_t)slack : context_length;
     out->row_bytes = 2ull * c->n_kv_heads * c->head_dim * elem_bytes;
     out->global_tokens = (uint64_t)context_length * n_seqs;
     out->local_tokens = (uint64_t)win * n_seqs;
@@ -347,20 +364,28 @@ static bool find_in(const OcErgoModel *m, size_t file, const char *name, Found *
     return true;
 }
 
-/* hint < 0 searches every checkpoint file. The patch file always wins. */
+/* The hint is a fast path, not a constraint on checkpoint layout. */
+static bool find_base(const OcErgoModel *m, long hint, const char *name, Found *out)
+{
+    if (hint >= 0 && find_in(m, (size_t)hint, name, out)) return true;
+    for (size_t f = m->have_patch ? 1 : 0; f < m->n_files; ++f)
+        if ((long)f != hint && find_in(m, f, name, out)) return true;
+    return false;
+}
+
 static bool find(const OcErgoModel *m, long hint, const char *name, Found *out)
 {
-    if (m->have_patch && find_in(m, 0, name, out)) return true;
-    if (hint >= 0) return find_in(m, (size_t)hint, name, out);
-    for (size_t f = m->have_patch ? 1 : 0; f < m->n_files; ++f)
-        if (find_in(m, f, name, out)) return true;
-    return false;
+    return (m->have_patch && find_in(m, 0, name, out)) ||
+           find_base(m, hint, name, out);
 }
 
 static uint64_t n_elems(const OcSafetensorsTensor *t)
 {
     uint64_t n = 1;
-    for (uint32_t i = 0; i < t->n_dims; ++i) n *= t->shape[i];
+    for (uint32_t i = 0; i < t->n_dims; ++i) {
+        if (t->shape[i] && n > UINT64_MAX / t->shape[i]) return 0;
+        n *= t->shape[i];
+    }
     return n;
 }
 
@@ -376,7 +401,8 @@ static OcError vec(OcErgoModel *m, long hint, const char *name, size_t count, fl
     Found f;
     if (!find(m, hint, name, &f)) return missing(name);
     int dt = dtype_of(f.t->dtype);
-    if (dt == DT_BAD || n_elems(f.t) != count || f.t->data_length != count * dtype_size(dt))
+    if (dt == DT_BAD || count > SIZE_MAX / sizeof(float) ||
+        n_elems(f.t) != count || f.t->data_length != count * dtype_size(dt))
         return missing(name);
     float *v = own(m, count * sizeof(float));
     if (!v) return OC_ERR_OOM;
@@ -393,7 +419,8 @@ static OcError rows_load(OcErgoModel *m, long hint, const char *name, size_t row
     Found f;
     if (!find(m, hint, name, &f)) return missing(name);
     int dt = dtype_of(f.t->dtype);
-    if (dt == DT_BAD || f.t->n_dims != 2 || f.t->shape[0] != rows || f.t->shape[1] != cols ||
+    if (dt == DT_BAD || !cols || rows > SIZE_MAX / dtype_size(dt) / cols ||
+        f.t->n_dims != 2 || f.t->shape[0] != rows || f.t->shape[1] != cols ||
         f.t->data_length != (uint64_t)rows * cols * dtype_size(dt))
         return missing(name);
     *out = (Rows){f.data, dt, rows, cols};
@@ -408,7 +435,8 @@ static void rows_get(const Rows *r, size_t row, float *out)
 /* EXL3 scale vector (F16) as owned f32. */
 static OcError exl3_scale(OcErgoModel *m, const Found *f, size_t count, const float **out)
 {
-    if (strcmp(f->t->dtype, "F16") || n_elems(f->t) != count || f->t->data_length != count * 2)
+    if (count > SIZE_MAX / sizeof(float) || strcmp(f->t->dtype, "F16") ||
+        n_elems(f->t) != count || f->t->data_length != count * 2)
         return OC_ERR_FORMAT;
     float *v = own(m, count * sizeof(float));
     if (!v) return OC_ERR_OOM;
@@ -420,8 +448,10 @@ static OcError exl3_scale(OcErgoModel *m, const Found *f, size_t count, const fl
 /* bits_twice of a trellis tensor [in/16][out/16][16 * bits], 0 if malformed. */
 static unsigned trellis_bits2(const OcSafetensorsTensor *t, size_t in, size_t out)
 {
-    if (strcmp(t->dtype, "I16") || t->n_dims != 3 || t->shape[0] * 16 != in ||
-        t->shape[1] * 16 != out || !t->shape[2] || t->shape[2] % 8 || t->shape[2] > 128 ||
+    if (strcmp(t->dtype, "I16") || t->n_dims != 3 || in % 16 || out % 16 ||
+        t->shape[0] != in / 16 || t->shape[1] != out / 16 ||
+        !t->shape[0] || !t->shape[1] || !t->shape[2] || t->shape[2] % 8 || t->shape[2] > 128 ||
+        t->shape[0] > SIZE_MAX / 2 / t->shape[1] / t->shape[2] ||
         t->data_length != t->shape[0] * t->shape[1] * t->shape[2] * 2)
         return 0;
     return (unsigned)(t->shape[2] / 8);
@@ -441,7 +471,7 @@ static OcError lin_load(OcErgoModel *m, long hint, const char *key, size_t in, s
 #define PROBE(suffix, dst) \
     (snprintf(name, sizeof(name), "%s%s", key, suffix) < (int)sizeof(name) && \
      (pass == 0 ? find_in(m, 0, name, dst) \
-                : (hint >= 0 ? find_in(m, (size_t)hint, name, dst) : find(m, -1, name, dst))))
+                : find_base(m, hint, name, dst)))
         if (PROBE(".trellis", &f)) {
             unsigned b2 = trellis_bits2(f.t, in, out);
             if (!b2) return missing(name);
@@ -449,10 +479,20 @@ static OcError lin_load(OcErgoModel *m, long hint, const char *key, size_t in, s
             *q = (OcExl3Matrix){.input_dim = in, .output_dim = out, .packed = f.data,
                                 .packed_size = (size_t)f.t->data_length, .bits_twice = b2,
                                 .codebook = m->cfg.codebook};
-            if (PROBE(".mul1", &s)) q->codebook = 2;
-            else if (PROBE(".mcg", &s)) q->codebook = 1;
-            OcError e = PROBE(".suh", &s) ? exl3_scale(m, &s, in, &q->suh) : OC_ERR_FORMAT;
-            if (e == OC_OK) e = PROBE(".svh", &s) ? exl3_scale(m, &s, out, &q->svh) : OC_ERR_FORMAT;
+            /* Resolve companion tensors independently, retaining patch precedence. */
+#define COMPANION(suffix, dst) \
+    (snprintf(name, sizeof(name), "%s%s", key, suffix) < (int)sizeof(name) && \
+     find(m, hint, name, dst))
+            bool mul1 = COMPANION(".mul1", &s);
+            size_t mul1_file = mul1 ? s.file : SIZE_MAX;
+            bool mcg = COMPANION(".mcg", &s);
+            if (mul1 && mcg && (mul1_file == s.file || (mul1_file != 0 && s.file != 0) ||
+                                !m->have_patch)) return missing(key);
+            if (mul1 && (!mcg || mul1_file == 0)) q->codebook = 2;
+            else if (mcg) q->codebook = 1;
+            OcError e = COMPANION(".suh", &s) ? exl3_scale(m, &s, in, &q->suh) : OC_ERR_FORMAT;
+            if (e == OC_OK) e = COMPANION(".svh", &s) ? exl3_scale(m, &s, out, &q->svh) : OC_ERR_FORMAT;
+#undef COMPANION
             if (e == OC_OK) e = oc_exl3_validate(q);
             if (e != OC_OK) {
                 oc_log(OC_LOG_ERROR, "ergo: %s: bad EXL3 matrix (%s)", key, oc_error_msg(e));
@@ -467,7 +507,8 @@ static OcError lin_load(OcErgoModel *m, long hint, const char *key, size_t in, s
         if (!plain && !flipped) continue;
         int dt = dtype_of(f.t->dtype);
         size_t es = dt == DT_BAD ? 0 : dtype_size(dt);
-        if (dt == DT_BAD || f.t->n_dims != 2 || f.t->shape[0] != (plain ? out : in) ||
+        if (dt == DT_BAD || !out || in > SIZE_MAX / es / out ||
+            f.t->n_dims != 2 || f.t->shape[0] != (plain ? out : in) ||
             f.t->shape[1] != (plain ? in : out) || f.t->data_length != (uint64_t)in * out * es)
             return missing(name);
         lin->dt = dt;
@@ -742,7 +783,7 @@ static OcError load_layer(OcErgoModel *m, uint32_t l)
     VEC("post_ffn_norm.weight", h, &L->post_ffn_norm);
     BLEND("post_attention_residual.scale", &L->attn_bc, &L->attn_rc);
     BLEND("post_ffn_residual.scale", &L->ffn_bc, &L->ffn_rc);
-    LIN("attention.wqkv", h, (size_t)(c->n_heads + 2 * c->n_kv_heads) * hd, &L->wqkv);
+    LIN("attention.wqkv", h, ((size_t)c->n_heads + 2 * (size_t)c->n_kv_heads) * hd, &L->wqkv);
     LIN("attention.wo", (size_t)c->n_heads * hd, h, &L->wo);
 
     if (!L->moe) {
@@ -758,8 +799,10 @@ static OcError load_layer(OcErgoModel *m, uint32_t l)
         Rows gk = {0};
         if (e == OC_OK)
             e = rows_load(m, hint, NAME("feed_forward.gate_kernel"), h, c->n_experts, &gk);
+        if (e == OC_OK && h > SIZE_MAX / sizeof(float) / c->n_experts)
+            e = OC_ERR_MODEL;
         if (e == OC_OK) {
-            float *row = malloc(c->n_experts * sizeof(float));
+            float *row = malloc((size_t)c->n_experts * sizeof(float));
             L->gate_kernel = own(m, h * c->n_experts * sizeof(float));
             if (!row || !L->gate_kernel) e = OC_ERR_OOM;
             for (size_t i = 0; i < h && e == OC_OK; ++i) {
@@ -876,6 +919,7 @@ typedef struct Route {
 struct OcErgoSession {
     const OcErgoModel *m;
     uint32_t n_ctx, pos, last_n, ring;
+    bool taps_valid;
     float  **k, **v;               /* per layer, rows of n_kv_heads * head_dim */
     uint64_t kv_bytes;
     uint32_t taps[OC_ERGO_MAX_TAPS], n_taps;
@@ -906,15 +950,16 @@ OcError oc_ergo_session_new(const OcErgoModel *m, uint32_t n_ctx, const uint32_t
     if (!s) return OC_ERR_OOM;
     s->m = m;
     s->n_ctx = n_ctx;
-    /* A whole forward call is written before any of it attends, and a call
-     * may be rolled back, so the ring holds a window plus one call. */
-    s->ring = c->local_window + OC_ERGO_MAX_BATCH;
+    /* Keep the previous rollback window even if the next full batch fails
+     * after writing local KV. A window plus two batches is sufficient. */
+    uint64_t ring = (uint64_t)c->local_window + 2ull * OC_ERGO_MAX_BATCH;
+    s->ring = ring < n_ctx ? (uint32_t)ring : n_ctx;
     s->n_taps = n_taps;
     if (n_taps) memcpy(s->taps, tap_layers, n_taps * sizeof(*tap_layers));
 
     const size_t B = OC_ERGO_MAX_BATCH, h = c->hidden_size;
     const size_t kvw = (size_t)c->n_kv_heads * c->head_dim;
-    const size_t qkvw = (size_t)(c->n_heads + 2 * c->n_kv_heads) * c->head_dim;
+    const size_t qkvw = ((size_t)c->n_heads + 2 * (size_t)c->n_kv_heads) * c->head_dim;
     size_t mid = c->moe_intermediate;
     if (c->shared_intermediate > mid) mid = c->shared_intermediate;
     if (c->first_dense_intermediate > mid) mid = c->first_dense_intermediate;
@@ -943,6 +988,11 @@ OcError oc_ergo_session_new(const OcErgoModel *m, uint32_t n_ctx, const uint32_t
     ALLOC(sc_up_out, c->moe_intermediate); ALLOC(sc_dn_in, c->moe_intermediate);
     for (uint32_t l = 0; ok && l < c->n_layers; ++l) {
         size_t rows = kv_rows(s, &m->layers[l]);
+        if (rows > SIZE_MAX / sizeof(float) / kvw ||
+            rows > (UINT64_MAX - s->kv_bytes) / 2 / sizeof(float) / kvw) {
+            ok = false;
+            break;
+        }
         s->k[l] = calloc(rows * kvw, sizeof(float));
         s->v[l] = calloc(rows * kvw, sizeof(float));
         ok = s->k[l] && s->v[l];
@@ -957,8 +1007,10 @@ OcError oc_ergo_session_new(const OcErgoModel *m, uint32_t n_ctx, const uint32_t
 void oc_ergo_session_free(OcErgoSession *s)
 {
     if (!s) return;
-    if (s->k && s->v)
-        for (uint32_t l = 0; l < s->m->cfg.n_layers; ++l) { free(s->k[l]); free(s->v[l]); }
+    for (uint32_t l = 0; l < s->m->cfg.n_layers; ++l) {
+        if (s->k) free(s->k[l]);
+        if (s->v) free(s->v[l]);
+    }
     free(s->k); free(s->v); free(s->tap_buf);
     free(s->res); free(s->x); free(s->branch); free(s->y); free(s->gather); free(s->qkv);
     free(s->attn); free(s->mid); free(s->temp); free(s->route_logits); free(s->route_ids);
@@ -967,13 +1019,16 @@ void oc_ergo_session_free(OcErgoSession *s)
     free(s);
 }
 
-void oc_ergo_session_reset(OcErgoSession *s) { if (s) s->pos = s->last_n = 0; }
+void oc_ergo_session_reset(OcErgoSession *s)
+{
+    if (s) { s->pos = s->last_n = 0; s->taps_valid = false; }
+}
 uint32_t oc_ergo_session_pos(const OcErgoSession *s) { return s ? s->pos : 0; }
 uint64_t oc_ergo_session_kv_bytes(const OcErgoSession *s) { return s ? s->kv_bytes : 0; }
 
 const float *oc_ergo_taps(const OcErgoSession *s, size_t i)
 {
-    if (!s || !s->n_taps || i >= s->last_n) return NULL;
+    if (!s || !s->taps_valid || !s->n_taps || i >= s->last_n) return NULL;
     return s->tap_buf + i * s->n_taps * s->m->cfg.hidden_size;
 }
 
@@ -1002,12 +1057,13 @@ typedef struct AttnJob {
     const float         *k, *v;
     uint32_t             rows;
     size_t               n;
+    atomic_bool          failed;
 } AttnJob;
 
 /* One (token, head) pair per iteration. */
 static void attn_slice(size_t begin, size_t end, size_t tid, void *ud)
 {
-    const AttnJob *j = ud;
+    AttnJob *j = ud;
     const OcErgoSession *s = j->s;
     const OcErgoConfig *c = &s->m->cfg;
     const size_t hd = c->head_dim, nh = c->n_heads, kvw = (size_t)c->n_kv_heads * hd;
@@ -1021,7 +1077,7 @@ static void attn_slice(size_t begin, size_t end, size_t tid, void *ud)
         float *out = s->attn + i * nh * hd + head * hd;
         float *score = oc_parallel_scratch(tid, span * sizeof(float));
         memset(out, 0, hd * sizeof(float));
-        if (!score) continue;   /* out of memory: the head contributes nothing */
+        if (!score) { atomic_store(&j->failed, true); continue; }
         const float *q = s->qkv + i * qkvw + head * hd;
         float best = -INFINITY;
         for (size_t t = 0; t < span; ++t) {
@@ -1066,8 +1122,10 @@ static OcError attention(OcErgoSession *s, uint32_t l, size_t n)
         memcpy(s->k[l] + (size_t)(p % rows) * kvw, k, kvw * sizeof(float));
         memcpy(s->v[l] + (size_t)(p % rows) * kvw, v, kvw * sizeof(float));
     }
-    AttnJob job = {s, L, s->k[l], s->v[l], rows, n};
+    AttnJob job = {.s = s, .L = L, .k = s->k[l], .v = s->v[l], .rows = rows, .n = n};
+    atomic_init(&job.failed, false);
     oc_parallel_for(n * nh, attn_slice, &job);
+    if (atomic_load(&job.failed)) return OC_ERR_OOM;
     return lin_apply(&L->wo, s->attn, nh * hd, s->branch, h, n, s->temp);
 }
 
@@ -1191,8 +1249,11 @@ static OcError moe_ffn(OcErgoSession *s, uint32_t l, size_t n)
 
 /* ─── forward ───────────────────────────────────────────────────────────── */
 
-OcError oc_ergo_forward(OcErgoSession *s, const uint32_t *tokens, size_t n, float *logits,
-                        bool all_logits)
+/* The shared parallel compute state is not reentrant across Ergo sessions. */
+static pthread_mutex_t ergo_forward_mu = PTHREAD_MUTEX_INITIALIZER;
+
+static OcError ergo_forward_locked(OcErgoSession *s, const uint32_t *tokens, size_t n, float *logits,
+                                   bool all_logits)
 {
     if (!s || !tokens || !n || n > OC_ERGO_MAX_BATCH) return OC_ERR_INVALID_ARG;
     const OcErgoModel *m = s->m;
@@ -1206,6 +1267,7 @@ OcError oc_ergo_forward(OcErgoSession *s, const uint32_t *tokens, size_t n, floa
         for (size_t t = 0; t < h; ++t)
             s->x[i * h + t] = s->res[i * h + t] * ir * m->layers[0].attn_norm[t];
     }
+    s->taps_valid = false;
     for (uint32_t l = 0; l < c->n_layers; ++l) {
         const ErgoLayer *L = &m->layers[l];
         OcError e = attention(s, l, n);
@@ -1235,7 +1297,17 @@ OcError oc_ergo_forward(OcErgoSession *s, const uint32_t *tokens, size_t n, floa
     }
     s->pos += (uint32_t)n;
     s->last_n = (uint32_t)n;
+    s->taps_valid = true;
     return OC_OK;
+}
+
+OcError oc_ergo_forward(OcErgoSession *s, const uint32_t *tokens, size_t n, float *logits,
+                        bool all_logits)
+{
+    pthread_mutex_lock(&ergo_forward_mu);
+    OcError e = ergo_forward_locked(s, tokens, n, logits, all_logits);
+    pthread_mutex_unlock(&ergo_forward_mu);
+    return e;
 }
 
 OcError oc_ergo_prefill(OcErgoSession *s, const uint32_t *tokens, size_t n, float *logits)
@@ -1301,14 +1373,19 @@ OcError oc_ergo_generate(OcErgoSession *s, const uint32_t *prompt, size_t n_prom
                          uint32_t draft_max, OcErgoTokenCb cb, void *user,
                          OcErgoGenStats *stats)
 {
-    if (!s || !prompt || !n_prompt) return OC_ERR_INVALID_ARG;
+    if (!s || !prompt || !n_prompt || n_prompt > s->n_ctx) return OC_ERR_INVALID_ARG;
     const OcErgoConfig *c = &s->m->cfg;
     const size_t vocab = c->vocab_size;
     if (!draft) draft_max = 0;
     if (draft_max > OC_ERGO_MAX_BATCH - 1) draft_max = OC_ERGO_MAX_BATCH - 1;
     OcErgoGenStats st = {.n_prompt = n_prompt};
 
-    size_t n_hist = n_prompt, cap_hist = n_prompt + (size_t)n_predict + 1;
+    size_t room_hist = (size_t)s->n_ctx - n_prompt;
+    size_t cap_hist = n_prompt + (n_predict < room_hist ? n_predict : room_hist);
+    size_t n_hist = n_prompt;
+    if (cap_hist > SIZE_MAX / sizeof(uint32_t) ||
+        vocab > SIZE_MAX / sizeof(float) / ((size_t)draft_max + 1))
+        return OC_ERR_INVALID_ARG;
     uint32_t *hist = malloc(cap_hist * sizeof(*hist));
     float *logits = malloc(((size_t)draft_max + 1) * vocab * sizeof(*logits));
     if (!hist || !logits) { free(hist); free(logits); return OC_ERR_OOM; }

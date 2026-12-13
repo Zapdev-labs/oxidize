@@ -72,12 +72,13 @@ typedef struct OcErgoKvPlan {
     uint32_t n_global, n_local;
     uint64_t row_bytes;        /* K + V of one layer for one token              */
     uint64_t global_tokens;    /* context_length * n_seqs                       */
-    uint64_t local_tokens;     /* min(context_length, local_window) * n_seqs    */
+    uint64_t local_tokens;     /* min(context_length, window + 2 batches) * n_seqs    */
     uint64_t global_bytes, local_bytes, total_bytes;
     uint64_t uniform_bytes;    /* every layer at full context, for comparison   */
 } OcErgoKvPlan;
 
-/* elem_bytes: 2 for BF16/F16 KV, 4 for F32. */
+/* Hypothetical elem_bytes: 2 for BF16/F16 KV, 4 for F32. Current sessions
+ * use F32 only; pass sizeof(float) to size an actual session. */
 void oc_ergo_kv_plan(const OcErgoConfig *c, uint32_t context_length, uint32_t n_seqs,
                      uint32_t elem_bytes, OcErgoKvPlan *out);
 
@@ -137,7 +138,10 @@ OcExpertTier       *oc_ergo_expert_cache(const OcErgoModel *m);   /* NULL withou
 typedef struct OcErgoSession OcErgoSession;
 
 /* n_ctx: most positions. tap_layers: layers whose output residual the
- * forward keeps per token (features for a drafter). */
+ * forward keeps per token (features for a drafter). Calls using one session
+ * must be serialized by its owner. Ergo forwards serialize with one another;
+ * callers must also serialize against other users of shared parallel compute
+ * state and changes to the process-wide thread configuration. */
 OcError  oc_ergo_session_new(const OcErgoModel *m, uint32_t n_ctx,
                              const uint32_t *tap_layers, uint32_t n_taps,
                              OcErgoSession **out);
@@ -159,7 +163,8 @@ OcError oc_ergo_prefill(OcErgoSession *s, const uint32_t *tokens, size_t n, floa
  * the rest. */
 OcError oc_ergo_rollback(OcErgoSession *s, size_t n_keep);
 
-/* Tap rows of token i of the most recent forward call: [n_taps][hidden]. */
+/* Tap rows of token i of the most recent successful forward: [n_taps][hidden].
+ * NULL after a forward fails during computation, until another succeeds. */
 const float *oc_ergo_taps(const OcErgoSession *s, size_t i);
 
 /* ─── generation ────────────────────────────────────────────────────────── */
@@ -191,7 +196,9 @@ typedef bool (*OcErgoTokenCb)(uint32_t token, void *user);
  * drafter, each round verifies the anchor plus up to draft_max drafted
  * tokens in one forward and keeps the longest prefix the target agrees
  * with, so the output equals plain greedy decoding. Stops after n_predict
- * tokens, on an end-of-sequence token, or when cb returns false. */
+ * tokens, on an end-of-sequence token, or when cb returns false.
+ * Token callbacks must not inspect or mutate the active session: speculative
+ * verification can advance its internal position ahead of token delivery. */
 OcError oc_ergo_generate(OcErgoSession *s, const uint32_t *prompt, size_t n_prompt,
                          uint32_t n_predict, OcErgoDraftFn draft, void *draft_user,
                          uint32_t draft_max, OcErgoTokenCb cb, void *user,

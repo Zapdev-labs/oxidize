@@ -76,10 +76,17 @@ static void w_add(Writer *w, const char *name, const char *dtype, const size_t *
     char entry[512];
     int len = snprintf(entry, sizeof(entry), "%s\"%s\":{\"dtype\":\"%s\",\"shape\":[",
                        w->count ? "," : "", name, dtype);
-    for (int i = 0; i < n_dims; ++i)
-        len += snprintf(entry + len, sizeof(entry) - (size_t)len, "%s%zu", i ? "," : "", shape[i]);
-    len += snprintf(entry + len, sizeof(entry) - (size_t)len, "],\"data_offsets\":[%zu,%zu]}",
-                    w->dlen, w->dlen + n);
+    if (len < 0 || (size_t)len >= sizeof(entry)) abort();
+    for (int i = 0; i < n_dims; ++i) {
+        int added = snprintf(entry + len, sizeof(entry) - (size_t)len,
+                             "%s%zu", i ? "," : "", shape[i]);
+        if (added < 0 || (size_t)added >= sizeof(entry) - (size_t)len) abort();
+        len += added;
+    }
+    int added = snprintf(entry + len, sizeof(entry) - (size_t)len,
+                         "],\"data_offsets\":[%zu,%zu]}", w->dlen, w->dlen + n);
+    if (added < 0 || (size_t)added >= sizeof(entry) - (size_t)len) abort();
+    len += added;
     if (w->hlen + (size_t)len + 16 > w->hcap) {
         w->hcap = (w->hcap + (size_t)len + 16) * 2;
         w->header = realloc(w->header, w->hcap);
@@ -582,6 +589,7 @@ Test(ergo, config_parse)
         "\"shared_intermediate_size\":128,\"first_dense_intermediate_size\":128}");
     BAD("{\"num_experts\":4}");
     BAD("{\"vocab_size\":-1}");
+    BAD("{\"eos_token_id\":[1.5]}");
     BAD("{\"quantization_config\":{\"codebook\":\"nope\"}}");
     BAD("{\"global_attention_every_n_layers\":0}");
 #undef BAD
@@ -599,7 +607,7 @@ Test(ergo, kv_plan_matches_hybrid_layout)
     cr_assert_eq(p.n_local, 48);
     cr_assert_eq(p.row_bytes, 4096);
     cr_assert_eq(p.global_bytes, 4ull << 30);        /* 16 layers x 64K tokens  */
-    cr_assert_eq(p.local_bytes, 96ull << 20);        /* 48 layers x one window  */
+    cr_assert_eq(p.local_bytes, 120ull << 20);       /* 48 layers x (window + two batches) */
     cr_assert_eq(p.total_bytes, p.global_bytes + p.local_bytes);
     cr_assert_eq(p.uniform_bytes, 16ull << 30);
     oc_ergo_kv_plan(&c, 100, 3, 4, &p);
@@ -1084,7 +1092,7 @@ Test(ergo, rejects_bad_calls_and_checkpoints)
 }
 
 /* The KV actually allocated follows the hybrid plan: local layers hold a
- * window plus one call, not the context. */
+ * window plus two calls, not the context. */
 Test(ergo, session_kv_is_hybrid)
 {
     char dir[64];
@@ -1099,11 +1107,12 @@ Test(ergo, session_kv_is_hybrid)
     const uint64_t row = 2ull * NKV * HD * sizeof(float);
     const uint64_t n_global = 2, n_local = 3;   /* layers 1, 3 / 0, 2, 4 */
     cr_assert_eq(oc_ergo_session_kv_bytes(s),
-                 row * (n_global * CTX + n_local * (WINDOW + OC_ERGO_MAX_BATCH)));
+                 row * (n_global * CTX + n_local * (WINDOW + 2 * OC_ERGO_MAX_BATCH)));
     OcErgoKvPlan p;
     oc_ergo_kv_plan(oc_ergo_config(m), CTX, 1, sizeof(float), &p);
     cr_assert_eq(p.n_global, n_global);
     cr_assert_eq(p.row_bytes, row);
+    cr_assert_eq(p.total_bytes, oc_ergo_session_kv_bytes(s));
     cr_assert(oc_ergo_session_kv_bytes(s) < p.uniform_bytes / 2);
     oc_ergo_session_free(s);
     oc_ergo_free(m);
