@@ -35,7 +35,7 @@
 #define DS_MAX_BLOCK 16
 #define DS_FRNN_RING 64
 
-OcError oc_ink_load_mat(const OcGgufMmappedFile *map, const char *name, OcInkMat *out, bool required);
+OcError oc_ink_load_mat(const OcGgufMmappedFile *map, const char *name, OcInkMat *out, bool allow_nv3);
 
 static double now_s(void)
 {
@@ -229,7 +229,7 @@ OcError oc_inkling_draft_load(const char *path, const OcInklingModel *target, Oc
         for (size_t k = 0; k < 9 && e == OC_OK; k++) {
             char nn[128];
             snprintf(nn, sizeof nn, "blk.%u.%s.weight", i, names[k]);
-            e = oc_ink_load_mat(map, nn, mats[k], true);
+            e = oc_ink_load_mat(map, nn, mats[k], false);
         }
 #undef N
     }

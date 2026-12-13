@@ -269,13 +269,13 @@ static bool load_mat(const OcGgufMmappedFile *map, const char *name, OcInkMat *o
     return out->gtype == GT_NVFP4 || out->gtype == GT_NV3 || out->gtype == GT_BF16 || out->gtype == GT_F32;
 }
 
-OcError oc_ink_load_mat(const OcGgufMmappedFile *map, const char *name, OcInkMat *out, bool required);
-OcError oc_ink_load_mat(const OcGgufMmappedFile *map, const char *name, OcInkMat *out, bool required)
+OcError oc_ink_load_mat(const OcGgufMmappedFile *map, const char *name, OcInkMat *out, bool allow_nv3);
+OcError oc_ink_load_mat(const OcGgufMmappedFile *map, const char *name, OcInkMat *out, bool allow_nv3)
 {
-    if (load_mat(map, name, out)) return OC_OK;
+    if (load_mat(map, name, out) && (allow_nv3 || out->gtype != GT_NV3)) return OC_OK;
     memset(out, 0, sizeof *out);
-    if (required) oc_log(OC_LOG_ERROR, "inkling: missing or unsupported tensor %s", name);
-    return required ? OC_ERR_FORMAT : OC_OK;
+    oc_log(OC_LOG_ERROR, "inkling: missing or unsupported tensor %s", name);
+    return OC_ERR_FORMAT;
 }
 
 static const float *f32_tensor(Ld *L, const char *name, bool required)
@@ -291,9 +291,9 @@ static const float *f32_tensor(Ld *L, const char *name, bool required)
     return (const float *)oc_gguf_map_tensor_data(&L->m->map, ti);
 }
 
-static void mat(Ld *L, const char *name, OcInkMat *out, bool required)
+static void mat(Ld *L, const char *name, OcInkMat *out, bool allow_nv3)
 {
-    OcError e = oc_ink_load_mat(&L->m->map, name, out, required);
+    OcError e = oc_ink_load_mat(&L->m->map, name, out, allow_nv3);
     if (e != OC_OK) L->err = e;
 }
 
@@ -373,7 +373,7 @@ OcError oc_inkling_load(const char *path, OcInklingModel *m)
     m->tok_norm = f32_tensor(&L, "token_embd_norm.weight", true);
     m->output_norm = f32_tensor(&L, "output_norm.weight", true);
     m->output_res_query = f32_tensor(&L, "output_res_query.weight", true);
-    mat(&L, "output.weight", &m->output, true);
+    mat(&L, "output.weight", &m->output, false);
 
     char n[128];
     for (uint32_t i = 0; i < m->n_layer && L.err == OC_OK; i++) {
@@ -385,7 +385,7 @@ OcError oc_inkling_load(const char *path, OcInklingModel *m)
         mat(&L, N("attn_output.weight"), &ly->wo, true);
         mat(&L, N("attn_gate.weight"), &ly->wgate, true);
         mat(&L, N("attn_rel.weight"), &ly->wr, true);
-        mat(&L, N("attn_sink_proj.weight"), &ly->sink, true);
+        mat(&L, N("attn_sink_proj.weight"), &ly->sink, false);
         ly->q_clip = f32_tensor(&L, N("attn_q_clip.weight"), true);
         ly->rel_clip = f32_tensor(&L, N("attn_rel_clip.weight"), true);
         ly->rel_bias = f32_tensor(&L, N("attn_rel_bias.weight"), true);
@@ -399,8 +399,8 @@ OcError oc_inkling_load(const char *path, OcInklingModel *m)
             ly->q_inp_norm = f32_tensor(&L, N("attn_q_inp_norm.weight"), true);
             ly->k_inp_norm = f32_tensor(&L, N("attn_k_inp_norm.weight"), true);
             ly->v_inp_norm = f32_tensor(&L, N("attn_v_inp_norm.weight"), true);
-            mat(&L, N("attn_k_conv_proj.weight"), &ly->k_conv_proj, true);
-            mat(&L, N("attn_v_conv_proj.weight"), &ly->v_conv_proj, true);
+            mat(&L, N("attn_k_conv_proj.weight"), &ly->k_conv_proj, false);
+            mat(&L, N("attn_v_conv_proj.weight"), &ly->v_conv_proj, false);
         }
         if (i > 0) {
             const OcGgufTensorInfo *ti = oc_gguf_map_tensor_get(&m->map, N("attn_res_query.weight"));
@@ -409,7 +409,7 @@ OcError oc_inkling_load(const char *path, OcInklingModel *m)
         }
         ly->ffn_res_query = f32_tensor(&L, N("ffn_res_query.weight"), true);
         ly->ffn_norm = f32_tensor(&L, N("ffn_norm.weight"), true);
-        mat(&L, N("ffn_gate_inp.weight"), &ly->router, true);
+        mat(&L, N("ffn_gate_inp.weight"), &ly->router, false);
         ly->router_bias = f32_tensor(&L, N("ffn_exp_probs_b.bias"), false);
         mat(&L, N("ffn_gate_up_exps.weight"), &ly->gate_up, true);
         mat(&L, N("ffn_down_exps.weight"), &ly->down, true);
@@ -419,11 +419,11 @@ OcError oc_inkling_load(const char *path, OcInklingModel *m)
             for (int c = 0; c < OC_INK_N_CTRL; c++) {
                 char nn[128];
                 snprintf(nn, sizeof nn, "blk.%u.loop_%s_ctrl_down.weight", i, ctl[c]);
-                mat(&L, nn, &ly->ctrl_down[c], true);
+                mat(&L, nn, &ly->ctrl_down[c], false);
                 snprintf(nn, sizeof nn, "blk.%u.loop_%s_ctrl_gain.weight", i, ctl[c]);
-                mat(&L, nn, &ly->ctrl_gain[c], true);
+                mat(&L, nn, &ly->ctrl_gain[c], false);
                 snprintf(nn, sizeof nn, "blk.%u.loop_%s_ctrl_forget.weight", i, ctl[c]);
-                mat(&L, nn, &ly->ctrl_forget[c], true);
+                mat(&L, nn, &ly->ctrl_forget[c], false);
             }
         }
 #undef N
@@ -445,7 +445,8 @@ OcError oc_inkling_load(const char *path, OcInklingModel *m)
                         ly->rel_bias_t[r * m->rel_extent + d] = ly->rel_bias[d * m->n_rel + r];
         }
         if (L.err == OC_OK && (ly->gate_up.rows != 2 * m->n_ff_exp || ly->gate_up.cols != m->n_embd ||
-                               ly->down.cols != m->n_ff_exp || ly->gate_up.n_mat != m->n_expert ||
+                               ly->down.cols != m->n_ff_exp || ly->down.rows != m->n_embd ||
+                               ly->gate_up.n_mat != m->n_expert || ly->down.n_mat != m->n_expert ||
                                (ly->gate_up.gtype != GT_NVFP4 && ly->gate_up.gtype != GT_NV3) ||
                                (ly->down.gtype != GT_NVFP4 && ly->down.gtype != GT_NV3))) {
             oc_log(OC_LOG_ERROR, "inkling: layer %u expert tensors have unexpected shape or type", i);
@@ -1398,7 +1399,7 @@ OcError oc_inkling_forward(OcInklingSession *s, const uint32_t *tokens, size_t n
 
     if (logits) {
         const size_t t0 = all_logits ? 0 : n - 1, nl = all_logits ? n : 1;
-        if (m->output.gtype == GT_NVFP4 || m->output.gtype == GT_NV3) quant_acts(&s->ab, s->xm + t0 * E, E, nl, E);
+        if (m->output.gtype == GT_NVFP4) quant_acts(&s->ab, s->xm + t0 * E, E, nl, E);
         LinJob oj = { .n = nl };
         lin_add(&oj, &m->output, 0, s->xm + t0 * E, E, s->ab.acts, logits, m->n_vocab);
         if (m->softcap > 0.0f) {

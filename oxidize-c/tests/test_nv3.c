@@ -29,7 +29,8 @@ Test(nv3, roundtrip_error_is_small)
     oc_nv3_dequant_row(q, N, y);
     double e = 0.0, s = 0.0;
     for (size_t i = 0; i < N; i++) {
-        e += (x[i] - g * y[i]) * (x[i] - g * y[i]);
+        const double delta = x[i] - (double)g * y[i];
+        e += delta * delta;
         s += (double)x[i] * x[i];
     }
     cr_assert_lt(e / s, 0.03, "relative error %f", e / s);

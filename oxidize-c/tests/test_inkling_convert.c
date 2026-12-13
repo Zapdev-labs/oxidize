@@ -164,7 +164,7 @@ Test(inkling_convert, nv3_experts_track_nvfp4, .init = setup, .fini = teardown)
                 oc_nvfp4_dequant_row(wa->data + e * wa->mat_bytes + r * wa->row_bytes, wa->cols, ra);
                 oc_nv3_dequant_row(wb->data + e * wb->mat_bytes + r * wb->row_bytes, wb->cols, rb);
                 for (size_t c = 0; c < wa->cols; c++) {
-                    const double x = ra[c] * wa->scale[e], y = rb[c] * wb->scale[e];
+                    const double x = (double)ra[c] * wa->scale[e], y = (double)rb[c] * wb->scale[e];
                     err += (x - y) * (x - y);
                     ref += x * x;
                 }
