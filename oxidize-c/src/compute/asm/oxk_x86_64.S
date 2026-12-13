@@ -152,16 +152,22 @@ oc_asm_dot_rows_q4_0_q8_0_facc:
         .cfi_startproc
         push    rbx
         .cfi_adjust_cfa_offset 8
+        .cfi_offset rbx, -16
         push    rbp
         .cfi_adjust_cfa_offset 8
+        .cfi_offset rbp, -24
         push    r12
         .cfi_adjust_cfa_offset 8
+        .cfi_offset r12, -32
         push    r13
         .cfi_adjust_cfa_offset 8
+        .cfi_offset r13, -40
         push    r14
         .cfi_adjust_cfa_offset 8
+        .cfi_offset r14, -48
         push    r15
         .cfi_adjust_cfa_offset 8
+        .cfi_offset r15, -56
         mov     r10, qword ptr [rsp + 56]       /* out */
 
         mov     eax, 0x0F0F0F0F
@@ -240,16 +246,22 @@ oc_asm_dot_rows_q4_0_q8_0_facc:
         vzeroupper
         pop     r15
         .cfi_adjust_cfa_offset -8
+        .cfi_restore r15
         pop     r14
         .cfi_adjust_cfa_offset -8
+        .cfi_restore r14
         pop     r13
         .cfi_adjust_cfa_offset -8
+        .cfi_restore r13
         pop     r12
         .cfi_adjust_cfa_offset -8
+        .cfi_restore r12
         pop     rbp
         .cfi_adjust_cfa_offset -8
+        .cfi_restore rbp
         pop     rbx
         .cfi_adjust_cfa_offset -8
+        .cfi_restore rbx
         ret
         .cfi_endproc
         .size   oc_asm_dot_rows_q4_0_q8_0_facc, .-oc_asm_dot_rows_q4_0_q8_0_facc
@@ -269,14 +281,19 @@ oc_asm_dot_rows_q8_0_q8_0_facc:
         .cfi_startproc
         push    rbx
         .cfi_adjust_cfa_offset 8
+        .cfi_offset rbx, -16
         push    rbp
         .cfi_adjust_cfa_offset 8
+        .cfi_offset rbp, -24
         push    r12
         .cfi_adjust_cfa_offset 8
+        .cfi_offset r12, -32
         push    r14
         .cfi_adjust_cfa_offset 8
+        .cfi_offset r14, -40
         push    r15
         .cfi_adjust_cfa_offset 8
+        .cfi_offset r15, -48
         mov     r10, r9                         /* out */
 
 .Lq8_tile:
@@ -345,14 +362,19 @@ oc_asm_dot_rows_q8_0_q8_0_facc:
         vzeroupper
         pop     r15
         .cfi_adjust_cfa_offset -8
+        .cfi_restore r15
         pop     r14
         .cfi_adjust_cfa_offset -8
+        .cfi_restore r14
         pop     r12
         .cfi_adjust_cfa_offset -8
+        .cfi_restore r12
         pop     rbp
         .cfi_adjust_cfa_offset -8
+        .cfi_restore rbp
         pop     rbx
         .cfi_adjust_cfa_offset -8
+        .cfi_restore rbx
         ret
         .cfi_endproc
         .size   oc_asm_dot_rows_q8_0_q8_0_facc, .-oc_asm_dot_rows_q8_0_q8_0_facc
@@ -593,16 +615,22 @@ oc_asm_dot_rows_q8_0_q8_0_facc:
         .cfi_startproc
         push    rbx
         .cfi_adjust_cfa_offset 8
+        .cfi_offset rbx, -16
         push    rbp
         .cfi_adjust_cfa_offset 8
+        .cfi_offset rbp, -24
         push    r12
         .cfi_adjust_cfa_offset 8
+        .cfi_offset r12, -32
         push    r13
         .cfi_adjust_cfa_offset 8
+        .cfi_offset r13, -40
         push    r14
         .cfi_adjust_cfa_offset 8
+        .cfi_offset r14, -48
         push    r15
         .cfi_adjust_cfa_offset 8
+        .cfi_offset r15, -56
         push    r8
         .cfi_adjust_cfa_offset 8
         mov     r10, r9
@@ -686,16 +714,22 @@ oc_asm_dot_rows_q8_0_q8_0_facc:
         .cfi_adjust_cfa_offset -8
         pop     r15
         .cfi_adjust_cfa_offset -8
+        .cfi_restore r15
         pop     r14
         .cfi_adjust_cfa_offset -8
+        .cfi_restore r14
         pop     r13
         .cfi_adjust_cfa_offset -8
+        .cfi_restore r13
         pop     r12
         .cfi_adjust_cfa_offset -8
+        .cfi_restore r12
         pop     rbp
         .cfi_adjust_cfa_offset -8
+        .cfi_restore rbp
         pop     rbx
         .cfi_adjust_cfa_offset -8
+        .cfi_restore rbx
         ret
         .cfi_endproc
         .size   \name, .-\name

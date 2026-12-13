@@ -38,7 +38,7 @@ LIB_SRCS := $(wildcard src/core/*.c src/util/*.c src/format/*.c src/model/*.c \
 # on x86-64 ELF hosts only; runtime-gated on CPU features, OC_ASM=0 disables.
 ASM_SRCS :=
 ifneq (,$(filter x86_64%,$(shell $(CC) -dumpmachine)))
-ifneq ($(shell uname -s),Darwin)
+ifneq (,$(filter __ELF__,$(shell $(CC) $(CPPFLAGS) -dM -E -x c /dev/null)))
 ASM_SRCS := $(wildcard src/compute/asm/*.S)
 endif
 endif
@@ -331,7 +331,7 @@ VULKAN_INCLUDE ?=
 VK_CPPFLAGS    := $(if $(VULKAN_INCLUDE),-isystem $(VULKAN_INCLUDE)) -DOC_VULKAN
 VK_SHADERS     := $(wildcard src/backends/vk_shaders/*.comp)
 VK_SPV         := $(VK_SHADERS:.comp=.spv.h)
-VK_LIB_OBJS    := $(LIB_SRCS:.c=.vk.o)
+VK_LIB_OBJS    := $(LIB_SRCS:.c=.vk.o) $(ASM_OBJS)
 
 src/backends/vk_shaders/%.spv.h: src/backends/vk_shaders/%.comp $(wildcard src/backends/vk_shaders/*.glsl)
 	$(GLSLC) --target-env=vulkan1.3 -O -mfmt=c -o $@ $<
