@@ -177,7 +177,7 @@ static void fx_experts_mxfp8(FxSt *st, const char *base, size_t rows, size_t col
 }
 
 /* Build the checkpoint in a fresh temp dir; returns its path (static buffer). */
-static const char *fx_build(void)
+static const char *fx_build_with_q_cols(size_t q_cols)
 {
     static char dir[256];
     snprintf(dir, sizeof dir, "/tmp/oc_inkling_fx_XXXXXX");
@@ -227,7 +227,7 @@ static const char *fx_build(void)
     for (int i = 0; i < FX_L; i++) {
 #define NM(s) (snprintf(n, sizeof n, "model.llm.layers.%d." s, i), n)
         const size_t QD = FX_H * FX_HD, KV = FX_KVH * FX_HD;
-        fx_dense(&st, NM("attn.wq_du.weight"), "BF16", 2, QD, FX_E, 0, 0.2f, 0.0f);
+        fx_dense(&st, NM("attn.wq_du.weight"), "BF16", 2, QD, q_cols, 0, 0.2f, 0.0f);
         fx_dense(&st, NM("attn.wk_dv.weight"), "BF16", 2, KV, FX_E, 0, 0.2f, 0.0f);
         fx_dense(&st, NM("attn.wv_dv.weight"), "BF16", 2, KV, FX_E, 0, 0.2f, 0.0f);
         fx_dense(&st, NM("attn.wo_ud.weight"), "BF16", 2, FX_E, QD, 0, 0.2f, 0.0f);
@@ -321,6 +321,8 @@ static const char *fx_build(void)
     fx_free(&st);
     return dir;
 }
+
+static const char *fx_build(void) { return fx_build_with_q_cols(FX_E); }
 
 static void fx_cleanup(const char *dir)
 {

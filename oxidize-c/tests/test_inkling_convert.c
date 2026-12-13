@@ -143,9 +143,13 @@ Test(inkling_convert, nv3_experts_track_nvfp4, .init = setup, .fini = teardown)
     for (int l = 0; l < FX_L; l++) {
         char n[64];
         snprintf(n, sizeof n, "blk.%d.ffn_gate_up_exps.weight", l);
-        cr_assert_eq(oc_gguf_map_tensor_get(&map, n)->ggml_type, OC_NV3_GGML_TYPE, "%s", n);
+        const OcGgufTensorInfo *ti = oc_gguf_map_tensor_get(&map, n);
+        cr_assert_not_null(ti, "%s", n);
+        cr_assert_eq(ti->ggml_type, OC_NV3_GGML_TYPE, "%s", n);
         snprintf(n, sizeof n, "blk.%d.ffn_down_exps.weight", l);
-        cr_assert_eq(oc_gguf_map_tensor_get(&map, n)->ggml_type, OC_NV3_GGML_TYPE, "%s", n);
+        ti = oc_gguf_map_tensor_get(&map, n);
+        cr_assert_not_null(ti, "%s", n);
+        cr_assert_eq(ti->ggml_type, OC_NV3_GGML_TYPE, "%s", n);
     }
     oc_gguf_map_free(&map);
 
@@ -181,6 +185,26 @@ Test(inkling_convert, nv3_experts_track_nvfp4, .init = setup, .fini = teardown)
     oc_inkling_session_free(s);
     oc_inkling_free(&a);
     oc_inkling_free(&b);
+}
+
+Test(inkling_convert, rejects_incomplete_quant_blocks, .fini = teardown)
+{
+    g_dir = fx_build_with_q_cols(96);
+    cr_assert_not_null(g_dir);
+    snprintf(g_gguf, sizeof g_gguf, "%s/unaligned.gguf", g_dir);
+    OcInklingConvertOptions o = { .hf_dir = g_dir, .out_path = g_gguf, .dense_type = OC_INK_W_NV3 };
+    cr_assert_eq(oc_inkling_convert(&o), OC_ERR_FORMAT);
+    cr_assert_neq(access(g_gguf, F_OK), 0);
+    o.dense_type = OC_INK_W_NVFP4;
+    cr_assert_eq(oc_inkling_convert(&o), OC_ERR_FORMAT);
+    cr_assert_neq(access(g_gguf, F_OK), 0);
+}
+
+Test(inkling_convert, rejects_bf16_experts)
+{
+    OcInklingConvertOptions o = { .hf_dir = "/nonexistent/inkling", .out_path = "/tmp/never.gguf",
+                                  .expert_type = OC_INK_W_BF16 };
+    cr_assert_eq(oc_inkling_convert(&o), OC_ERR_INVALID_ARG);
 }
 
 Test(inkling_convert, missing_dir_fails)

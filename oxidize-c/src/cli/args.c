@@ -324,7 +324,7 @@ bool oc_cli_context_parse(int argc, char **argv, OcCliContext *ctx)
         if (match(arg, "--gpu"))        { ctx->gpu = true; continue; }
 
         const char *val = (i + 1 < argc) ? argv[i + 1] : NULL;
-        if (match(arg, "--exl3") && (!val || val[0] == '-')) {
+        if ((match(arg, "--exl3") || match(arg, "--expert-type")) && (!val || val[0] == '-')) {
             cli_bad_value(arg, val);
             continue;
         }

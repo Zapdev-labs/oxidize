@@ -188,7 +188,9 @@ static PT *plan_add(Plan *p, const char *name, Kind kind, uint32_t gtype, uint32
     t->n_dims = n_dims;
     t->dims[0] = d0; t->dims[1] = d1; t->dims[2] = d2;
     uint64_t n = d0 * (n_dims > 1 ? d1 : 1) * (n_dims > 2 ? d2 : 1);
-    t->nbytes = gtype == GT_F32 ? n * 4 : gtype == GT_BF16 ? n * 2 : gtype == GT_NV3 ? n / 64 * 28 : n / 64 * 36;
+    t->nbytes = gtype == GT_F32 ? n * 4 : gtype == GT_BF16 ? n * 2
+              : gtype == GT_NV3 ? n / OC_NV3_BLOCK * OC_NV3_BLOCK_BYTES
+                                : n / OC_NVFP4_BLOCK * OC_NVFP4_BLOCK_BYTES;
     return t;
 }
 
@@ -573,6 +575,12 @@ static void add_dense(Ctx *c, const OcSafetensorsFile *f, const char *dst, const
         pt->f = f; pt->t = t;
         return;
     }
+    const uint32_t block = type == OC_INK_W_NV3 ? OC_NV3_BLOCK : OC_NVFP4_BLOCK;
+    if (!cols || cols % block) {
+        oc_log(OC_LOG_ERROR, "inkling-convert: %s requires complete blocks of %u columns", src, block);
+        c->err = OC_ERR_FORMAT;
+        return;
+    }
     PT *pt = plan_add(c->p, dst, K_DENSE, type == OC_INK_W_NV3 ? GT_NV3 : GT_NVFP4, 2, cols, rows, 1);
     pt->f = f; pt->t = t;
     snprintf(nm, sizeof nm, "%.*s.scale", (int)(strlen(dst) - 7), dst);
@@ -588,6 +596,12 @@ static void add_experts(Ctx *c, int il, bool w13)
     if (!t || !s) return;
     const bool fp4 = strcmp(t->dtype, "U8") == 0;
     uint64_t ne = t->shape[0], rows = t->shape[1], cols = fp4 ? t->shape[2] * 2 : t->shape[2];
+    if (!ne || ne > sizeof c->p->scales / sizeof c->p->scales[0] || !cols || cols % OC_NVFP4_BLOCK ||
+        (c->o.expert_type == OC_INK_W_NV3 && cols % OC_NV3_BLOCK)) {
+        oc_log(OC_LOG_ERROR, "inkling-convert: invalid expert count or block width for %s", src);
+        c->err = OC_ERR_FORMAT;
+        return;
+    }
     snprintf(dst, sizeof dst, "blk.%d.%s.weight", il, w13 ? "ffn_gate_up_exps" : "ffn_down_exps");
     PT *pt = plan_add(c->p, dst, fp4 ? K_EXP_NVFP4 : K_EXP_MXFP8, c->o.expert_type == OC_INK_W_NV3 ? GT_NV3 : GT_NVFP4,
                       3, cols, rows, ne);
@@ -740,6 +754,7 @@ static OcError plan_draft(Ctx *c, int n_layer, int n_fuse, uint64_t n_vocab)
 OcError oc_inkling_convert(const OcInklingConvertOptions *opt)
 {
     if (!opt || !opt->hf_dir || (!opt->out_path && !opt->draft_out_path)) return OC_ERR_INVALID_ARG;
+    if (opt->expert_type != OC_INK_W_NVFP4 && opt->expert_type != OC_INK_W_NV3) return OC_ERR_INVALID_ARG;
     if (opt->output_type == OC_INK_W_NV3 || opt->draft_type == OC_INK_W_NV3) {
         /* the DSpark drafter reads the lm head and its own weights as NVFP4 or BF16 only */
         oc_log(OC_LOG_ERROR, "inkling-convert: NV3 is for the experts and attention, not the lm head or drafter");

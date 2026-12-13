@@ -54,7 +54,7 @@ typedef struct OcInklingConvertOptions {
     OcInklingWeightType dense_type;   /* attention projections                     */
     OcInklingWeightType output_type;  /* lm head                                    */
     OcInklingWeightType draft_type;   /* drafter projections                        */
-    OcInklingWeightType expert_type;  /* experts: NVFP4 (copied) or NV3             */
+    OcInklingWeightType expert_type;  /* experts: NVFP4 or NV3                      */
 } OcInklingConvertOptions;
 
 OcError oc_inkling_convert(const OcInklingConvertOptions *opt);
@@ -63,7 +63,7 @@ OcError oc_inkling_convert(const OcInklingConvertOptions *opt);
 
 /* One linear weight [rows x cols] or a stack of n_mat of them (experts). */
 typedef struct OcInkMat {
-    uint32_t       gtype;      /* ggml type: 40 NVFP4, 30 BF16, 0 F32 */
+    uint32_t       gtype;      /* ggml type: 250 NV3, 40 NVFP4, 30 BF16, 0 F32 */
     const uint8_t *data;
     size_t         rows, cols, n_mat;
     size_t         row_bytes, mat_bytes;

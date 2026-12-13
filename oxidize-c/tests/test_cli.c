@@ -47,6 +47,20 @@ Test(cli, exl3_missing_value_is_error)
     cr_assert(oc_cli_parse_failed());
 }
 
+Test(cli, inkling_expert_type_requires_value)
+{
+    char *args[] = {"oxidize-c", "inkling-convert", "--expert-type", "--verbose"};
+    OcCliContext ctx;
+    cr_assert(oc_cli_context_parse(3, args, &ctx));
+    cr_assert(oc_cli_parse_failed());
+    cr_assert(oc_cli_context_parse(4, args, &ctx));
+    cr_assert(oc_cli_parse_failed());
+    args[3] = "nv3";
+    cr_assert(oc_cli_context_parse(4, args, &ctx));
+    cr_assert_not(oc_cli_parse_failed());
+    cr_assert_str_eq(ctx.expert_type, "nv3");
+}
+
 Test(cli, defaults_are_sensible)
 {
     OcCliArgs a;
