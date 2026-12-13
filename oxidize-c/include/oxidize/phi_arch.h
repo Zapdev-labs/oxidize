@@ -41,7 +41,8 @@ extern "C" {
 /* Phi model configuration. Defaults populated by oc_phi_config_init()
  * match the Phi-2 reference:
  *   n_layers=24, n_heads=32, head_dim=80, hidden_dim=2560,
- *   intermediate_dim=10240, vocab_size=51200, rope_theta=10000.0. */
+ *   intermediate_dim=10240, vocab_size=51200, rope_theta=10000.0,
+ *   max_position=2048. */
 typedef struct OcPhiConfig {
     uint32_t n_layers;
     uint32_t n_heads;
@@ -50,6 +51,7 @@ typedef struct OcPhiConfig {
     uint32_t intermediate_dim;
     uint32_t vocab_size;
     float    rope_theta;        /* RoPE base frequency */
+    uint32_t max_position;      /* n_ctx */
 } OcPhiConfig;
 
 /* Per-layer weight pointers. The owning OcPhiModel allocates these as
@@ -79,6 +81,14 @@ typedef struct OcPhiModel {
     float        *tok_emb;     /* [vocab_size, hidden_dim]            */
     float        *output_norm;  /* [hidden_dim]                       */
     float        *output;      /* [vocab_size, hidden_dim]            */
+    /* Decode KV cache, [n_layers][kv_cache_cap][n_heads * head_dim],
+     * allocated by the first forward and freed by oc_phi_free().
+     * kv_cache_cap is config.max_position; once that many tokens are
+     * decoded the forward returns OC_ERR_INVALID_ARG. */
+    float        *kv_cache_k;
+    float        *kv_cache_v;
+    size_t        kv_cache_cap;
+    size_t        kv_seq_len;
     bool          initialized;
 } OcPhiModel;
 

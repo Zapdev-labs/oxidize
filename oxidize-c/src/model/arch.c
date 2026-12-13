@@ -38,10 +38,7 @@
  * Mirrors Rust `ModelArchitecture::from_gguf`:
  *   1. Lowercase + replace '-' → '_' (so "glm-dsa" → "glm_dsa").
  *   2. Match against the known architecture strings.
- *   3. Return OC_ARCH_UNKNOWN for unrecognized strings.
- *
- * We avoid dynamic allocation: the input is compared against each known
- * string with a small normalization helper. */
+ *   3. Return OC_ARCH_UNKNOWN for unrecognized strings. */
 OcModelArchitecture oc_model_arch_from_str(const char *s)
 {
     if (!s || !*s) return OC_ARCH_UNKNOWN;
@@ -222,7 +219,6 @@ bool oc_model_arch_uses_parallel_attn_ffn(OcModelArchitecture arch)
  * the top-level then falls back to an arena-owned copy of the original name
  * (mirrors Rust's `mapped.unwrap_or_else(|| name.to_owned())`). */
 
-/* Forward decl. */
 static const char *map_hf_decoder_name(const char *name, OcArena *arena);
 static const char *map_falcon_name(const char *name, OcArena *arena);
 static const char *map_gpt2_name(const char *name, OcArena *arena);
@@ -271,7 +267,6 @@ const char *oc_gguf_map_tensor_name(OcModelArchitecture arch, const char *name,
 
     if (mapped) return mapped;
 
-    /* Fall back to an arena-owned copy of the original name. */
     return oc_arena_dup(arena, name);
 }
 
@@ -290,7 +285,6 @@ const char *oc_gguf_map_tensor_name(OcModelArchitecture arch, const char *name,
  * the layer index. */
 static bool parse_layer_index(const char *s, uint64_t *out)
 {
-    if (!s || !*s) return false;
     uint64_t v = 0;
     size_t i = 0;
     while (s[i] >= '0' && s[i] <= '9') {
@@ -298,7 +292,7 @@ static bool parse_layer_index(const char *s, uint64_t *out)
         if (v > 0xfffffffffffffffull) return false;   /* overflow guard */
         i++;
     }
-    if (i == 0) return false;   /* no digits consumed */
+    if (i == 0) return false;
     *out = v;
     return true;
 }
@@ -307,7 +301,6 @@ static bool parse_layer_index(const char *s, uint64_t *out)
  * the corresponding mapped suffix string. Returns NULL if no match. */
 static const char *match_hf_layer_suffix(const char *suffix)
 {
-    /* Order matters: longer/more-specific patterns first. */
     if (strcmp(suffix, "input_layernorm.weight") == 0)               return "attn_norm.weight";
     if (strcmp(suffix, "post_attention_layernorm.weight") == 0)     return "ffn_norm.weight";
     if (strcmp(suffix, "self_attn.q_proj.weight") == 0)             return "attn_q.weight";
@@ -339,8 +332,6 @@ static const char *match_hf_layer_suffix(const char *suffix)
 
 static const char *map_hf_decoder_name(const char *name, OcArena *arena)
 {
-    if (!name || !arena) return NULL;
-
     /* Top-level (non-layer) mappings. */
     if (strcmp(name, "model.embed_tokens.weight") == 0)
         return oc_arena_dup(arena, "tok_embeddings.weight");
@@ -355,14 +346,11 @@ static const char *map_hf_decoder_name(const char *name, OcArena *arena)
     if (strncmp(name, prefix, prefix_len) != 0) return NULL;
     const char *p = name + prefix_len;
 
-    /* Parse the layer index. */
     uint64_t layer_idx = 0;
     if (!parse_layer_index(p, &layer_idx)) return NULL;
-    /* Advance past the digits. */
     while (*p >= '0' && *p <= '9') p++;
-    /* The next char MUST be '.' (model.layers.N.<suffix>). */
     if (*p != '.') return NULL;
-    p++;   /* skip the '.' */
+    p++;
 
     /* Now `p` points at the suffix. Check the expert-MoE patterns first
      * (they have their own nested structure). */
@@ -374,13 +362,11 @@ static const char *map_hf_decoder_name(const char *name, OcArena *arena)
     const size_t bsme_len = sizeof(bsme_prefix) - 1;
     if (strncmp(p, bsme_prefix, bsme_len) == 0) {
         const char *rest = p + bsme_len;
-        /* Parse expert index. */
         uint64_t expert_idx = 0;
         if (!parse_layer_index(rest, &expert_idx)) return NULL;
         while (*rest >= '0' && *rest <= '9') rest++;
         if (*rest != '.') return NULL;
-        rest++;   /* skip '.' */
-        /* Match w1/w2/w3.weight. */
+        rest++;
         const char *mapped_weight = NULL;
         if (strcmp(rest, "w1.weight") == 0)      mapped_weight = "ffn_gate";
         else if (strcmp(rest, "w2.weight") == 0) mapped_weight = "ffn_down";
@@ -425,7 +411,6 @@ static const char *map_hf_decoder_name(const char *name, OcArena *arena)
 
 static const char *map_falcon_name(const char *name, OcArena *arena)
 {
-    if (!name || !arena) return NULL;
     if (strcmp(name, "transformer.word_embeddings.weight") == 0)
         return oc_arena_dup(arena, "tok_embeddings.weight");
     if (strcmp(name, "lm_head.weight") == 0)
@@ -437,7 +422,6 @@ static const char *map_falcon_name(const char *name, OcArena *arena)
 
 static const char *map_gpt2_name(const char *name, OcArena *arena)
 {
-    if (!name || !arena) return NULL;
     if (strcmp(name, "transformer.wte.weight") == 0)
         return oc_arena_dup(arena, "tok_embeddings.weight");
     if (strcmp(name, "lm_head.weight") == 0)
@@ -455,7 +439,6 @@ static const char *map_gptj_name(const char *name, OcArena *arena)
 
 static const char *map_gpt_neox_name(const char *name, OcArena *arena)
 {
-    if (!name || !arena) return NULL;
     if (strcmp(name, "gpt_neox.embed_in.weight") == 0)
         return oc_arena_dup(arena, "tok_embeddings.weight");
     if (strcmp(name, "embed_out.weight") == 0

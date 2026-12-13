@@ -1,10 +1,10 @@
 /*
  * vision_encoder.h — CLIP-style vision encoder for multimodal models.
  *
- * Stub implementation providing the API surface for image → feature encoding
- * via a CLIP-style ViT (patch embedding → optional transformer → projection).
- * Real computation is deferred; this module returns deterministic placeholders
- * so callers can wire up the multimodal pipeline end-to-end.
+ * Image → feature encoding via a CLIP-style ViT (patch embedding → optional
+ * transformer → projection). When weights are not loaded, this module
+ * returns deterministic placeholders so callers can wire up the multimodal
+ * pipeline end-to-end.
  *
  * Port of the conceptual API from oxidize-core/src/vision/encoder.rs.
  */
@@ -96,19 +96,20 @@ OcError oc_vision_encoder_init(OcVisionEncoder **encoder,
 OcError oc_vision_encoder_load_weights(OcVisionEncoder *encoder,
                                        const void *data, size_t size);
 
-/* Encode an image patch to a feature vector. The stub returns a
- * deterministic vector of size n_patches * hidden_dim filled with a small
- * constant. `*out_features` is heap-allocated and owned by the caller.
- * `*out_n_features` is the number of floats written. */
+/* Encode an image patch to a feature vector of n_patches * hidden_dim
+ * floats (the CLS row is dropped). Without patch-embedding weights the
+ * features start from a small deterministic constant. `*out_features` is
+ * heap-allocated and owned by the caller. `*out_n_features` is the number
+ * of floats written. */
 OcError oc_vision_encoder_encode(OcVisionEncoder *encoder,
                                  const OcImagePatch *image,
                                  float **out_features,
                                  size_t *out_n_features);
 
-/* Extract patches from an image patch grid. The stub returns a deterministic
- * vector of size n_patches * (patch_size^2 * channels) filled with a small
- * constant. `*out_patches` is heap-allocated and owned by the caller.
- * `*out_n_patches` is the number of patches. */
+/* Extract patches from an image patch grid into n_patches *
+ * (patch_size^2 * channels) floats; pixels outside the image are 0.
+ * `*out_patches` is heap-allocated and owned by the caller.
+ * `*out_n_patches` is the number of floats written. */
 OcError oc_vision_encoder_patch_embed(OcVisionEncoder *encoder,
                                      const OcImagePatch *image,
                                      float **out_patches,

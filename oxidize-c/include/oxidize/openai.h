@@ -1,7 +1,6 @@
 /*
  * openai.h — OpenAI-compatible HTTP route handlers.
  *
- * Implements the `server-openai-routes` feature on top of server-http-core.
  * Exposes the OpenAI-compatible endpoints:
  *   GET  /v1/models               → list loaded model(s)
  *   POST /v1/completions           → text completion
@@ -38,17 +37,15 @@ extern "C" {
 #endif
 
 /* Server-side state shared across requests. The model + tokenizer are
- * loaded once at startup; the session is created per-request (or pooled
- * by a later feature — for now each request gets a fresh session, which
- * is correct but not optimal for concurrent requests). */
+ * loaded once at startup; each request gets a fresh session. */
 typedef struct OcOpenaiState {
     OcLlamaModel *model;
     OcTokenizer *tokenizer;
     char         *model_id;     /* e.g. "qwen2.5-7b-instruct" (owned)    */
     bool          model_loaded;
     /* Optional middleware stack (auth, rate limit, metrics, audit, CORS).
-     * NULL disables all of it — the handler then behaves exactly as before.
-     * Not owned; the caller initializes and frees it. */
+     * NULL disables all of it. Not owned; the caller initializes and frees
+     * it. */
     OcMiddleware *mw;
     /* Applied autotune plan (has_plan=false until --auto copies one in). */
     bool           has_plan;
@@ -86,6 +83,9 @@ void oc_openai_handler(const OcHttpRequest *req,
                        size_t *out_body_len,
                        void *user_data);
 
+/* Configure a zeroed `srv` for oc_openai_handler before
+ * oc_http_server_start_configured: the streaming authorizer, CORS headers,
+ * and the OpenAI Realtime WebSocket endpoint at /v1/realtime. */
 void oc_openai_attach_http(OcHttpServer *srv, OcOpenaiState *st);
 
 bool oc_openai_stream_authorize(const OcHttpRequest *req, int *out_status,

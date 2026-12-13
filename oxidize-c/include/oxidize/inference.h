@@ -84,7 +84,7 @@ typedef struct {
     /* LongCat: identity experts occupying router slots
      * [num_experts, num_experts + zero_expert_count). They hold no weights
      * and contribute their weighted normalized input to the FFN output.
-     * Appended to preserve the layout of the pre-existing configuration fields. */
+     * Kept last so the layout of the fields above does not change. */
     uint32_t zero_expert_count;
 } OcInferenceConfig;
 

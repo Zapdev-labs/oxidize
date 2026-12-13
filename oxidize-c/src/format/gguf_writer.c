@@ -4,13 +4,14 @@
  * See gguf_writer.h for the public API and on-disk layout.
  *
  * All multi-byte integers are written in little-endian byte order, matching
- * the GGUF spec (and the host is assumed LE, consistent with the parser).
+ * the GGUF spec.
  *
  * Tensor data layout: all tensor info entries are written first (streamed
- * during add_tensor), then at finalize() the data section is aligned to a
- * 32-byte boundary and all buffered tensor data is written. Each tensor
- * info's offset field is patched at finalize time once the data section
- * start is known.
+ * during add_tensor), then at finalize() the data section is aligned to
+ * `general.alignment` (default 32) and all buffered tensor data is written,
+ * each tensor zero-padded to that alignment as ggml's gguf.cpp requires.
+ * Each tensor info's offset field is patched at finalize time once the data
+ * section start is known.
  */
 
 #define _POSIX_C_SOURCE 200809L
@@ -25,7 +26,8 @@
 
 /* ─── Constants ─────────────────────────────────────────────────────────── */
 
-#define GW_ALIGNMENT 32u
+#define GW_ALIGNMENT        32u
+#define GW_ALIGNMENT_KEY    "general.alignment"
 
 /* ─── Low-level LE write helpers ────────────────────────────────────────── */
 
@@ -148,6 +150,7 @@ OcError oc_gguf_writer_init(const char *path, const char *arch_name,
 
     w->pending = NULL;  /* lazy-allocated on first add_tensor */
     w->finalized = false;
+    w->alignment = GW_ALIGNMENT;
 
     /* Auto-add general.architecture metadata if arch_name is provided. */
     if (arch_name) {
@@ -169,6 +172,7 @@ OcError oc_gguf_writer_add_string(OcGgufWriter *w, const char *key,
     if (!w || !w->fp || w->finalized) return OC_ERR_INVALID_ARG;
     if (!key || !value) return OC_ERR_INVALID_ARG;
     if (w->tensor_count > 0) return OC_ERR_INVALID_ARG; /* metadata before tensors */
+    if (strcmp(key, GW_ALIGNMENT_KEY) == 0) return OC_ERR_INVALID_ARG;
 
     gw_string(w->fp, key);
     gw_u32(w->fp, (uint32_t)OC_GGUF_MT_STRING);
@@ -182,6 +186,12 @@ OcError oc_gguf_writer_add_uint32(OcGgufWriter *w, const char *key,
 {
     if (!w || !w->fp || w->finalized || !key) return OC_ERR_INVALID_ARG;
     if (w->tensor_count > 0) return OC_ERR_INVALID_ARG;
+    /* ggml accepts general.alignment only as a u32 power of two, and the
+     * data written at finalize() must follow it. */
+    if (strcmp(key, GW_ALIGNMENT_KEY) == 0) {
+        if (value == 0 || (value & (value - 1)) != 0) return OC_ERR_INVALID_ARG;
+        w->alignment = value;
+    }
 
     gw_string(w->fp, key);
     gw_u32(w->fp, (uint32_t)OC_GGUF_MT_UINT32);
@@ -195,6 +205,7 @@ OcError oc_gguf_writer_add_uint64(OcGgufWriter *w, const char *key,
 {
     if (!w || !w->fp || w->finalized || !key) return OC_ERR_INVALID_ARG;
     if (w->tensor_count > 0) return OC_ERR_INVALID_ARG;
+    if (strcmp(key, GW_ALIGNMENT_KEY) == 0) return OC_ERR_INVALID_ARG;
 
     gw_string(w->fp, key);
     gw_u32(w->fp, (uint32_t)OC_GGUF_MT_UINT64);
@@ -208,6 +219,7 @@ OcError oc_gguf_writer_add_float32(OcGgufWriter *w, const char *key,
 {
     if (!w || !w->fp || w->finalized || !key) return OC_ERR_INVALID_ARG;
     if (w->tensor_count > 0) return OC_ERR_INVALID_ARG;
+    if (strcmp(key, GW_ALIGNMENT_KEY) == 0) return OC_ERR_INVALID_ARG;
 
     gw_string(w->fp, key);
     gw_u32(w->fp, (uint32_t)OC_GGUF_MT_FLOAT32);
@@ -222,6 +234,7 @@ OcError oc_gguf_writer_add_array_string(OcGgufWriter *w, const char *key,
     if (!w || !w->fp || w->finalized || !key) return OC_ERR_INVALID_ARG;
     if (w->tensor_count > 0) return OC_ERR_INVALID_ARG;
     if (count > 0 && !values) return OC_ERR_INVALID_ARG;
+    if (strcmp(key, GW_ALIGNMENT_KEY) == 0) return OC_ERR_INVALID_ARG;
 
     gw_string(w->fp, key);
     gw_u32(w->fp, (uint32_t)OC_GGUF_MT_ARRAY);   /* ARRAY type */
@@ -297,8 +310,8 @@ OcError oc_gguf_writer_finalize(OcGgufWriter *w)
     GwPendingList *pl = (GwPendingList *)w->pending;
 
     /* The data section starts at the current file position (after all tensor
-     * infos). Align to 32-byte boundary. */
-    gw_pad(w->fp, GW_ALIGNMENT);
+     * infos), aligned to general.alignment. */
+    gw_pad(w->fp, w->alignment);
     uint64_t data_section_start = (uint64_t)ftell(w->fp);
 
     /* Patch each tensor info's offset field and write the tensor data. */
@@ -315,7 +328,9 @@ OcError oc_gguf_writer_finalize(OcGgufWriter *w)
             if (pl->items[i].data_size > 0) {
                 fwrite(pl->items[i].data, 1, (size_t)pl->items[i].data_size, w->fp);
             }
+            gw_pad(w->fp, w->alignment);
             running_offset += pl->items[i].data_size;
+            running_offset = (running_offset + w->alignment - 1) & ~(uint64_t)(w->alignment - 1);
         }
     }
 

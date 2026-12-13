@@ -99,7 +99,6 @@ OcError oc_ft_remove_node(OcFtManager *mgr, uint64_t node_id)
     int32_t idx = ft_find(mgr, node_id);
     if (idx < 0) return OC_ERR_MODEL;
 
-    /* Shift remaining nodes down. */
     for (uint32_t i = (uint32_t)idx; i + 1 < mgr->n_nodes; i++) {
         mgr->nodes[i] = mgr->nodes[i + 1];
     }

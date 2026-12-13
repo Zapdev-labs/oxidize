@@ -121,8 +121,8 @@ typedef struct OcMoeStats {
 /* ─── API ──────────────────────────────────────────────────────────────── */
 
 /* Initialize a router with the given config. Allocates gate_weights and
- * expert weight buffers. `config.gate_weights` etc. must be set by the
- * caller via oc_moe_router_set_gate / oc_moe_router_set_expert after init.
+ * expert weight buffers. The caller sets the weights with
+ * oc_moe_router_set_gate / oc_moe_router_set_experts after init.
  * Returns OC_ERR_INVALID_ARG if `r` is NULL or config is invalid.
  * Returns OC_ERR_OOM on allocation failure. */
 OcError oc_moe_router_init(OcMoeRouter *r, const OcMoeConfig *config);

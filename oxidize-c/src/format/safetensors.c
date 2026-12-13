@@ -285,8 +285,6 @@ static OcError parse_header(const char *json, size_t json_len,
     const char *s = json;
     const char *end = json + json_len;
     OcStJsonState st = OC_STJ_TOP;
-    /* Track whether the descriptor object is open so top-level commas
-     * separate tensors. */
     while (s < end) {
         char c = *s;
         if (isspace((unsigned char)c)) { s++; continue; }

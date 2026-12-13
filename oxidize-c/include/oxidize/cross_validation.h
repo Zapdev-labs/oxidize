@@ -48,10 +48,11 @@ typedef struct {
  *
  * Returns:
  *   OC_OK             — comparison performed (regardless of pass/fail)
- *   OC_ERR_INVALID_ARG — `actual`/`expected`/`out` NULL, OR `len>0` with NULL
- *                       buffer, OR `suite` out of range
+ *   OC_ERR_INVALID_ARG — `out` NULL, OR `len>0` with a NULL `expected` or
+ *                       `actual`, OR `suite` out of range
  *
- * For `len==0` with non-NULL buffers, returns OC_OK with max_abs_diff=0.0f.
+ * For `len==0`, returns OC_OK with max_abs_diff=0.0f; `expected` and `actual`
+ * may then be NULL.
  */
 OcError oc_cross_validation_compare(OcValidationSuite suite,
                                     const float *expected,

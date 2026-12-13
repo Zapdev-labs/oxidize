@@ -349,7 +349,6 @@ static int hf_add(size_t *acc, size_t v)
 
 static void hf_free(E4HfModel *m)
 {
-    if (!m) return;
     oc_safetensors_close(&m->st);
     free(m->arena);
     free(m->x_bf);

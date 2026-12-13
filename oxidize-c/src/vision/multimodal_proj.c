@@ -51,7 +51,6 @@ OcMultimodalProjection *oc_mm_proj_init(const OcMultimodalProjectionConfig *conf
     if (!proj) return NULL;
 
     proj->config = *config;
-    if (proj->config.n_layers == 0) proj->config.n_layers = 2;
     if (proj->config.hidden_dim == 0) proj->config.hidden_dim = config->input_dim;
 
     uint32_t n = proj->config.n_layers;
@@ -75,12 +74,8 @@ OcMultimodalProjection *oc_mm_proj_init(const OcMultimodalProjectionConfig *conf
      */
     for (uint32_t l = 0; l < n; l++) {
         proj->in_dims[l] = (l == 0) ? config->input_dim : proj->out_dims[l - 1];
-        if (n == 1) {
-            proj->out_dims[l] = config->output_dim;
-        } else {
-            proj->out_dims[l] = (l == n - 1) ? config->output_dim
-                                              : proj->config.hidden_dim;
-        }
+        proj->out_dims[l] = (l == n - 1) ? config->output_dim
+                                          : proj->config.hidden_dim;
     }
 
     proj->initialized = true;
@@ -242,7 +237,7 @@ float *oc_mm_proj_forward(OcMultimodalProjection *proj,
         owns_current = true;
     }
 
-    /* If we never allocated (shouldn't happen with n_layers >= 1), return NULL. */
+    /* No layer ran (n_weights == 0), so there is no output buffer. */
     if (!owns_current) return NULL;
 
     return (float *)current;

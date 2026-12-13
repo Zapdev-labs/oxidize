@@ -499,16 +499,6 @@ static KVRQ_TGT __m256 rq_lut(__m256i idx, __m256 c_lo, __m256 c_hi,
                             _mm256_castsi256_ps(_mm256_slli_epi32(idx, 28)));
 }
 
-__attribute__((unused))
-static KVRQ_TGT float hsum8(__m256 v)
-{
-    __m128 s = _mm_add_ps(_mm256_castps256_ps128(v),
-                          _mm256_extractf128_ps(v, 1));
-    s = _mm_add_ps(s, _mm_movehl_ps(s, s));
-    s = _mm_add_ss(s, _mm_movehdup_ps(s));
-    return _mm_cvtss_f32(s);
-}
-
 /* Horizontal sums of four vectors -> one __m128 {sum a, sum b, sum c, sum d}. */
 static KVRQ_TGT __m128 hsum4x8(__m256 a, __m256 b, __m256 c, __m256 d)
 {
@@ -1300,7 +1290,7 @@ OcError oc_kvrq_cache_init(OcKvRqCache *c, size_t n_layers, size_t n_kv,
     }
     if (p->window > 0 && getenv("OC_KVRQ_NO_CENTER") == NULL) {
         c->page = p->window;
-        if (c->page == 0 || n_ctx > SIZE_MAX - (c->page - 1)) {
+        if (n_ctx > SIZE_MAX - (c->page - 1)) {
             oc_kvrq_cache_free(c);
             return OC_ERR_INVALID_ARG;
         }

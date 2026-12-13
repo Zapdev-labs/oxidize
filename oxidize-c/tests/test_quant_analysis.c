@@ -55,6 +55,18 @@ Test(qa, recommend_null)
     cr_assert_neq(oc_quant_recommend(0, 0, OC_QUANT_GOAL_SPEED, NULL), OC_OK);
 }
 
+Test(qa, relative_error_is_mean_error_over_mean_magnitude)
+{
+    const float orig[2] = { 1.5f, 3.0f };
+    /* F16 little-endian 1.0 (0x3C00) and 2.0 (0x4000). */
+    const uint8_t quant[4] = { 0x00, 0x3C, 0x00, 0x40 };
+    OcQuantMetrics m;
+    cr_assert_eq(oc_quant_analyze(orig, quant, OC_QUANT_F16, 2, &m), OC_OK);
+    /* mean |err| = (0.5 + 1.0) / 2 = 0.75; mean |orig| = (1.5 + 3.0) / 2 = 2.25 */
+    cr_assert_float_eq(m.mean_abs_error, 0.75, 1e-12);
+    cr_assert_float_eq(m.relative_error, 0.75 / 2.25, 1e-12);
+}
+
 Test(qa, metrics_format_json)
 {
     OcQuantMetrics m = {0};

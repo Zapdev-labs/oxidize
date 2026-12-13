@@ -601,3 +601,105 @@ Test(gguf_writer, zero_byte_tensor_data)
     oc_gguf_free(&f);
     unlink(path);
 }
+
+/* ─── Tensor data alignment (ggml gguf.cpp rules) ───────────────────────── */
+
+/* ggml requires every tensor offset to equal the sum of the preceding
+ * tensors' byte sizes, each padded up to the file's alignment. */
+static uint64_t ggml_pad(uint64_t n, uint64_t align)
+{
+    return (n + align - 1) / align * align;
+}
+
+static uint8_t *read_whole_file(const char *path, size_t *len)
+{
+    FILE *fp = fopen(path, "rb");
+    cr_assert_not_null(fp);
+    cr_assert_eq(fseek(fp, 0, SEEK_END), 0);
+    long sz = ftell(fp);
+    cr_assert_geq(sz, 0);
+    cr_assert_eq(fseek(fp, 0, SEEK_SET), 0);
+    uint8_t *buf = malloc((size_t)sz);
+    cr_assert_not_null(buf);
+    cr_assert_eq(fread(buf, 1, (size_t)sz, fp), (size_t)sz);
+    fclose(fp);
+    *len = (size_t)sz;
+    return buf;
+}
+
+/* Writes three F32 tensors whose byte sizes (12, 20, 4) are not multiples of
+ * the alignment, parses the file back, and checks every offset. */
+static void check_aligned_round_trip(const char *path, uint32_t alignment,
+                                     bool write_alignment_key)
+{
+    float a[3] = { 1, 2, 3 };
+    float b[5] = { 4, 5, 6, 7, 8 };
+    float c[1] = { 9 };
+    const char *names[3] = { "a", "b", "c" };
+    const float *datas[3] = { a, b, c };
+    const uint64_t sizes[3] = { sizeof(a), sizeof(b), sizeof(c) };
+
+    OcGgufWriter w;
+    cr_assert_eq(oc_gguf_writer_init(path, "llama", &w), OC_OK);
+    if (write_alignment_key)
+        cr_assert_eq(oc_gguf_writer_add_uint32(&w, "general.alignment", alignment), OC_OK);
+    for (int i = 0; i < 3; i++) {
+        uint64_t dims[1] = { sizes[i] / sizeof(float) };
+        cr_assert_eq(oc_gguf_writer_add_tensor(&w, names[i], 1, dims, 0,
+                                               datas[i], sizes[i]), OC_OK);
+    }
+    cr_assert_eq(oc_gguf_writer_finalize(&w), OC_OK);
+    oc_gguf_writer_free(&w);
+
+    OcGgufFile f;
+    cr_assert_eq(oc_gguf_open(path, &f), OC_OK);
+    cr_assert_eq(f.alignment, alignment);
+    cr_assert_eq(f.data_section_start % alignment, 0);
+    size_t len = 0;
+    uint8_t *bytes = read_whole_file(path, &len);
+    uint64_t expected = 0;
+    for (int i = 0; i < 3; i++) {
+        const OcGgufTensorInfo *t = oc_gguf_tensor_get(&f, names[i]);
+        cr_assert_not_null(t);
+        cr_assert_eq(t->relative_offset, expected,
+                     "tensor %s offset %llu, ggml expects %llu", names[i],
+                     (unsigned long long)t->relative_offset,
+                     (unsigned long long)expected);
+        cr_assert_eq(t->absolute_offset % alignment, 0,
+                     "tensor %s absolute offset %llu not %u-aligned", names[i],
+                     (unsigned long long)t->absolute_offset, alignment);
+        cr_assert_leq(t->absolute_offset + sizes[i], len);
+        cr_assert_eq(memcmp(bytes + t->absolute_offset, datas[i], (size_t)sizes[i]), 0,
+                     "tensor %s data mismatch", names[i]);
+        expected += ggml_pad(sizes[i], alignment);
+    }
+    cr_assert_eq(len, f.data_section_start + expected,
+                 "data section must end padded to the alignment");
+    free(bytes);
+    oc_gguf_free(&f);
+    unlink(path);
+}
+
+Test(gguf_writer, tensor_offsets_follow_default_alignment)
+{
+    check_aligned_round_trip(make_temp_path("align32.gguf"), 32, false);
+}
+
+Test(gguf_writer, tensor_offsets_follow_general_alignment)
+{
+    check_aligned_round_trip(make_temp_path("align64.gguf"), 64, true);
+}
+
+Test(gguf_writer, general_alignment_must_be_u32_power_of_two)
+{
+    const char *path = make_temp_path("align_bad.gguf");
+    OcGgufWriter w;
+    cr_assert_eq(oc_gguf_writer_init(path, "llama", &w), OC_OK);
+    cr_assert_eq(oc_gguf_writer_add_uint32(&w, "general.alignment", 48), OC_ERR_INVALID_ARG);
+    cr_assert_eq(oc_gguf_writer_add_uint32(&w, "general.alignment", 0), OC_ERR_INVALID_ARG);
+    cr_assert_eq(oc_gguf_writer_add_uint64(&w, "general.alignment", 64), OC_ERR_INVALID_ARG);
+    cr_assert_eq(oc_gguf_writer_add_string(&w, "general.alignment", "64"), OC_ERR_INVALID_ARG);
+    cr_assert_eq(w.metadata_count, 1, "rejected keys must not be written");
+    oc_gguf_writer_free(&w);
+    unlink(path);
+}

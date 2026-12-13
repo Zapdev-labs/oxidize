@@ -2,9 +2,8 @@
  * helix_cache.c — polar 4-bit keys + Hadamard 3-bit values.
  *
  * RoPE relative term is freq * (query_pos - key_pos) so the rotated
- * pre-RoPE dot matches R_qpos q · R_kpos k. The C++ PR used the opposite
- * sign, which is invisible when phases are zero (cos is even) and wrong
- * otherwise.
+ * pre-RoPE dot matches R_qpos q · R_kpos k. The opposite sign is invisible
+ * when phases are zero (cos is even) and wrong otherwise.
  */
 #include "oxidize/helix_cache.h"
 
@@ -152,7 +151,6 @@ static int clampi(int v, int lo, int hi)
 
 static void cold_key_free(OcHelixColdKey *k)
 {
-    if (!k) return;
     free(k->mu_phi);
     free(k->log_rho_min);
     free(k->log_rho_step);
@@ -164,7 +162,6 @@ static void cold_key_free(OcHelixColdKey *k)
 
 static void cold_value_free(OcHelixColdValue *v)
 {
-    if (!v) return;
     free(v->scales);
     free(v->codes);
     memset(v, 0, sizeof(*v));
@@ -172,7 +169,6 @@ static void cold_value_free(OcHelixColdValue *v)
 
 static void page_reset(OcHelixPage *p)
 {
-    if (!p) return;
     free(p->positions);
     cold_key_free(&p->cold_key);
     cold_value_free(&p->cold_value);
@@ -223,7 +219,6 @@ static OcError install_page(OcHelixCache *cache, OcHelixPage *built)
 {
     OcHelixPage *existing;
     OcError e;
-    if (!cache || !built) return OC_ERR_INVALID_ARG;
     existing = find_page(cache, built->key.layer, built->key.head,
                          built->key.page);
     if (existing) {
@@ -244,7 +239,6 @@ static OcError decode_cold_page(const OcHelixCache *cache, const OcHelixPage *pa
                                 float *keys, float *values)
 {
     size_t d, pairs, groups, t, p, g, i;
-    if (!cache || !page || !keys || !values) return OC_ERR_INVALID_ARG;
     if (page->tier != OC_HELIX_PAGE_COLD) return OC_ERR_INVALID_ARG;
     d = cache->config.head_dim;
     pairs = d / 2;
@@ -296,7 +290,6 @@ static OcError thaw_page_for_append(OcHelixCache *cache, OcHelixPage *page)
     OcHelixPageKey key;
     size_t d, n;
     OcError e;
-    if (!cache || !page) return OC_ERR_INVALID_ARG;
     if (page->tier != OC_HELIX_PAGE_COLD) return OC_OK;
     d = cache->config.head_dim;
     n = page->n_tokens;
@@ -361,8 +354,7 @@ OcError oc_helix_cache_init(OcHelixCache *cache, const OcHelixCacheConfig *cfg)
 {
     if (!cache || !cfg) return OC_ERR_INVALID_ARG;
     if (cfg->page_size == 0) return OC_ERR_INVALID_ARG;
-    if (cfg->head_dim == 0 || (cfg->head_dim % 2) != 0 ||
-        (cfg->head_dim % 8) != 0)
+    if (cfg->head_dim == 0 || (cfg->head_dim % 8) != 0)
         return OC_ERR_INVALID_ARG;
     if (cfg->key_radius_bits != 4 || cfg->key_phase_bits != 4 ||
         cfg->value_bits != 3)
@@ -859,7 +851,7 @@ OcError oc_helix_cache_logits(const OcHelixCache *cache,
         const int cold = page->tier == OC_HELIX_PAGE_COLD;
         if (page->key.layer != layer || page->key.head != kv_head) continue;
         if (page->n_tokens == 0) continue;
-        /* P1: relative RoPE is query_pos - key_pos, not the reverse. */
+        /* Relative RoPE is query_pos - key_pos, not the reverse. */
         seed_query(page, query_pre_rope, pairs, freq,
                    (float)query_position - (float)page->positions[0], cold,
                    qx, qy);

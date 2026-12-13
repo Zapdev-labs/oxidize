@@ -76,7 +76,8 @@ OcError oc_ft_config_init(OcFtConfig *cfg);
 OcError oc_ft_init(const OcFtConfig *config, uint64_t self_id,
                    OcFtManager **out);
 
-/* Free all owned storage and reset state. Safe on NULL / already-freed. */
+/* Free all owned storage and the object itself. Safe on NULL; the pointer
+ * is invalid afterwards, so do not free it twice. */
 void oc_ft_free(OcFtManager *mgr);
 
 /* ─── Node management ──────────────────────────────────────────────── */

@@ -11,8 +11,8 @@
  *     max_seq_len, dtype).
  *   - OcKvCache: per-layer K/V buffers + current token count + capacity.
  *
- * Currently dtype is stored but only f32 storage is materialized; f16 is
- * reserved for future use and validated but treated as f32 in allocation.
+ * dtype is stored and validated, but storage is always f32: an f16 cache
+ * is allocated as f32.
  */
 #ifndef OXIDIZE_KV_CACHE_H
 #define OXIDIZE_KV_CACHE_H
@@ -52,7 +52,8 @@ typedef struct OcKvCache {
     OcKvCacheConfig config;
     float    *k_data;     /* [n_layers * max_seq_len * n_heads * head_dim] */
     float    *v_data;     /* [n_layers * max_seq_len * n_heads * head_dim] */
-    uint32_t  n_tokens;   /* current token count                          */
+    uint32_t *layer_tokens; /* [n_layers] rows appended to each layer     */
+    uint32_t  n_tokens;   /* most rows appended to any layer              */
     uint32_t  capacity;   /* max_seq_len                                  */
 } OcKvCache;
 
@@ -63,9 +64,10 @@ void oc_kv_cache_config_init(OcKvCacheConfig *cfg);
  * for bad arguments, OC_ERR_OOM on allocation failure. */
 OcError oc_kv_cache_init(OcKvCache *cache, const OcKvCacheConfig *cfg);
 
-/* Append n KV pairs for a given layer. k and v must each have
- * n * n_heads * head_dim floats. Returns OC_ERR_INVALID_ARG for bad
- * arguments or if the append would exceed capacity. */
+/* Append n KV pairs to a layer, after the rows already appended to that
+ * layer. Layers fill independently, so any layer order works. k and v must
+ * each have n * n_heads * head_dim floats. Returns OC_ERR_INVALID_ARG for
+ * bad arguments or if the layer would exceed capacity. */
 OcError oc_kv_cache_append(OcKvCache *cache, uint32_t layer,
                             const float *k, const float *v, uint32_t n);
 
@@ -78,8 +80,8 @@ OcError oc_kv_cache_get(const OcKvCache *cache, uint32_t layer,
 /* Reset the cache to zero tokens (does not free memory). */
 void oc_kv_cache_clear(OcKvCache *cache);
 
-/* Truncate the cache to exactly n tokens. If n >= current count this is a
- * no-op. Returns OC_ERR_INVALID_ARG for bad args or n > capacity. */
+/* Truncate every layer to at most n tokens. If n >= current count this is
+ * a no-op. Returns OC_ERR_INVALID_ARG for bad args or n > capacity. */
 OcError oc_kv_cache_truncate(OcKvCache *cache, uint32_t n);
 
 /* Current token count. Returns 0 on NULL. */

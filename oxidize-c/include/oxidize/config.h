@@ -1,5 +1,5 @@
 /*
- * config.h — Model configuration extracted from GGUF metadata or config.json.
+ * config.h — Model configuration extracted from GGUF metadata.
  *
  * Port of oxidize-core/src/model/inference.rs::ModelConfig to C11. Provides a
  * single normalized `OcModelConfig` struct populated from architecture-

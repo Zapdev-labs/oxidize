@@ -64,8 +64,8 @@ bool oc_cuda_swiglu(float *d_gate, const float *d_up, size_t n);
 
 /* ─── Attention online softmax ───────────────────────────────────────────
  *
- * Flash-attention-style online softmax for a single query head against
- * a key/value cache. Computes softmax(QK^T / sqrt(d)) * V.
+ * Two-pass softmax attention for a single query head against a key/value
+ * cache. Computes softmax(QK^T / sqrt(d)) * V.
  *
  * Parameters:
  *   d_q        — query [head_dim]
@@ -128,9 +128,8 @@ bool oc_cuda_embedding_lookup(
 
 /* ─── Argmax (greedy sampling) ────────────────────────────────────────────
  *
- * Finds the index of the maximum logit. Uses a single-block reduction
- * (suitable for vocab sizes up to ~32k; for larger vocabs, multiple
- * blocks + a second-pass reduction would be needed).
+ * Finds the index of the maximum logit. Uses a single-block reduction:
+ * one block strides over the whole vocab, so large vocabs run on one SM.
  *
  * Parameters:
  *   d_logits   — F32 logits [vocab_size]

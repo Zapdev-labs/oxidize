@@ -194,7 +194,7 @@ __global__ void k_add_bias(float *out, const float *bias, size_t n)
 
 /* Matvec: out[row] = sum(W[row, col] * x[col]). One warp per row, 8 rows per
  * block. Ampere issues float4 loads when cols is a multiple of 4 (Qwen3.5-27B
- * n_embd=5120). Warp shuffles replace the old shared-memory tree. */
+ * n_embd=5120). */
 #define OC_CUDA_MV_WARPS 8u
 
 __global__ void k_matvec_f32(const float *W, size_t rows, size_t cols,
@@ -337,13 +337,10 @@ __global__ void k_geglu(float *gate, const float *up, size_t n)
 
 /* Attention for every head of a layer, one block per head.
  *
- * Replaces an earlier formulation that launched one <<<1, block>>> kernel per
- * head — 336 single-block launches per token for a 28-layer/12-head model, each
- * occupying a single SM — and in which every thread redundantly recomputed the
- * full q·k scan over all past positions, twice, with a barrier inside the loop.
- * Decode cost therefore grew steeply with context. Here the work is properly
- * parallel: scores across positions, the softmax reductions across threads, and
- * the V accumulation across head_dim.
+ * One launch covers every head (a <<<1, block>>> launch per head would occupy
+ * a single SM each). Within a head the work is parallel: scores across
+ * positions, the softmax reductions across threads, and the V accumulation
+ * across head_dim.
  *
  * `scores` is per-head scratch with stride `score_stride` (>= n_ctx).
  * Shared memory: (head_dim + blockDim.x) floats.
@@ -778,9 +775,8 @@ static OcError cuda_matvec_expert(const OcCudaWeight *w, const float *d_x,
                                   uint32_t block)
 {
     if (!w->packed) {
-        /* f32 fallback: slice the stacked buffer directly. Only reachable for
-         * shapes/types without a device kernel, which for MoE means a very
-         * large f32 upload — correct, but the packed path is the real one. */
+        /* No f32 expert path: only shapes/types without a device kernel land
+         * here, and for a MoE stack that is a very large f32 upload. */
         (void)block;
         return OC_ERR_BACKEND;
     }

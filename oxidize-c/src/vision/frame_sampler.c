@@ -41,7 +41,7 @@ OcError oc_fs_sample_uniform(uint32_t n_total, uint32_t n_sample, OcFsResult *ou
 
     for (uint32_t i = 0; i < actual; i++) {
         out->indices[i] = (uint32_t)((uint64_t)i * n_total / actual);
-        out->timestamps_ms[i] = (uint64_t)out->indices[i] * 1000 / (n_total > 0 ? n_total : 1);
+        out->timestamps_ms[i] = (uint64_t)out->indices[i] * 1000 / n_total;
     }
     out->n_indices = actual;
     return OC_OK;
@@ -148,9 +148,9 @@ OcError oc_fs_sample(const OcFsConfig *cfg, uint64_t video_duration_ms,
     case OC_FS_STRATEGY_RANDOM:
         return oc_fs_sample_random(total_frames, cfg->n_frames, cfg->seed, out);
     case OC_FS_STRATEGY_KEYFRAME: {
-        /* Keyframe sampling: sample at 2x rate, then select the n_frames
-         * frames that are most evenly spaced (maximizing coverage). This
-         * approximates scene-change detection by ensuring temporal spread. */
+        /* Keyframe sampling: the first and last frames plus evenly spaced
+         * interior frames. This approximates scene-change detection by
+         * ensuring temporal spread. */
         uint32_t actual = cfg->n_frames < total_frames ? cfg->n_frames : total_frames;
         if (actual == 0) return OC_ERR_INVALID_ARG;
 
@@ -177,7 +177,6 @@ OcError oc_fs_sample(const OcFsConfig *cfg, uint64_t video_duration_ms,
             out->indices[actual - 1] = total_frames - 1;
             out->timestamps_ms[actual - 1] = (uint64_t)(total_frames - 1) * 1000;
             for (uint32_t i = 1; i < actual - 1; i++) {
-                /* Evenly spaced interior frames. */
                 float frac = (float)i / (float)(actual - 1);
                 uint32_t idx = (uint32_t)(frac * (total_frames - 1));
                 out->indices[i] = idx;

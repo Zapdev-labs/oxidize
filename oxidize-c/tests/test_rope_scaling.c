@@ -83,10 +83,25 @@ Test(rope, yarn_correction_range)
     OcRopeScalingConfig cfg;
     oc_rope_config_init(&cfg);
     cfg.type = OC_ROPE_YARN;
-    int lo, hi;
-    oc_rope_yarn_find_correction_range(&lo, &hi, &cfg);
-    cr_assert(lo >= 0);
-    cr_assert(hi >= lo);
+    /* Defaults: original ctx 4096, beta 32/1. With dim 128, base 1e4:
+     *   lo = floor(128 * ln(4096/(32*2pi)) / (2*ln(1e4))) = floor(20.944) = 20
+     *   hi = ceil (128 * ln(4096/( 1*2pi)) / (2*ln(1e4))) = ceil (45.027) = 46 */
+    int lo = -1, hi = -1;
+    oc_rope_yarn_find_correction_range(&lo, &hi, 128, 10000.0f, &cfg);
+    cr_assert_eq(lo, 20, "lo=%d", lo);
+    cr_assert_eq(hi, 46, "hi=%d", hi);
+}
+
+Test(rope, yarn_correction_range_clamps_to_dim)
+{
+    /* dim 8, base 10: corr(beta_slow) = 11.257 -> ceil 12, clamped to 7;
+     * corr(beta_fast) = 5.236 -> floor 5. */
+    OcRopeScalingConfig cfg;
+    oc_rope_config_init(&cfg);
+    int lo = -1, hi = -1;
+    oc_rope_yarn_find_correction_range(&lo, &hi, 8, 10.0f, &cfg);
+    cr_assert_eq(lo, 5, "lo=%d", lo);
+    cr_assert_eq(hi, 7, "hi=%d", hi);
 }
 
 Test(rope, apply_none)
@@ -392,4 +407,13 @@ Test(rope_scaling, yarn_correction_range_longcat)
 
     cr_assert_float_eq(lo, 8.0f, 1e-6f, "corr_lo expected 8, got %.4f", lo);
     cr_assert_float_eq(hi, 17.0f, 1e-6f, "corr_hi expected 17, got %.4f", hi);
+
+    OcRopeScalingConfig cfg;
+    oc_rope_config_init(&cfg);
+    cfg.type = OC_ROPE_YARN;
+    cfg.original_max_pos = 8192;
+    int api_lo = -1, api_hi = -1;
+    oc_rope_yarn_find_correction_range(&api_lo, &api_hi, 64, 1.0e6f, &cfg);
+    cr_assert_eq(api_lo, (int)lo, "api lo=%d, expected %d", api_lo, (int)lo);
+    cr_assert_eq(api_hi, (int)hi, "api hi=%d, expected %d", api_hi, (int)hi);
 }

@@ -38,9 +38,7 @@ typedef struct OcLoaderResult {
 } OcLoaderResult;
 
 /* Initialize loader state. Idempotent — safe to call before each load.
- * Returns OC_ERR_INVALID_ARG if `state` is NULL. In the current
- * dependency-free port, loader state is process-wide and this function
- * is a no-op placeholder for future registry initialization. */
+ * Loader state is process-wide, so this is a no-op that returns OC_OK. */
 OcError oc_loader_init(void);
 
 /* Load a model from `path`, detecting the architecture automatically.

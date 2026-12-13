@@ -29,8 +29,9 @@ extern "C" {
 typedef struct OcBenchmarkConfig {
     uint32_t n_warmup;          /* warmup tokens (not measured)            */
     uint32_t n_tokens;          /* measured tokens                          */
-    uint32_t batch_size;        /* must be 0 or 1; batched prefill is not
-                                   implemented and >1 is rejected            */
+    uint32_t batch_size;        /* 0 or 1: one prefill run. N > 1 runs the
+                                   prefill N times back to back (no true
+                                   batching) and reports the mean run time   */
     uint32_t n_repeats;         /* repeat the whole benchmark N times        */
     bool     verbose;           /* print progress to stderr                  */
     bool     track_memory;      /* measure RSS before/after                   */

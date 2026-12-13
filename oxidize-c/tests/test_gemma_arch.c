@@ -160,3 +160,155 @@ Test(gemma, mqa_single_kv_head)
     cr_assert_eq(cfg.n_kv_heads, 1);
     cr_assert(cfg.n_kv_heads < cfg.n_heads);
 }
+
+/* ─── Decode KV cache ─────────────────────────────────────────────────── */
+
+#define KV_HIDDEN 4
+#define KV_HEADS 2
+#define KV_KV_HEADS 1
+#define KV_HD 2
+#define KV_FF 4
+#define KV_VOCAB 5
+
+typedef struct {
+    float attn_norm[KV_HIDDEN], ffn_norm[KV_HIDDEN];
+    float wq[KV_HEADS * KV_HD * KV_HIDDEN];
+    float wk[KV_KV_HEADS * KV_HD * KV_HIDDEN];
+    float wv[KV_KV_HEADS * KV_HD * KV_HIDDEN];
+    float wo[KV_HIDDEN * KV_HEADS * KV_HD];
+    float w_gate[KV_FF * KV_HIDDEN], w_up[KV_FF * KV_HIDDEN];
+    float w_down[KV_HIDDEN * KV_FF];
+} GemmaKvLayer;
+
+static void kv_fill(float *p, size_t n, uint32_t *seed, float offset)
+{
+    for (size_t i = 0; i < n; i++) {
+        *seed = *seed * 1664525u + 1013904223u;
+        p[i] = offset + (float)(*seed >> 8) / 16777216.0f - 0.5f;
+    }
+}
+
+static void gemma_kv_layer_init(GemmaKvLayer *w)
+{
+    uint32_t seed = 11;
+    kv_fill(w->attn_norm, KV_HIDDEN, &seed, 1.0f);
+    kv_fill(w->ffn_norm, KV_HIDDEN, &seed, 1.0f);
+    kv_fill(w->wq, sizeof(w->wq) / sizeof(float), &seed, 0.0f);
+    kv_fill(w->wk, sizeof(w->wk) / sizeof(float), &seed, 0.0f);
+    kv_fill(w->wv, sizeof(w->wv) / sizeof(float), &seed, 0.0f);
+    kv_fill(w->wo, sizeof(w->wo) / sizeof(float), &seed, 0.0f);
+    kv_fill(w->w_gate, sizeof(w->w_gate) / sizeof(float), &seed, 0.0f);
+    kv_fill(w->w_up, sizeof(w->w_up) / sizeof(float), &seed, 0.0f);
+    kv_fill(w->w_down, sizeof(w->w_down) / sizeof(float), &seed, 0.0f);
+}
+
+/* `n_layers` layers; only the last one carries weights. A layer with no
+ * weights adds nothing to the residual stream, so every such model must
+ * produce the same logits as the 1-layer one. */
+static void gemma_kv_model_init(OcGemmaModel *m, uint32_t n_layers,
+                                GemmaKvLayer *w)
+{
+    OcGemmaConfig cfg;
+    oc_gemma_config_init(&cfg);
+    cfg.n_layers = n_layers;
+    cfg.n_heads = KV_HEADS;
+    cfg.n_kv_heads = KV_KV_HEADS;
+    cfg.head_dim = KV_HD;
+    cfg.hidden_dim = KV_HIDDEN;
+    cfg.intermediate_dim = KV_FF;
+    cfg.vocab_size = KV_VOCAB;
+    cfg.embedding_scale = 1.0f;
+    cr_assert_eq(oc_gemma_model_init(m, &cfg), OC_OK);
+    uint32_t seed = 3;
+    kv_fill(m->tok_emb, KV_VOCAB * KV_HIDDEN, &seed, 0.0f);
+    kv_fill(m->output, KV_VOCAB * KV_HIDDEN, &seed, 0.0f);
+    for (size_t i = 0; i < KV_HIDDEN; i++) m->output_norm[i] = 1.0f;
+    OcGemmaLayer *L = &m->layers[n_layers - 1];
+    L->attention_norm = w->attn_norm;
+    L->ffn_norm = w->ffn_norm;
+    L->wq = w->wq;
+    L->wk = w->wk;
+    L->wv = w->wv;
+    L->wo = w->wo;
+    L->w_gate = w->w_gate;
+    L->w_up = w->w_up;
+    L->w_down = w->w_down;
+}
+
+Test(gemma, kv_cache_advances_once_per_token)
+{
+    GemmaKvLayer w;
+    gemma_kv_layer_init(&w);
+    OcGemmaModel one, two;
+    gemma_kv_model_init(&one, 1, &w);
+    gemma_kv_model_init(&two, 2, &w);
+    const uint32_t toks[3] = { 1, 4, 2 };
+    for (size_t t = 0; t < 3; t++) {
+        float a[KV_VOCAB], b[KV_VOCAB];
+        cr_assert_eq(oc_gemma_forward(&one, toks[t], a), OC_OK);
+        cr_assert_eq(oc_gemma_forward(&two, toks[t], b), OC_OK);
+        for (size_t i = 0; i < KV_VOCAB; i++)
+            cr_assert_float_eq(b[i], a[i], 1e-5f,
+                               "token %zu logit %zu: 2-layer %f vs 1-layer %f",
+                               t, i, b[i], a[i]);
+    }
+    oc_gemma_free(&one);
+    oc_gemma_free(&two);
+}
+
+Test(gemma, kv_cache_is_per_model)
+{
+    GemmaKvLayer w;
+    gemma_kv_layer_init(&w);
+    OcGemmaModel a, b;
+    gemma_kv_model_init(&a, 1, &w);
+    gemma_kv_model_init(&b, 1, &w);
+    float la[2][KV_VOCAB], lb[KV_VOCAB];
+    cr_assert_eq(oc_gemma_forward(&a, 1, la[0]), OC_OK);
+    cr_assert_eq(oc_gemma_forward(&a, 4, la[1]), OC_OK);
+    /* A fresh model starts at position 0 whatever another model decoded. */
+    cr_assert_eq(oc_gemma_forward(&b, 1, lb), OC_OK);
+    for (size_t i = 0; i < KV_VOCAB; i++)
+        cr_assert_float_eq(lb[i], la[0][i], 1e-5f, "logit %zu", i);
+    cr_assert_eq(oc_gemma_forward(&b, 4, lb), OC_OK);
+    for (size_t i = 0; i < KV_VOCAB; i++)
+        cr_assert_float_eq(lb[i], la[1][i], 1e-5f, "logit %zu", i);
+    oc_gemma_free(&a);
+    oc_gemma_free(&b);
+}
+
+/* Two sequences that differ only at position 258 give different logits at
+ * position 261 only if that token was cached and attended to. */
+Test(gemma, kv_cache_keeps_positions_past_256)
+{
+    GemmaKvLayer w;
+    gemma_kv_layer_init(&w);
+    OcGemmaModel a, b;
+    gemma_kv_model_init(&a, 1, &w);
+    gemma_kv_model_init(&b, 1, &w);
+    float la[KV_VOCAB], lb[KV_VOCAB];
+    for (uint32_t t = 0; t < 262; t++) {
+        cr_assert_eq(oc_gemma_forward(&a, t % 3, la), OC_OK, "token %u", t);
+        cr_assert_eq(oc_gemma_forward(&b, t == 258 ? 4 : t % 3, lb), OC_OK,
+                     "token %u", t);
+    }
+    float diff = 0.0f;
+    for (size_t i = 0; i < KV_VOCAB; i++) diff += fabsf(la[i] - lb[i]);
+    cr_assert(diff > 0.0f, "position 258 did not reach position 261");
+    oc_gemma_free(&a);
+    oc_gemma_free(&b);
+}
+
+Test(gemma, forward_stops_at_context_length)
+{
+    GemmaKvLayer w;
+    gemma_kv_layer_init(&w);
+    OcGemmaModel m;
+    gemma_kv_model_init(&m, 1, &w);
+    m.config.max_position = 3;
+    float logits[KV_VOCAB];
+    for (uint32_t t = 0; t < 3; t++)
+        cr_assert_eq(oc_gemma_forward(&m, 1, logits), OC_OK, "token %u", t);
+    cr_assert_eq(oc_gemma_forward(&m, 1, logits), OC_ERR_INVALID_ARG);
+    oc_gemma_free(&m);
+}

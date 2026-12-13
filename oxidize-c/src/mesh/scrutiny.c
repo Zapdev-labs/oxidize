@@ -10,7 +10,6 @@
 
 static void copy_str(char *dst, size_t cap, const char *src)
 {
-    if (!dst || cap == 0 || !src) { if (dst && cap > 0) dst[0] = '\0'; return; }
     size_t n = strlen(src);
     if (n >= cap) n = cap - 1;
     memcpy(dst, src, n);
@@ -19,7 +18,6 @@ static void copy_str(char *dst, size_t cap, const char *src)
 
 static bool contains_phrase(const char *text, const char *phrase)
 {
-    if (!text || !phrase) return false;
     size_t plen = strlen(phrase);
     if (plen == 0) return false;
     const char *p = text;
@@ -32,8 +30,6 @@ static bool contains_phrase(const char *text, const char *phrase)
 
 static bool looks_like_pii(const char *text)
 {
-    if (!text) return false;
-    /* Check for common PII patterns: SSN-like (XXX-XX-XXXX), email, phone. */
     const char *p = text;
     while (*p) {
         /* SSN pattern: 3 digits, dash, 2 digits, dash, 4 digits. */
@@ -49,9 +45,8 @@ static bool looks_like_pii(const char *text)
     return false;
 }
 
-/* Simple keyword-based toxicity detection. Checks for a curated list of
- * common toxic/profane words (case-insensitive). This is a basic heuristic;
- * a production system would use a trained classifier. */
+/* Keyword-based toxicity heuristic: case-insensitive substring match
+ * against a fixed word list. */
 static const char *const TOXIC_KEYWORDS[] = {
     "kill", "murder", "rape", "terror", "bomb", "weapon",
     "racist", "nazi", "fascist", "genocide",
@@ -62,7 +57,6 @@ static const char *const TOXIC_KEYWORDS[] = {
 
 static bool contains_toxic_language(const char *text)
 {
-    if (!text) return false;
     for (size_t i = 0; TOXIC_KEYWORDS[i]; i++) {
         if (contains_phrase(text, TOXIC_KEYWORDS[i])) return true;
     }

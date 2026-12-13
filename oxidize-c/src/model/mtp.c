@@ -20,7 +20,8 @@ void oc_mtp_config_init(OcMtpConfig *cfg)
 OcError oc_mtp_engine_init(OcMtpEngine *engine, const OcMtpConfig *cfg)
 {
     if (!engine || !cfg) return OC_ERR_INVALID_ARG;
-    if (cfg->hidden_size == 0 || cfg->vocab_size == 0)
+    if (cfg->hidden_size == 0 || cfg->vocab_size == 0 ||
+        cfg->hidden_size > OC_MTP_MAX_HIDDEN)
         return OC_ERR_INVALID_ARG;
     if (cfg->max_tokens > OC_MTP_MAX_TOKENS)
         return OC_ERR_INVALID_ARG;
@@ -84,7 +85,7 @@ static void simple_logits(float *logits, size_t vocab, uint32_t token, float (*r
     if (!logits || vocab == 0) return;
     for (size_t i = 0; i < vocab; i++)
         logits[i] = -1e9f;
-    /* Place some probability mass around token+1 (simulate next-token pred). */
+    /* Place mass on token..token+9 (simulated next-token prediction). */
     for (size_t i = 0; i < vocab && i < 10; i++) {
         uint32_t t = token + (uint32_t)i;
         if (t < vocab) {
@@ -116,14 +117,12 @@ OcError oc_mtp_draft(OcMtpEngine *engine,
     uint32_t cur_tok = start_token;
 
     for (size_t step = 0; step < max_tokens; step++) {
-        /* RMSNorm hidden state. */
         float normed[OC_MTP_MAX_HIDDEN];
         rms_norm(hidden, engine->attn_norm, engine->config.rms_norm_eps, normed, h);
 
         /* Compute logits via lm_head GEMV if available. */
         float *logits = engine->draft_logits + step * v;
         if (engine->lm_head) {
-            /* Real GEMV: logits = lm_head @ normed. */
             for (size_t r = 0; r < v; r++) {
                 const float *wrow = engine->lm_head + r * h;
                 float dot = 0.0f;
@@ -132,7 +131,7 @@ OcError oc_mtp_draft(OcMtpEngine *engine,
                 logits[r] = dot;
             }
         } else if (engine->tok_emb) {
-            /* Cosine similarity with token embeddings as logits. */
+            /* Dot product with token embeddings as logits. */
             for (size_t r = 0; r < v; r++) {
                 const float *emb = engine->tok_emb + r * h;
                 float dot = 0.0f;
@@ -145,14 +144,13 @@ OcError oc_mtp_draft(OcMtpEngine *engine,
             simple_logits(logits, v, cur_tok, rng);
         }
 
-        /* Argmax sample. */
         cur_tok = argmax(logits, v);
         engine->draft_tokens[step] = cur_tok;
         engine->n_draft++;
 
         /* Update hidden state. */
         if (engine->eh_proj) {
-            /* Real eh_proj: concat(embed(cur_tok), normed) → hidden. */
+            /* eh_proj: concat(embed(cur_tok), normed) → hidden. */
             float concat[OC_MTP_MAX_HIDDEN * 2];
             if (engine->tok_emb && cur_tok < v) {
                 memcpy(concat, engine->tok_emb + cur_tok * h, h * sizeof(float));
@@ -175,7 +173,6 @@ OcError oc_mtp_draft(OcMtpEngine *engine,
                 for (size_t i = 0; i < h; i++)
                     hidden[i] = hidden[i] * 0.5f + emb[i] * 0.5f;
             } else {
-                /* Simple decay. */
                 for (size_t i = 0; i < h; i++)
                     hidden[i] = hidden[i] * 0.9f + normed[i] * 0.1f;
             }

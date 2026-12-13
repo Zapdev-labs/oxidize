@@ -62,7 +62,6 @@ void oc_sched_request_free(OcSchedRequest *req)
 
 static OcSchedRequest *request_clone(const OcSchedRequest *req, uint64_t id)
 {
-    if (!req) return NULL;
     OcSchedRequest *copy = malloc(sizeof(*copy));
     if (!copy) return NULL;
     memset(copy, 0, sizeof(*copy));
@@ -104,7 +103,6 @@ static OcError sched_grow(OcScheduler *s)
     OcSchedRequest **arr =
         realloc(s->requests, (size_t)new_cap * sizeof(*arr));
     if (!arr) return OC_ERR_OOM;
-    /* Zero new slots. */
     memset(arr + s->capacity, 0,
            (size_t)(new_cap - s->capacity) * sizeof(*arr));
     s->requests = arr;
@@ -153,7 +151,6 @@ OcError oc_sched_add_request(OcScheduler *sched, const OcSchedRequest *req,
         return OC_ERR_OOM;
     }
 
-    /* Grow if needed. */
     if (sched->n_requests >= sched->capacity) {
         OcError e = sched_grow(sched);
         if (e != OC_OK) return e;
@@ -201,8 +198,7 @@ OcError oc_sched_complete_request(OcScheduler *sched, uint64_t id)
 
 /* ─── Next batch ───────────────────────────────────────────────────────── */
 
-/* Sort pending requests by priority (desc), then created_ms (asc, FIFO).
- * Uses simple selection: we build an index array of pending slots. */
+/* Select pending requests by priority (desc), then created_ms (asc, FIFO). */
 OcError oc_sched_next_batch(OcScheduler *sched, uint64_t *out_ids,
                              uint32_t max_batch, uint32_t *out_n)
 {

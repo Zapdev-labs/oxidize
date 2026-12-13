@@ -1,10 +1,9 @@
 /*
  * realtime.h — OpenAI Realtime API over WebSocket.
  *
- * Implements the `server-realtime` feature on top of server-websocket. A
- * realtime session is a bidirectional WebSocket connection that streams
- * model output as a sequence of typed events (text deltas, speech
- * markers, errors). Incoming client messages are JSON-encoded commands:
+ * A realtime session is a bidirectional WebSocket connection that streams
+ * model output as a sequence of typed events (text deltas, speech markers,
+ * errors). Incoming client messages are JSON-encoded commands:
  *   {"type":"input_text_delta","delta":"..."}
  *   {"type":"session.update","session":{"temperature":0.7,...}}
  *   {"type":"input_audio_buffer.append","audio":"base64..."}
@@ -16,6 +15,7 @@
 #ifndef OXIDIZE_REALTIME_H
 #define OXIDIZE_REALTIME_H
 
+#include <pthread.h>
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -69,15 +69,28 @@ typedef struct OcRealtimeSession {
     size_t                 history_cap;
     bool                   has_llama_sess;
     bool                   closed;
+    /* Held around each response when non-NULL; set after init when other
+     * threads share the model. */
+    pthread_mutex_t       *inference_lock;
 } OcRealtimeSession;
 
 /* Initialize a realtime session bound to an open WebSocket session + a
  * loaded model/tokenizer. `model`/`tokenizer` may be NULL (the session
- * will respond with error events). Returns OC_OK or OC_ERR_OOM. */
+ * will respond with error events). The KV cache type is the server
+ * default, oc_llama_select_kv_type(model->cfg.n_ctx, NULL). Returns OC_OK
+ * or OC_ERR_OOM. */
 OcError oc_realtime_session_init(OcRealtimeSession *sess,
                                  OcWsSession *ws,
                                  OcLlamaModel *model,
                                  OcTokenizer *tokenizer);
+
+/* As oc_realtime_session_init, with an explicit KV cache type (for a
+ * server started with --kv-type or a tuning plan). */
+OcError oc_realtime_session_init_kv(OcRealtimeSession *sess,
+                                    OcWsSession *ws,
+                                    OcLlamaModel *model,
+                                    OcTokenizer *tokenizer,
+                                    OcKvCacheType kv_type);
 
 /* Release session-owned buffers (history, llama session). Does NOT close
  * the underlying WebSocket. Safe on NULL. */

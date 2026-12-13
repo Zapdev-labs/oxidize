@@ -17,8 +17,7 @@
 
 static void *xcalloc(size_t n, size_t sz)
 {
-    void *p = calloc(n, sz);
-    return p;
+    return calloc(n, sz);
 }
 
 static void *xrealloc(void *ptr, size_t n, size_t sz)
@@ -426,7 +425,6 @@ OcError oc_scheduler_init(OcScheduler *sched,
 void oc_scheduler_free(OcScheduler *sched)
 {
     if (!sched) return;
-    /* Free all sequences. */
     for (size_t i = 0; i < sched->seq_cap; i++) {
         if (sched->sequences[i]) {
             oc_seq_free(sched->sequences[i]);
@@ -536,7 +534,6 @@ OcError oc_scheduler_step(OcScheduler *sched, OcSchedulerStepResult *out)
     /* Phase 1: Decode running sequences (1 token each). */
     for (size_t i = 0; i < sched->running_count && budget > 0; i++) {
         OcSeqId sid = sched->running[i];
-        /* Find the sequence. */
         OcPagedSequence *seq = NULL;
         for (size_t j = 0; j < sched->seq_cap; j++) {
             if (sched->sequences[j] && sched->sequences[j]->seq_id == sid) {
@@ -684,7 +681,6 @@ OcError oc_scheduler_postprocess(OcScheduler *sched,
         oc_seq_append_token(seq, tokens[i]);
         if (oc_seq_is_finished(seq)) {
             seq->status = OC_SEQ_FINISHED;
-            /* Free blocks. */
             for (size_t b = 0; b < seq->block_table.num_blocks; b++) {
                 oc_block_pool_dec_ref(&sched->block_pool,
                     seq->block_table.logical_to_physical[b]);
@@ -718,7 +714,6 @@ OcError oc_scheduler_preempt(OcScheduler *sched, OcSeqId id)
     if (sched->waiting_count == sched->waiting_cap &&
         grow_waiting_queue(sched) != OC_OK) return OC_ERR_OOM;
 
-    /* Free all blocks. */
     for (size_t b = 0; b < seq->block_table.num_blocks; b++) {
         oc_block_pool_dec_ref(&sched->block_pool,
             seq->block_table.logical_to_physical[b]);
@@ -752,6 +747,7 @@ void oc_paged_attention_head(
     const float *kv_cache,
     const OcBlockId *block_table,
     size_t n_blocks,
+    size_t n_pool_blocks,
     const float *q,
     uint32_t kv_head,
     uint32_t n_kv_heads,
@@ -760,7 +756,7 @@ void oc_paged_attention_head(
     size_t n_past,
     float *out)
 {
-    /* Online softmax: single pass, numerically stable.
+    /* Numerically stable two-pass softmax (max score, then weights).
      * For each past token at position p:
      *   block = block_table[p / block_size]
      *   slot  = p % block_size
@@ -803,9 +799,6 @@ void oc_paged_attention_head(
         const float *k = kv_cache + (size_t)phys * block_stride
                        + (size_t)slot * slot_stride
                        + (size_t)kv_head * head_dim;
-        const float *v_ptr = kv_cache + (size_t)phys * block_stride
-                           + (size_t)slot * slot_stride
-                           + (size_t)kv_head * head_dim;
         float score = 0.0f;
         for (uint32_t d = 0; d < head_dim; d++)
             score += q[d] * k[d];
@@ -814,13 +807,12 @@ void oc_paged_attention_head(
         sum_exp += weight;
 
         /* V pointer: V follows K in the same flat buffer.
-         * total_k = n_blocks * block_stride (size of all K data). */
-        size_t total_k = n_blocks * block_stride;
+         * total_k = n_pool_blocks * block_stride (size of all K data). */
+        size_t total_k = n_pool_blocks * block_stride;
         const float *v = kv_cache + total_k
                        + (size_t)phys * block_stride
                        + (size_t)slot * slot_stride
                        + (size_t)kv_head * head_dim;
-        (void)v_ptr; /* legacy alias */
         for (uint32_t d = 0; d < head_dim; d++)
             out[d] += weight * v[d];
     }

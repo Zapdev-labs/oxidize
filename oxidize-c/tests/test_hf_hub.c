@@ -3,10 +3,9 @@
  *
  * Covers the offline-testable surface: config defaults, cache path
  * construction, model filename parsing, null handling, empty-cache
- * listing, and progress struct initialization. Network-dependent
- * functions (oc_hf_list_models, oc_hf_download, oc_hf_resolve against
- * the real Hub) are not exercised here — they require live connectivity
- * and are validated manually.
+ * listing, and progress struct initialization. HTTP response handling is
+ * exercised against a one-shot server on 127.0.0.1; nothing here talks to
+ * the real Hub.
  */
 #define _GNU_SOURCE 1
 #include <criterion/criterion.h>
@@ -17,8 +16,52 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <arpa/inet.h>
+#include <netinet/in.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/wait.h>
 #include <unistd.h>
+
+/* Fork a child that accepts one connection on 127.0.0.1, reads the request
+ * headers, replies with `resp`, and exits. Returns the listening port. */
+static uint16_t serve_once(const char *resp, pid_t *child)
+{
+    int ls = socket(AF_INET, SOCK_STREAM, 0);
+    cr_assert(ls >= 0);
+    struct sockaddr_in sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sin_family = AF_INET;
+    sa.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    cr_assert_eq(bind(ls, (struct sockaddr *)&sa, sizeof(sa)), 0);
+    cr_assert_eq(listen(ls, 1), 0);
+    socklen_t sl = sizeof(sa);
+    cr_assert_eq(getsockname(ls, (struct sockaddr *)&sa, &sl), 0);
+
+    pid_t pid = fork();
+    cr_assert(pid >= 0);
+    if (pid == 0) {
+        alarm(10); /* never outlive a test that fails before connecting */
+        int c = accept(ls, NULL, NULL);
+        if (c >= 0) {
+            char req[4096];
+            size_t got = 0;
+            while (got < sizeof(req)) {
+                ssize_t r = recv(c, req + got, sizeof(req) - got, 0);
+                if (r <= 0) break;
+                got += (size_t)r;
+                if (got >= 4 && memcmp(req + got - 4, "\r\n\r\n", 4) == 0) break;
+            }
+            size_t len = strlen(resp);
+            if (send(c, resp, len, 0) != (ssize_t)len) _exit(1);
+            close(c);
+        }
+        _exit(0);
+    }
+    close(ls);
+    *child = pid;
+    return ntohs(sa.sin_port);
+}
 
 /* ─── Config defaults ────────────────────────────────────────────────── */
 
@@ -502,4 +545,151 @@ Test(hf_hub, config_struct_size_constants)
     cr_assert(OC_HF_MAX_SHA256 >= 65u, "sha256 buffer holds 64 hex + NUL");
     cr_assert(OC_HF_MAX_URL >= 256u, "url buffer is reasonably large");
     cr_assert(OC_HF_MAX_MODELS >= 8u, "model list capacity is reasonable");
+}
+
+/* ─── HTTP response handling (loopback server) ───────────────────────── */
+
+Test(hf_hub, list_models_reads_status_code_from_status_line_only)
+{
+    /* The status line has no code; the " 200" later in the headers must not
+     * be mistaken for one. */
+    pid_t child;
+    uint16_t port = serve_once("HTTP/1.1\r\nX-Pad: 200\r\n"
+                               "Content-Length: 2\r\n\r\n{}", &child);
+    OcHfConfig cfg;
+    oc_hf_config_init(&cfg, "/tmp/oxidize-hf-unused");
+    snprintf(cfg.api_base, sizeof(cfg.api_base), "http://127.0.0.1:%u", (unsigned)port);
+    snprintf(cfg.repo_id, sizeof(cfg.repo_id), "org/model");
+    OcHfModel models[4];
+    size_t count = 4;
+    cr_assert_eq(oc_hf_list_models(&cfg, models, &count), OC_ERR_NETWORK);
+    waitpid(child, NULL, 0);
+}
+
+Test(hf_hub, download_restarts_when_server_ignores_range)
+{
+    char tmpl[] = "/tmp/oxidize-hf-test-XXXXXX";
+    cr_assert(mkdtemp(tmpl) != NULL);
+
+    /* A resumable partial download exists, but the server answers the Range
+     * request with 200 and the whole file. */
+    pid_t child;
+    uint16_t port = serve_once("HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\n"
+                               "HELLO", &child);
+
+    OcHfConfig cfg;
+    oc_hf_config_init(&cfg, tmpl);
+    OcHfModel m;
+    memset(&m, 0, sizeof(m));
+    snprintf(m.repo_id, sizeof(m.repo_id), "org/model");
+    snprintf(m.filename, sizeof(m.filename), "m.gguf");
+    snprintf(m.download_url, sizeof(m.download_url),
+             "http://127.0.0.1:%u/m.gguf", (unsigned)port);
+    /* sha256("HELLO") */
+    snprintf(m.sha256, sizeof(m.sha256), "%s",
+             "3733cd977ff8eb18b987357e22ced99f46097f31ecb239e878ae63760e83e4d5");
+
+    char dest[OC_HF_MAX_CACHE_DIR], part[OC_HF_MAX_CACHE_DIR + 8];
+    char dir[OC_HF_MAX_CACHE_DIR];
+    cr_assert_eq(oc_hf_cache_path(&cfg, m.repo_id, m.filename, dest, sizeof(dest)), OC_OK);
+    snprintf(dir, sizeof(dir), "%s", dest);
+    *strrchr(dir, '/') = '\0';
+    cr_assert_eq(mkdir(dir, 0755), 0);
+    snprintf(part, sizeof(part), "%s.part", dest);
+    FILE *pf = fopen(part, "wb");
+    cr_assert_not_null(pf);
+    fputs("HEL", pf);
+    fclose(pf);
+
+    cr_assert_eq(oc_hf_download(&cfg, &m, NULL, NULL), OC_OK);
+    waitpid(child, NULL, 0);
+
+    char got[16] = {0};
+    FILE *df = fopen(dest, "rb");
+    cr_assert_not_null(df);
+    size_t n = fread(got, 1, sizeof(got) - 1, df);
+    fclose(df);
+    cr_assert_eq(n, 5u);
+    cr_assert_str_eq(got, "HELLO");
+
+    unlink(dest);
+    unlink(part);
+    rmdir(dir);
+    rmdir(tmpl);
+}
+
+static bool redirected_stderr_contains(const char *needle)
+{
+    fflush(stderr);
+    FILE *f = cr_get_redirected_stderr();
+    static char buf[16384];
+    size_t n = 0, r;
+    while (n + 1 < sizeof buf && (r = fread(buf + n, 1, sizeof buf - 1 - n, f)) > 0) n += r;
+    buf[n] = '\0';
+    return strstr(buf, needle) != NULL;
+}
+
+/* The default https:// base is refused before any connection, and the
+ * warning tells the user how to point the client at a reachable mirror. */
+Test(hf_hub, https_refusal_names_hf_endpoint, .init = cr_redirect_stderr)
+{
+    OcHfConfig cfg;
+    oc_hf_config_init(&cfg, "/tmp/oxidize-hf-unused");
+    snprintf(cfg.repo_id, sizeof(cfg.repo_id), "org/model");
+    OcHfModel models[4];
+    size_t count = 4;
+    cr_assert_eq(oc_hf_list_models(&cfg, models, &count), OC_ERR_INVALID_ARG);
+    cr_assert(redirected_stderr_contains("set HF_ENDPOINT to an http://"),
+              "refusal does not mention HF_ENDPOINT");
+}
+
+static const char *const LISTING =
+    "{\"siblings\":[{\"rfilename\":\".gitattributes\"},"
+    "{\"rfilename\":\"README.md\"},{\"rfilename\":\"m-Q4_K_M.gguf\"},"
+    "{\"rfilename\":\"m-Q8_0.gguf\"}]}";
+
+static uint16_t serve_listing(pid_t *child)
+{
+    static char resp[512];
+    snprintf(resp, sizeof(resp),
+             "HTTP/1.1 200 OK\r\nContent-Length: %zu\r\n\r\n%s",
+             strlen(LISTING), LISTING);
+    return serve_once(resp, child);
+}
+
+/* Non-GGUF siblings (every real repo has some) are skipped, and every
+ * extracted name is released exactly once. */
+Test(hf_hub, list_models_skips_non_gguf_siblings)
+{
+    pid_t child;
+    uint16_t port = serve_listing(&child);
+    OcHfConfig cfg;
+    oc_hf_config_init(&cfg, "/tmp/oxidize-hf-unused");
+    snprintf(cfg.api_base, sizeof(cfg.api_base), "http://127.0.0.1:%u", (unsigned)port);
+    snprintf(cfg.repo_id, sizeof(cfg.repo_id), "org/model");
+    OcHfModel models[4];
+    size_t count = 4;
+    cr_assert_eq(oc_hf_list_models(&cfg, models, &count), OC_OK);
+    waitpid(child, NULL, 0);
+    cr_assert_eq(count, 2u);
+    cr_assert_str_eq(models[0].filename, "m-Q4_K_M.gguf");
+    cr_assert_str_eq(models[1].filename, "m-Q8_0.gguf");
+}
+
+/* With room for one model the scan stops early; names it never reached are
+ * released, the ones it already released are not touched again. */
+Test(hf_hub, list_models_stops_at_capacity)
+{
+    pid_t child;
+    uint16_t port = serve_listing(&child);
+    OcHfConfig cfg;
+    oc_hf_config_init(&cfg, "/tmp/oxidize-hf-unused");
+    snprintf(cfg.api_base, sizeof(cfg.api_base), "http://127.0.0.1:%u", (unsigned)port);
+    snprintf(cfg.repo_id, sizeof(cfg.repo_id), "org/model");
+    OcHfModel models[1];
+    size_t count = 1;
+    cr_assert_eq(oc_hf_list_models(&cfg, models, &count), OC_OK);
+    waitpid(child, NULL, 0);
+    cr_assert_eq(count, 1u);
+    cr_assert_str_eq(models[0].filename, "m-Q4_K_M.gguf");
 }

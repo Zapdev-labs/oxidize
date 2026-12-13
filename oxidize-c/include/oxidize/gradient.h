@@ -73,7 +73,6 @@ void oc_grad_free(OcGradientState *state);
 
 /* ─── Gradient buffer ops ──────────────────────────────────────────── */
 
-/* Zero the gradient buffer. */
 OcError oc_grad_zero(OcGradientState *state);
 
 /* Accumulate `grad[0..n-1]` into the state's gradient buffer.

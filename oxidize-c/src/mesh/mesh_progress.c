@@ -16,11 +16,6 @@
 
 static void copy_str(char *dst, size_t cap, const char *src)
 {
-    if (!dst || cap == 0) return;
-    if (!src) {
-        dst[0] = '\0';
-        return;
-    }
     size_t n = strlen(src);
     if (n >= cap) n = cap - 1;
     memcpy(dst, src, n);
@@ -42,7 +37,6 @@ static float clamp01(float v)
 
 static OcMeshProgress *find_entry(OcMeshProgressTracker *tracker, const char *task_id)
 {
-    if (!tracker || !task_id) return NULL;
     for (size_t i = 0; i < tracker->count; i++) {
         if (strcmp(tracker->entries[i].task_id, task_id) == 0)
             return &tracker->entries[i];

@@ -21,9 +21,6 @@ static size_t frame_float_count(uint32_t w, uint32_t h)
 
 static OcError frame_alloc_data(uint32_t w, uint32_t h, float **out)
 {
-    if (w == 0 || h == 0) {
-        return OC_ERR_INVALID_ARG;
-    }
     size_t n = frame_float_count(w, h);
     float *p = (float *)malloc(n * sizeof(float));
     if (p == NULL) {

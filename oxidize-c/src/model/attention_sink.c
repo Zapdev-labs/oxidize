@@ -66,7 +66,6 @@ OcError oc_attn_sink_append(OcAttentionSink *sink,
     size_t entry_size = (size_t)sink->head_dim * sink->n_heads * sizeof(float);
 
     if (seq_pos < sink->config.sink_size) {
-        /* Store in sink cache. */
         size_t offset = seq_pos * entry_size;
         memcpy((char *)sink->sink_k + offset, key, entry_size);
         memcpy((char *)sink->sink_v + offset, value, entry_size);

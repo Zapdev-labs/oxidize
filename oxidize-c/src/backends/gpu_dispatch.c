@@ -2,9 +2,9 @@
  * gpu_dispatch.c — GPU task dispatch for inference workloads.
  *
  * Maintains a priority-ordered work queue of OcGpuTask records and a
- * registry of detected GPU devices. In the dependency-free C11 port, the
- * device detector returns 0 devices when CUDA is unavailable — the queue
- * still accepts submissions so callers can test the API surface.
+ * registry of detected GPU devices. Device detection is not implemented and
+ * always reports 0 devices; the queue still accepts submissions so callers
+ * can test the API surface.
  */
 #include "oxidize/gpu_dispatch.h"
 
@@ -54,10 +54,8 @@ OcError oc_gpu_dispatch_init(const OcGpuDispatchConfig *config,
     if (!d) return OC_ERR_OOM;
     memset(d, 0, sizeof(*d));
     d->config    = cfg;
-    d->n_devices = 0;
     d->queue_cap = cfg.max_queue_size;
     if (d->queue_cap > OC_GPU_MAX_QUEUE) d->queue_cap = OC_GPU_MAX_QUEUE;
-    d->n_pending = 0;
 
     d->task_queue = malloc((size_t)d->queue_cap * sizeof(OcGpuTask));
     if (!d->task_queue) {
@@ -78,9 +76,8 @@ OcError oc_gpu_dispatch_init(const OcGpuDispatchConfig *config,
 OcError oc_gpu_dispatch_detect(OcGpuDispatch *dispatch)
 {
     if (!dispatch) return OC_ERR_INVALID_ARG;
-    /* In the dependency-free C11 port there is no CUDA runtime to query.
-     * Gracefully report zero devices; callers may still submit tasks to
-     * the queue. The CUDA build (OC_CUDA) would populate devices here. */
+    /* Detection is not implemented, even with OC_CUDA: report zero devices.
+     * Callers may still submit tasks to the queue. */
     dispatch->n_devices = 0;
     return OC_OK;
 }
@@ -88,11 +85,7 @@ OcError oc_gpu_dispatch_detect(OcGpuDispatch *dispatch)
 void oc_gpu_dispatch_free(OcGpuDispatch *dispatch)
 {
     if (!dispatch) return;
-    if (dispatch->task_queue) {
-        free(dispatch->task_queue);
-        dispatch->task_queue = NULL;
-    }
-    memset(dispatch, 0, sizeof(*dispatch));
+    free(dispatch->task_queue);
     free(dispatch);
 }
 
@@ -114,7 +107,6 @@ OcError oc_gpu_dispatch_submit(OcGpuDispatch *dispatch, OcGpuTask task)
         }
     }
 
-    /* Shift [insert_idx, n_pending) right by one. */
     for (uint32_t i = dispatch->n_pending; i > insert_idx; i--) {
         dispatch->task_queue[i] = dispatch->task_queue[i - 1];
     }

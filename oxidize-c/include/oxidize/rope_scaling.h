@@ -61,8 +61,13 @@ float oc_rope_apply_yarn(float freq, uint32_t pos,
 /* YaRN helper: find correction dimension. */
 int oc_rope_yarn_find_correction_dim(int dim, const OcRopeScalingConfig *cfg);
 
-/* YaRN helper: find correction range. */
-void oc_rope_yarn_find_correction_range(int *lo, int *hi,
+/* YaRN helper: correction-dim range for a `dim`-wide rotary block with
+ * frequency base `base`, as llama.cpp's ggml_rope_yarn_corr_dims():
+ *   corr(b) = dim * ln(original_max_pos / (b * 2*pi)) / (2 * ln(base))
+ *   lo = max(0, floor(corr(beta_fast))), hi = min(dim-1, ceil(corr(beta_slow)))
+ * Both ends are clamped to [0, dim-1]. Writes 0 to both when `cfg` is NULL
+ * or `dim` <= 0. */
+void oc_rope_yarn_find_correction_range(int *lo, int *hi, int dim, float base,
                                        const OcRopeScalingConfig *cfg);
 
 /* YaRN helper: compute linear ramp factor. */

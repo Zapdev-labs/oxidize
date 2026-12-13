@@ -72,6 +72,21 @@ Test(prefix_cache, clear)
     cr_assert_eq(oc_prefix_cache_lookup(&c, 1, &one, 1), NULL);
 }
 
+Test(prefix_cache, store_after_clear)
+{
+    OcPrefixCache c;
+    oc_prefix_cache_init(&c, 1024);
+    uint32_t one = 1;
+    oc_prefix_cache_store(&c, 1, &one, 1, strdup("a"), 2);
+    oc_prefix_cache_clear(&c);
+    char *kv = strdup("b");
+    OcError e = oc_prefix_cache_store(&c, 1, &one, 1, kv, 2);
+    if (e != OC_OK) free(kv);
+    cr_assert_eq(e, OC_OK);
+    cr_assert_not_null(oc_prefix_cache_lookup(&c, 1, &one, 1));
+    oc_prefix_cache_clear(&c);
+}
+
 Test(prefix_cache, stats)
 {
     OcPrefixCache c;

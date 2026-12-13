@@ -222,7 +222,6 @@ OcError oc_dflash_model_init(OcDFlashDraftModel *m, const OcDFlashModelConfig *c
         return OC_ERR_OOM;
     }
 
-    /* Pre-allocate KV caches. */
     size_t init_cap = 256;
     for (size_t i = 0; i < n_layers; i++) {
         m->kv_cache[i].keys = calloc(init_cap * kv_len, sizeof(float));
@@ -277,6 +276,9 @@ OcError oc_dflash_forward_token(OcDFlashDraftModel *m,
     OcDFlashModelConfig *cfg = &m->config;
     size_t h = cfg->hidden_size;
     if (hidden_len != h) return OC_ERR_INVALID_ARG;
+    if (target_hidden && target_hidden_len > 0 && m->fc.data &&
+        (m->fc.rows != h || m->fc.cols != target_hidden_len))
+        return OC_ERR_INVALID_ARG;
 
     size_t hd = oc_dflash_config_head_dim(cfg);
     size_t n_heads = cfg->num_attention_heads;
@@ -285,7 +287,7 @@ OcError oc_dflash_forward_token(OcDFlashDraftModel *m,
     size_t kv_size = n_kv_heads * hd;
     size_t kv_len = n_kv_heads * hd;
 
-    /* 1. Token embedding. */
+    /* Token embedding. */
     float *hidden = malloc(h * sizeof(float));
     if (!hidden) return OC_ERR_OOM;
     if (m->tok_embeddings.data && m->tok_embeddings.rows > token) {
@@ -294,7 +296,7 @@ OcError oc_dflash_forward_token(OcDFlashDraftModel *m,
         memset(hidden, 0, h * sizeof(float));
     }
 
-    /* 2. Optional target hidden fusion. */
+    /* Optional target hidden fusion. */
     float *target_context = NULL;
     if (target_hidden && target_hidden_len > 0 && m->fc.data) {
         float *fused = malloc(h * sizeof(float));
@@ -314,13 +316,10 @@ OcError oc_dflash_forward_token(OcDFlashDraftModel *m,
         }
     }
 
-    /* 3. Layer loop. */
     for (size_t li = 0; li < m->n_layers; li++) {
         OcDFlashDecoderLayer *layer = &m->layers[li];
 
-        /* Determine head_dim from q_norm if available. */
         size_t layer_hd = hd;
-        /* q_norm_weight length gives head_dim */
 
         /* Attention branch. */
         float *normed = malloc(h * sizeof(float));
@@ -426,7 +425,7 @@ OcError oc_dflash_forward_token(OcDFlashDraftModel *m,
         free(normed_ffn); free(gate_out); free(up_out); free(act); free(mlp_out);
     }
 
-    /* 4. Final norm. */
+    /* Final norm. */
     if (m->norm) {
         float *normed = malloc(h * sizeof(float));
         if (!normed) { free(hidden); free(target_context); return OC_ERR_OOM; }
@@ -435,7 +434,6 @@ OcError oc_dflash_forward_token(OcDFlashDraftModel *m,
         free(normed);
     }
 
-    /* 5. Copy output. */
     memcpy(out_hidden, hidden, h * sizeof(float));
     m->position_offset++;
 
@@ -453,6 +451,7 @@ OcError oc_dflash_logits(const OcDFlashDraftModel *m,
 
     size_t h = m->config.hidden_size;
     if (hidden_len != h) return OC_ERR_INVALID_ARG;
+    if (logits_len < m->config.vocab_size) return OC_ERR_INVALID_ARG;
 
     /* RMSNorm + lm_head. */
     float *normed = malloc(h * sizeof(float));

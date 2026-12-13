@@ -67,21 +67,12 @@ static float get_meta_f32(const OcGgufFile *f, const char *key,
     return default_val;
 }
 
-/* Get a bool metadata value with a fallback default. */
-static bool get_meta_bool(const OcGgufFile *f, const char *key,
-                          bool default_val)
-{
-    bool val;
-    if (oc_gguf_metadata_get_bool(f, key, &val)) return val;
-    return default_val;
-}
-
 /* Compute the byte size of a tensor from its dims and ggml type.
  * For quantized types, uses oc_quantized_size; for F32/F16, uses direct
  * element count * sizeof. Falls back to 0 for unknown types. */
 static uint64_t compute_tensor_bytes(const OcGgufTensorInfo *t)
 {
-    if (!t || t->n_dims == 0) return 0;
+    if (t->n_dims == 0) return 0;
 
     /* Count total elements across all dims. */
     uint64_t elements = 1;
@@ -132,7 +123,7 @@ static uint32_t get_logical_cores(void)
     return (uint32_t)n;
 }
 
-/* Get total system RAM in bytes. Uses oc_mem_available_bytes on Linux. */
+/* Total system RAM in bytes, or 0 if unknown. */
 static uint64_t get_total_ram(void)
 {
     OcMemUsage mu;
@@ -143,7 +134,7 @@ static uint64_t get_total_ram(void)
 }
 
 /* Suggest a thread count based on model size and core count.
- * Heuristics (from AGENTS.md learned facts):
+ * Heuristics:
  *   - Small models (< 4 GB): min(cores, 8)
  *   - Medium models (4-32 GB): min(cores, 16)
  *   - Large models (32-192 GB): min(cores, 16)
@@ -187,7 +178,6 @@ static bool suggest_numa_interleave(double size_gb, uint64_t total_ram)
 static OcError inspect_from_gguf(const OcGgufFile *f, uint64_t file_size,
                                  OcModelInfo *out)
 {
-    if (!f || !out) return OC_ERR_INVALID_ARG;
     memset(out, 0, sizeof(*out));
 
     /* Architecture. */
@@ -201,14 +191,11 @@ static OcError inspect_from_gguf(const OcGgufFile *f, uint64_t file_size,
 
     /* Core dimensions — try architecture-specific keys.
      *
-     * The prefix must be the RAW `general.architecture` string, not the
+     * The prefix is the RAW `general.architecture` string, not the
      * normalized enum name: a qwen3moe GGUF namespaces its keys under
      * "qwen3moe.", but oc_model_arch_name() folds every Qwen variant to
-     * "qwen", so building the prefix from out->arch missed every lookup and
-     * reported a model with 0 layers, 0 heads and 0 embedding width. Fall
-     * back to the enum name only when the file carries no architecture key.
-     * (llama.c and config.c already key off the raw string; only this
-     * reporting path did not.) */
+     * "qwen". Fall back to the enum name only when the file carries no
+     * architecture key. */
     char arch_prefix[80];
     const char *raw_arch = NULL;
     size_t raw_arch_len = 0;
@@ -219,8 +206,6 @@ static OcError inspect_from_gguf(const OcGgufFile *f, uint64_t file_size,
         snprintf(arch_prefix, sizeof(arch_prefix), "%s.", out->arch);
     }
 
-    /* Build prefixed key lookup. We try both "arch.key" and common
-     * HuggingFace-style keys. */
     char key_buf[128];
 
     snprintf(key_buf, sizeof(key_buf), "%scontext_length", arch_prefix);
@@ -232,10 +217,7 @@ static OcError inspect_from_gguf(const OcGgufFile *f, uint64_t file_size,
     snprintf(key_buf, sizeof(key_buf), "%sblock_count", arch_prefix);
     out->n_layer = get_meta_u32(f, key_buf, 0);
 
-    /* GGUF namespaces these under `<arch>.attention.`, not `<arch>.` — the
-     * unqualified spellings below never matched any real file, so head counts
-     * always fell back to their defaults (0, and then n_head_kv = n_head,
-     * which also silently reported GQA models as non-GQA). */
+    /* GGUF namespaces head counts under `<arch>.attention.`. */
     snprintf(key_buf, sizeof(key_buf), "%sattention.head_count", arch_prefix);
     out->n_head = get_meta_u32(f, key_buf, 0);
 
@@ -254,10 +236,7 @@ static OcError inspect_from_gguf(const OcGgufFile *f, uint64_t file_size,
         out->vocab_size = get_meta_u32(f, "general.vocab_size", 0);
     }
     if (out->vocab_size == 0) {
-        /* No scalar key: take it from the length of the token array itself.
-         * (There is no "tokenizer.ggml.tokens.size" key in GGUF — the old
-         * lookup for it always returned 0, so every model whose vocab size
-         * was implicit reported 0 tokens.) */
+        /* No scalar key: take it from the length of the token array itself. */
         const OcGgufMetadataValue *toks =
             oc_gguf_metadata_get(f, "tokenizer.ggml.tokens");
         if (toks != NULL && toks->type == OC_GGUF_MT_ARRAY) {
@@ -265,9 +244,7 @@ static OcError inspect_from_gguf(const OcGgufFile *f, uint64_t file_size,
         }
     }
 
-    /* RoPE. The GGUF key is `<arch>.rope.freq_base`; the old `rope_freq_base`
-     * spelling matched nothing, so every model reported the 10000.0 default
-     * (Qwen3-30B-A3B actually uses 1e6). */
+    /* RoPE base (`<arch>.rope.freq_base`). */
     snprintf(key_buf, sizeof(key_buf), "%srope.freq_base", arch_prefix);
     out->rope_freq_base = get_meta_f32(f, key_buf, 10000.0f);
     out->uses_rope = !oc_model_arch_uses_alibi(arch);
@@ -331,17 +308,10 @@ static OcError inspect_from_gguf(const OcGgufFile *f, uint64_t file_size,
         out->tokenizer_type[sizeof(out->tokenizer_type) - 1] = '\0';
     }
 
-    /* Tokenizer special token IDs. The `add_bos_token` / `add_eos_token`
-     * metadata flags indicate whether the tokenizer expects BOS/EOS by
-     * default; we read them to sanity-check the special token IDs. */
-    bool add_bos = get_meta_bool(f, "tokenizer.ggml.add_bos_token", false);
-    bool add_eos = get_meta_bool(f, "tokenizer.ggml.add_eos_token", false);
+    /* Tokenizer special token IDs. */
     out->bos_id = get_meta_u32(f, "tokenizer.ggml.bos_token_id", 0);
     out->eos_id = get_meta_u32(f, "tokenizer.ggml.eos_token_id", 0);
     out->pad_id = get_meta_u32(f, "tokenizer.ggml.padding_token_id", 0);
-    /* If add_bos is false and bos_id is 0, the model genuinely has no BOS. */
-    (void)add_bos;
-    (void)add_eos;
 
     /* ─── Tensor analysis ──────────────────────────────────────────────── */
 
@@ -368,9 +338,7 @@ static OcError inspect_from_gguf(const OcGgufFile *f, uint64_t file_size,
     uint64_t total_param_count = 0;
     uint64_t total_tensor_bytes = 0;
 
-    /* For dominant quant type: track byte counts per ggml type id. */
-    /* We use a simple approach: count bytes per type, then pick the max. */
-    /* Since we don't have a hash map, we track the top few types seen. */
+    /* Bytes per ggml type id (first 64 types seen), for the dominant type. */
     struct { uint32_t ggml_type; uint64_t bytes; } type_counts[64];
     uint32_t n_types = 0;
 
@@ -378,7 +346,6 @@ static OcError inspect_from_gguf(const OcGgufFile *f, uint64_t file_size,
         const OcGgufTensorInfo *t = &f->tensors[i];
         OcTensorSummary *s = &out->tensors[i];
 
-        /* Copy name. */
         if (t->name) {
             strncpy(s->name, t->name, sizeof(s->name) - 1);
             s->name[sizeof(s->name) - 1] = '\0';
@@ -392,13 +359,11 @@ static OcError inspect_from_gguf(const OcGgufFile *f, uint64_t file_size,
             s->dims[d] = t->dims[d];
         }
 
-        /* Compute byte size. */
         uint64_t tbytes = compute_tensor_bytes(t);
         s->bytes = tbytes;
         total_tensor_bytes += tbytes;
 
-        /* Estimate parameter count: for most tensors, param count ≈ element
-         * count. For quantized tensors, elements = total_elements. */
+        /* Parameter count ≈ element count. */
         uint64_t elements = 1;
         for (uint32_t d = 0; d < t->n_dims && d < OC_GGUF_MAX_DIMS; d++) {
             elements *= t->dims[d];
@@ -433,7 +398,6 @@ static OcError inspect_from_gguf(const OcGgufFile *f, uint64_t file_size,
         }
     }
 
-    /* Set quant type name. */
     OcGgufQuantizationType dominant_qt = oc_quant_type_from_ggml_id(dominant_ggml_type);
     const char *qt_name = oc_quant_type_name(dominant_qt);
     strncpy(out->quant_type, qt_name, sizeof(out->quant_type) - 1);
@@ -494,7 +458,6 @@ OcError oc_inspect_model(const char *path, OcModelInfo *out)
         file_size = m.unified.backing_len;
     }
 
-    /* Run the core inspection on the unified view. */
     e = inspect_from_gguf(&m.unified, file_size, out);
 
     oc_gguf_map_free(&m);
@@ -506,7 +469,6 @@ OcError oc_inspect_llama(const OcLlamaModel *model, OcModelInfo *out)
     if (!model || !out) return OC_ERR_INVALID_ARG;
     memset(out, 0, sizeof(*out));
 
-    /* Use the model's GGUF unified view. */
     const OcGgufFile *f = &model->gguf.unified;
 
     /* Get file size from the mmap'd shards. */

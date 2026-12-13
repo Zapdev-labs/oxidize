@@ -91,8 +91,7 @@ OcError oc_turboquant_quantize(OcTurboQuant *tq, const float *input,
     size_t expected = oc_quantized_size(tq->config.target_type, n);
     if (expected == 0) return OC_ERR_INVALID_ARG;
 
-    /* Apply scale adjustment: pre-scale the input, then pack. This is a
-     * lightweight form of calibration-based rescaling. */
+    /* Apply scale adjustment: pre-scale the input, then pack. */
     float *scaled = NULL;
     const float *src = input;
     if (tq->scale_adjust != 1.0f) {
@@ -107,7 +106,7 @@ OcError oc_turboquant_quantize(OcTurboQuant *tq, const float *input,
     OcError err = oc_quant_pack_row(tq->config.target_type, src, n,
                                     output, expected);
 
-    if (scaled) free(scaled);
+    free(scaled);
     if (err != OC_OK) return err;
 
     *out_size = expected;
@@ -131,7 +130,6 @@ OcError oc_turboquant_quantize(OcTurboQuant *tq, const float *input,
                 sum_abs_err += abs_diff;
                 if (abs_diff > max_err) max_err = abs_diff;
             }
-            /* Accumulate into the running stats. */
             size_t prev_blocks = tq->stats.n_blocks;
             size_t new_blocks  = n / layout.elements_per_block;
             size_t total_blocks = prev_blocks + new_blocks;

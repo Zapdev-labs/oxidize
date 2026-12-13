@@ -139,7 +139,6 @@ OcLoraPlanError oc_lora_plan_application(const char *const *base_tensor_names,
                                           int base_qtype,
                                           OcLoraPlan *out_plan);
 
-/* Free a LoRA plan. */
 void oc_lora_plan_free(OcLoraPlan *plan);
 
 #ifdef __cplusplus

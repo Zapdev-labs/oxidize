@@ -56,7 +56,7 @@ typedef struct OcModelEntry {
     uint64_t           n_params;                           /* general.parameter_count        */
     uint32_t           n_layers;                           /* block_count                     */
     uint32_t           n_embd;                             /* embedding_length                */
-    uint32_t           vocab_size;                         /* from tokenizer.ggml.tokens      */
+    uint32_t           vocab_size;                         /* tokenizer.ggml.n_tokens         */
     time_t             loaded_at;                          /* discovery time (time(NULL))    */
 } OcModelEntry;
 

@@ -53,11 +53,9 @@ typedef struct {
 /* Initialize config with defaults. */
 void oc_batch_config_init(OcBatchConfig *cfg);
 
-/* Create a new engine. */
 OcError oc_batch_engine_init(OcBatchEngine **out, const OcBatchConfig *cfg,
                              uint32_t kv_layers, uint32_t kv_row_len);
 
-/* Destroy the engine. */
 void oc_batch_engine_free(OcBatchEngine *engine);
 
 /* Submit a prompt for processing. Returns the SeqId for tracking. */

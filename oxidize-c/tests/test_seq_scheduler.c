@@ -220,6 +220,51 @@ Test(seq_scheduler, append_token_auto_finish)
     oc_seq_sched_free(s);
 }
 
+Test(seq_scheduler, auto_finish_from_waiting_releases_tokens)
+{
+    OcSeqScheduler *s = NULL;
+    OcSeqSchedulerConfig c = oc_seq_sched_config_default();
+    c.max_batch_size = 4;
+    c.max_total_tokens = 1024;
+    oc_seq_sched_init(&s, c, NULL);
+    uint32_t prompt3[] = {1, 2, 3};
+    OcSeqRequest r = make_request(5, prompt3, 3, 2, 0.0f);
+    oc_seq_sched_add(s, &r);
+    /* Never scheduled: append_token moves it WAITING -> RUNNING. */
+    cr_assert_eq(oc_seq_sched_append_token(s, 5, 100), OC_OK);
+    cr_assert_eq(oc_seq_sched_append_token(s, 5, 101), OC_OK);
+    /* Finished, and no other sequence exists, so no tokens are in use. */
+    cr_assert_eq(oc_seq_sched_running_count(s), 0u);
+    cr_assert_eq(s->total_tokens, 0u);
+    oc_seq_sched_free(s);
+}
+
+Test(seq_scheduler, auto_finish_while_swapped)
+{
+    OcSeqScheduler *s = NULL;
+    OcSeqSchedulerConfig c = oc_seq_sched_config_default();
+    c.max_batch_size = 4;
+    c.max_total_tokens = 10;
+    c.water_level = 0.5f; /* water_mark = 5 */
+    oc_seq_sched_init(&s, c, NULL);
+    uint32_t prompt5[] = {1, 2, 3, 4, 5};
+    OcSeqRequest r = make_request(1, prompt5, 5, 3, 0.0f);
+    oc_seq_sched_add(s, &r);
+    OcSeqBatch batch;
+    oc_seq_sched_schedule(s, &batch);           /* admitted: 5 tokens */
+    oc_seq_sched_append_token(s, 1, 100);       /* 6 tokens > water_mark */
+    oc_seq_sched_schedule(s, &batch);           /* swapped out, too big to restore */
+    cr_assert_eq(s->n_swapped, 1u);
+    cr_assert_eq(oc_seq_sched_running_count(s), 0u);
+    /* The third generated token reaches max_tokens while SWAPPED. */
+    oc_seq_sched_append_token(s, 1, 101);
+    cr_assert_eq(oc_seq_sched_append_token(s, 1, 102), OC_OK);
+    cr_assert_eq(s->n_swapped, 0u);
+    cr_assert_eq(oc_seq_sched_running_count(s), 0u);
+    cr_assert_eq(s->total_tokens, 0u);
+    oc_seq_sched_free(s);
+}
+
 Test(seq_scheduler, append_token_unknown_id)
 {
     OcSeqScheduler *s = NULL;
@@ -390,6 +435,100 @@ Test(seq_scheduler, schedule_with_page_manager)
     OcKvPageStats stats;
     oc_kv_page_stats(mgr, &stats);
     cr_assert(stats.used_pages >= 2u);
+    oc_seq_sched_free(s);
+    oc_kv_page_free_mgr(mgr);
+}
+
+/* A swapped-out sequence holds no KV pages, even when it crosses a page
+ * boundary, and restore gives it exactly the pages its tokens need. */
+Test(seq_scheduler, swapped_sequence_holds_no_pages_until_restored)
+{
+    OcKvPageConfig pc = oc_kv_page_config_default();
+    pc.page_size = 4;
+    pc.head_dim = 2;
+    pc.n_heads = 2;
+    pc.n_layers = 1;
+    pc.max_pages = 16;
+    OcKvPageManager *mgr = NULL;
+    cr_assert_eq(oc_kv_page_init(&mgr, pc), OC_OK);
+    OcSeqScheduler *s = NULL;
+    OcSeqSchedulerConfig c = oc_seq_sched_config_default();
+    c.max_batch_size = 4;
+    c.max_total_tokens = 20;
+    c.water_level = 0.5f; /* water_mark = 10 */
+    cr_assert_eq(oc_seq_sched_init(&s, c, mgr), OC_OK);
+
+    uint32_t prompt_a[7] = {1, 2, 3, 4, 5, 6, 7};
+    uint32_t prompt_b[3] = {1, 2, 3};
+    OcSeqRequest ra = make_request(1, prompt_a, 7, 0, 0.0f);
+    OcSeqRequest rb = make_request(2, prompt_b, 3, 0, 0.0f);
+    oc_seq_sched_add(s, &ra);
+    oc_seq_sched_add(s, &rb);
+    OcSeqBatch batch;
+    oc_seq_sched_schedule(s, &batch);           /* A: 2 pages, B: 1 page */
+    oc_seq_sched_append_token(s, 2, 100);       /* B at 4: 11 > water_mark */
+    oc_seq_sched_schedule(s, &batch);           /* B swapped out */
+    cr_assert_eq(s->n_swapped, 1u);
+    OcKvPageStats st;
+    oc_kv_page_stats(mgr, &st);
+    cr_assert_eq(st.used_pages, 2u, "only A's pages remain, got %u",
+                 st.used_pages);
+
+    /* B crosses the page boundary at 8 while swapped, ending at 9. */
+    for (uint32_t t = 0; t < 5; t++) oc_seq_sched_append_token(s, 2, 101 + t);
+    oc_kv_page_stats(mgr, &st);
+    cr_assert_eq(st.used_pages, 2u, "swapped B took a page: %u used",
+                 st.used_pages);
+
+    cr_assert_eq(oc_seq_sched_finish(s, 1), OC_OK);
+    oc_seq_sched_schedule(s, &batch);           /* B restored */
+    cr_assert_eq(s->n_swapped, 0u);
+    const uint32_t want = (9 + 4 - 1) / 4;      /* ceil(9 tokens / 4) */
+    oc_kv_page_stats(mgr, &st);
+    cr_assert_eq(st.used_pages, want, "restored B: %u pages, want %u",
+                 st.used_pages, want);
+    uint32_t ids[16];
+    size_t n_ids = 0;
+    oc_kv_page_get_seq_pages(mgr, 2, ids, 16, &n_ids);
+    cr_assert_eq(n_ids, (size_t)want);
+
+    oc_seq_sched_free(s);
+    oc_kv_page_free_mgr(mgr);
+}
+
+/* A running sequence holds exactly ceil(tokens / page_size) pages after
+ * every append, the same count prefill and restore allocate, including when
+ * the prompt fills its last page exactly. */
+Test(seq_scheduler, running_sequence_pages_track_token_count)
+{
+    OcKvPageConfig pc = oc_kv_page_config_default();
+    pc.page_size = 4;
+    pc.head_dim = 2;
+    pc.n_heads = 2;
+    pc.n_layers = 1;
+    pc.max_pages = 16;
+    OcKvPageManager *mgr = NULL;
+    cr_assert_eq(oc_kv_page_init(&mgr, pc), OC_OK);
+    OcSeqScheduler *s = NULL;
+    OcSeqSchedulerConfig c = oc_seq_sched_config_default();
+    c.max_batch_size = 4;
+    c.max_total_tokens = 64;
+    cr_assert_eq(oc_seq_sched_init(&s, c, mgr), OC_OK);
+
+    uint32_t prompt[4] = {1, 2, 3, 4};
+    OcSeqRequest r = make_request(1, prompt, 4, 0, 0.0f);
+    oc_seq_sched_add(s, &r);
+    OcSeqBatch batch;
+    oc_seq_sched_schedule(s, &batch);
+    OcKvPageStats st;
+    for (uint32_t tokens = 4; tokens <= 13; tokens++) {
+        if (tokens > 4) oc_seq_sched_append_token(s, 1, 100 + tokens);
+        oc_kv_page_stats(mgr, &st);
+        const uint32_t want = (tokens + 4 - 1) / 4;
+        cr_assert_eq(st.used_pages, want, "%u tokens: %u pages, want %u",
+                     tokens, st.used_pages, want);
+    }
+
     oc_seq_sched_free(s);
     oc_kv_page_free_mgr(mgr);
 }

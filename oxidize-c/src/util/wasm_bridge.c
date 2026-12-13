@@ -49,12 +49,6 @@
 #define OC_WASM_HAS_CLOCK 0
 #endif
 
-/* ─── Host hook table ───────────────────────────────────────────────────── */
-
-/* The OcWasmHostHooks table and oc_wasm_bridge_install_hooks() are declared
- * in the public header (wasm.h) so downstream WASM users can attach a real
- * forward-pass implementation. */
-
 /* ─── Bridge state ──────────────────────────────────────────────────────── */
 
 /* Hidden definition referenced by the public opaque typedef in wasm.h. */
@@ -125,10 +119,8 @@ void oc_wasm_bridge_config_default(OcWasmBridgeConfig *cfg)
 
 /* ─── Memory accounting ───────────────────────────────────────────────── */
 
-/* Track an allocation of `n` bytes against the bridge's accounting. */
 static void track_alloc(OcWasmBridge *br, size_t n)
 {
-    if (!br) return;
     br->alloc_bytes += n;
     if (br->alloc_bytes > br->stats.memory_peak) {
         br->stats.memory_peak = br->alloc_bytes;
@@ -137,7 +129,6 @@ static void track_alloc(OcWasmBridge *br, size_t n)
 
 static void track_free(OcWasmBridge *br, size_t n)
 {
-    if (!br) return;
     if (n > br->alloc_bytes) {
         br->alloc_bytes = 0;
     } else {
@@ -149,7 +140,6 @@ static void track_free(OcWasmBridge *br, size_t n)
  * /proc) we fall back to the internal malloc accounting. */
 static void refresh_memory_used(OcWasmBridge *br)
 {
-    if (!br) return;
     uint64_t rss = oc_mem_rss_bytes();
     /* If RSS is available and non-zero, prefer it (matches Rust core
      * which uses the platform memory API). Otherwise use the bridge's
@@ -184,15 +174,13 @@ OcWasmBridge *oc_wasm_bridge_init(const OcWasmBridgeConfig *cfg)
     br->cancel_requested = false;
     br->alloc_bytes = sizeof(*br);
 
-    /* Normalize queue capacity: must be a power of two, nonzero if the
-     * caller wants a queue. 0 means "no queue" (direct-call mode). */
+    /* Normalize queue capacity to a nonzero power of two; 0 selects
+     * OC_WASM_MSG_QUEUE_CAP. */
     uint32_t qcap = cfg->queue_cap;
     if (qcap == 0) {
         qcap = OC_WASM_MSG_QUEUE_CAP;
     }
-    /* Round up to the next power of two (matches the Rust HashMap's
-     * capacity growth semantics: caller-passed arbitrary values are
-     * tolerated). */
+    /* Round up to the next power of two. */
     if (qcap & (qcap - 1)) {
         uint32_t v = 1;
         while (v < qcap && v != 0) v <<= 1;
@@ -518,7 +506,6 @@ static bool stub_load_model_bytes(const uint8_t *data, size_t len,
 static uint32_t prompt_hash(const char *s)
 {
     uint32_t h = 2166136261u;
-    if (!s) return h;
     while (*s) {
         h ^= (uint8_t)*s++;
         h *= 16777619u;

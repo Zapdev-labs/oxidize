@@ -72,7 +72,8 @@ const char *oc_shard_strategy_name(OcShardStrategy strategy);
  * Free with oc_shard_free. */
 OcError oc_shard_init(const OcShardConfig *config, OcShardManager **out);
 
-/* Free all owned storage and reset state. Safe on NULL / already-freed. */
+/* Free all owned storage and the object itself. Safe on NULL; the pointer
+ * is invalid afterwards, so do not free it twice. */
 void oc_shard_free(OcShardManager *mgr);
 
 /* ─── Assignment ─────────────────────────────────────────────────────── */
@@ -92,9 +93,10 @@ OcError oc_shard_get_assignment(const OcShardManager *mgr,
                                 OcShardInfo *out_info);
 
 /* Copy up to `max` shard assignments for `tensor_name` into `out_array`.
- * Sets *out_count to the number written. Pass NULL for out_array to just
- * count. If `tensor_name` is NULL, returns all assignments across all
- * tensors. */
+ * Sets *out_count to the total number of matching assignments, which can
+ * exceed `max`; only the first min(total, max) are written. Pass NULL for
+ * out_array to just count. If `tensor_name` is NULL, returns all
+ * assignments across all tensors. */
 OcError oc_shard_get_all_assignments(const OcShardManager *mgr,
                                      const char *tensor_name,
                                      OcShardInfo *out_array, uint32_t max,

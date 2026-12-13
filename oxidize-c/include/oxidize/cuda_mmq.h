@@ -1,11 +1,11 @@
 /*
  * cuda_mmq.h — device-resident quantized matvec ("MMQ") entry points.
  *
- * The original CUDA path in cuda.cu dequantized every weight to f32 on the
- * host and uploaded f32 to the device, which costs 8x VRAM for a Q4_K model
- * and 4x the memory traffic per token on a bandwidth-bound GEMV. The kernels
- * behind this header consume the packed GGUF blocks directly, so weights stay
- * quantized in device memory and are dequantized in registers at use time.
+ * Dequantizing every weight to f32 on the host and uploading f32 costs 8x
+ * VRAM for a Q4_K model and 4x the memory traffic per token on a
+ * bandwidth-bound GEMV. The kernels behind this header consume the packed
+ * GGUF blocks directly, so weights stay quantized in device memory and are
+ * dequantized in registers at use time.
  *
  * Supported types cover everything a Q4_K_M file contains — Q4_K (144B/256),
  * Q6_K (210B/256), Q8_0 (34B/32) — plus IQ4_XS (136B/256), Q4_0/Q5_0, and the

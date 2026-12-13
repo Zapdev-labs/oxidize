@@ -160,6 +160,15 @@ Test(ring, stats)
     oc_ring_free(&ring);
 }
 
+Test(ring, stats_on_freed_ring_fails)
+{
+    OcRing ring;
+    oc_ring_init(&ring, 1);
+    oc_ring_free(&ring);
+    OcRingStats stats;
+    cr_assert_eq(oc_ring_stats(&ring, &stats), OC_ERR_MODEL);
+}
+
 Test(ring, barrier)
 {
     OcRing ring;

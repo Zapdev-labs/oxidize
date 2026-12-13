@@ -1,9 +1,8 @@
 /*
  * mesh.c — distributed inference mesh implementation with TCP sockets.
  *
- * Provides peer discovery via TCP connections, broadcast for tensor
- * sharding, and all-reduce for gradient accumulation. When compiled
- * without network support (OC_NO_NETWORK), falls back to single-node stubs.
+ * Provides peer discovery via TCP connections. oc_mesh_broadcast and
+ * oc_mesh_allreduce only accept pending peers; they move no data.
  */
 #define _POSIX_C_SOURCE 200809L
 #ifdef __APPLE__
@@ -98,7 +97,6 @@ static void mesh_accept_pending(OcMesh *mesh)
 OcError oc_mesh_listen(OcMesh *mesh)
 {
     if (!mesh || !mesh->initialized) return OC_ERR_INVALID_ARG;
-    /* Create a TCP listening socket for incoming peer connections. */
     int fd = socket(AF_INET, SOCK_STREAM, 0);
     if (fd < 0) return OC_ERR_IO;
 
@@ -184,7 +182,7 @@ OcError oc_mesh_connect(OcMesh *mesh, const char *addr)
 OcError oc_mesh_broadcast(OcMesh *mesh, const void *data, size_t len,
                           uint32_t layer_idx)
 {
-    (void)data; (void)len; (void)layer_idx;
+    (void)layer_idx;
     if (!mesh || !mesh->initialized || (!data && len > 0))
         return OC_ERR_INVALID_ARG;
     mesh_accept_pending(mesh);
@@ -193,11 +191,10 @@ OcError oc_mesh_broadcast(OcMesh *mesh, const void *data, size_t len,
 
 OcError oc_mesh_allreduce(OcMesh *mesh, float *data, size_t len)
 {
-    (void)data; (void)len;
     if (!mesh || !mesh->initialized || (!data && len > 0))
         return OC_ERR_INVALID_ARG;
     mesh_accept_pending(mesh);
-    /* Single-node: no-op (data is already the full result). */
+    /* No reduction is performed: `data` is returned unchanged. */
     return OC_OK;
 }
 

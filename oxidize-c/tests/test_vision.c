@@ -26,6 +26,33 @@ Test(vision, init_and_encode)
     cr_assert(!enc.initialized);
 }
 
+Test(vision, encode_cls_writes_documented_size)
+{
+    OcVisionEncoder enc;
+    OcVisionConfig cfg = { .image_size=4, .patch_size=2, .hidden_size=4,
+                           .n_layers=1, .n_heads=1, .n_patches=0 };
+    cr_assert_eq(oc_vision_init(&enc, &cfg), OC_OK);
+    const float cls[4] = {1.0f, 2.0f, 3.0f, 4.0f};
+    oc_vision_set_weights(&enc, NULL, NULL, NULL, NULL, cls);
+
+    uint8_t px[16] = {0};
+    OcImage img = { .data=px, .width=4, .height=4, .channels=1,
+                    .format=OC_IMAGE_GRAY };
+    /* With a CLS embedding the output is (n_patches + 1) * hidden_size. */
+    size_t cap = (4 + 1) * 4;
+    float *emb = malloc(cap * sizeof(*emb));
+    cr_assert_not_null(emb);
+    size_t out_len = 0;
+    cr_assert_eq(oc_vision_encode(&enc, &img, emb, &out_len), OC_OK);
+    cr_assert_eq(out_len, cap);
+    for (size_t h = 0; h < 4; h++)
+        cr_assert_float_eq(emb[h], cls[h], 0.0f, "cls[%zu]", h);
+    for (size_t i = 4; i < cap; i++)
+        cr_assert_float_eq(emb[i], 0.0f, 0.0f, "patch value %zu", i);
+    free(emb);
+    oc_vision_free(&enc);
+}
+
 Test(vision, resize)
 {
     uint8_t src_data[] = {0, 64, 128, 255}; /* 2x2 gray */

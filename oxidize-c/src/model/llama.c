@@ -282,7 +282,6 @@ static OcError parse_config(const OcGgufFile *f, const char *arch_str,
     snprintf(prefix, sizeof(prefix), "%s.", arch_str ? arch_str : "llama");
 
     char key[160];
-    /* Build keys with the arch prefix. */
     snprintf(key, sizeof(key), "%svocab_size", prefix);
     cfg->vocab_size  = cfg_u32(f, key, 32000);
     snprintf(key, sizeof(key), "%scontext_length", prefix);
@@ -510,6 +509,10 @@ static OcError parse_config(const OcGgufFile *f, const char *arch_str,
              * Dispatched to arch_forward.c; rope_dim comes from
              * rope.dimension_count metadata (falls back to head_dim). */
             cfg->uses_par_attn = true;
+            /* HF GPTNeoXConfig defaults use_parallel_residual to true. */
+            cfg->use_parallel_residual = true;
+            snprintf(key, sizeof(key), "%suse_parallel_residual", prefix);
+            (void)oc_gguf_metadata_get_bool(f, key, &cfg->use_parallel_residual);
         }
     }
     /* YaRN: read from GGUF metadata if present. */
@@ -849,9 +852,10 @@ static OcError parse_config(const OcGgufFile *f, const char *arch_str,
             cfg->mla_q_rope_dim = cfg_u32(f, key, 64);
             cfg->mla_kv_nope_head_dim = mla_key_len - cfg->mla_q_rope_dim;
             cfg->mla_v_head_dim = cfg->mla_kv_nope_head_dim;
-            /* For MLA, head_dim is the full per-head dim. */
-            cfg->head_dim = mla_key_len;
-            cfg->kv_head_dim = mla_key_len;
+            /* head_dim is the per-head Q/K width (nope + rope); these
+             * GGUFs store the cached latent width (kv_lora + rope) in
+             * attention.key_length instead. */
+            key_len = mla_key_len;
             cfg->n_head_kv = 1; /* MLA uses MQA (single KV head) */
         }
     }
@@ -908,10 +912,6 @@ static OcError parse_config(const OcGgufFile *f, const char *arch_str,
         if (cfg->moe_layer_start == 0) {
             cfg->moe_layer_start = cfg_u32(f, "moe_layer_start", 0);
         }
-        /* Also check hunyuan-specific key. */
-        snprintf(key, sizeof(key), "%smoe_layer_start", prefix);
-        uint32_t mlstart = cfg_u32(f, key, 0);
-        if (mlstart > 0) cfg->moe_layer_start = mlstart;
     }
     return OC_OK;
 }
@@ -1695,8 +1695,8 @@ static OcError resolve_weights(OcLlamaModel *m)
                 }
                 /* QSA indexer weights are bound but optional: the dense
                  * attention path is exact while fewer than indexer_top_k
-                 * positions exist. Missing indexer weights just pin the
-                 * layer to dense attention for now. */
+                 * positions exist. Missing indexer weights pin the layer
+                 * to dense attention. */
             }
             /* Hyper-connection block sanity, both sublayers. */
             if (!L->hc_attn_norm || !L->hc_ffn_norm ||
@@ -1876,7 +1876,6 @@ static OcError resolve_weights(OcLlamaModel *m)
         }
         if (m->cfg.ple_enabled) {
             OcLlamaLayer *P = &m->layers[m->cfg.ple_layer];
-            const uint32_t n_recr = state_index;
             if (!m->per_layer_tok_embd.data ||
                 m->per_layer_tok_embd.cols != m->cfg.ple_embd_dim ||
                 !P->ple_key.data || P->ple_key.rows != hc_dim ||
@@ -1893,7 +1892,6 @@ static OcError resolve_weights(OcLlamaModel *m)
                        "mis-shaped (PLE layer must be a linear layer)");
                 return OC_ERR_TENSOR;
             }
-            (void)n_recr;
         }
     }
     if (m->cfg.is_k2) {
@@ -2481,9 +2479,6 @@ static OcError session_init_kv_impl2(OcLlamaModel *model, OcLlamaSession *out,
                                      const OcKvOptions *opts)
 {
     if (model == NULL || out == NULL) return OC_ERR_INVALID_ARG;
-    /* uses_geglu is fully handled by forward_dense_ffn (GeGLU vs SwiGLU),
-     * so it is NOT rejected here. MLA is handled by forward_mla_attention
-     * with its compressed [c_kv | k_pe] cache. */
     if (model->cfg.num_experts > 0 && model->cfg.expert_intermediate_size == 0) {
         if (model->cfg.n_ff == 0) return OC_ERR_MODEL;
         model->cfg.expert_intermediate_size = model->cfg.n_ff;
@@ -2491,8 +2486,8 @@ static OcError session_init_kv_impl2(OcLlamaModel *model, OcLlamaSession *out,
     memset(out, 0, sizeof(*out));
     out->model = model;
     out->expert_stream = model->expert_stream;
-    /* For MLA, each head has its own K/V (no GQA sharing); for Gemma 4 this is
-     * the max over the two layer geometries. See kv_row_floats_for(). */
+    /* MLA caches the compressed latent; Gemma 4 takes the max over its two
+     * layer geometries. See kv_row_floats_for(). */
     out->kv_row_floats = kv_row_floats_for(model);
     size_t per_layer;
     size_t cache_layers = kv_cache_layer_count(model);
@@ -2851,9 +2846,6 @@ static OcError session_init_kv_impl2(OcLlamaModel *model, OcLlamaSession *out,
             return OC_ERR_OOM;
         }
     }
-    /* KV cache quantization (Q8_0-style: 32-element blocks with f16 scale). */
-    out->pos = 0;
-    out->kv_compress = NULL;
     if (model->live_sessions < UINT32_MAX) model->live_sessions++;
     return OC_OK;
 }
@@ -2926,7 +2918,7 @@ OcError oc_llama_session_fake_fill(OcLlamaSession *sess, int64_t depth)
             }
             /* A real run has fixed the mean of every complete page, and
              * decode then pays the centered q.mu / V-mean terms on each of
-             * them; leaving the tiled pages unfixed made --depth benches
+             * them, so the tiled pages are fixed too or --depth benches would
              * skip that work. Tiled blocks were encoded against their
              * source page's mean, so that is the mean to give them. */
             if (oc_kvrq_centered(q)) {
@@ -3345,10 +3337,10 @@ static void embed_token_into(OcLlamaSession *s, uint32_t token, float *dst)
             dst, s->model->cfg.n_embd);
     }
     /* Gemma scales the token embedding by sqrt(n_embd) once, here — it is a
-     * property of the embedding, not of each RMSNorm. The pre-existing
-     * `norm_scale` handling in forward_layer multiplies every normed
-     * activation instead, which is a different (and for Gemma 4, wrong)
-     * computation; uses_gemma4 takes this path and leaves that one alone. */
+     * property of the embedding, not of each RMSNorm. The `norm_scale`
+     * handling in forward_layer multiplies every normed activation instead,
+     * which is a different (and for Gemma 4, wrong) computation; uses_gemma4
+     * takes this path and leaves that one alone. */
     if (s->model->cfg.uses_gemma4 && s->model->cfg.norm_scale != 1.0f) {
         const float sc = s->model->cfg.norm_scale;
         for (size_t i = 0; i < s->model->cfg.n_embd; i++) dst[i] *= sc;
@@ -3582,9 +3574,8 @@ static void matvec_transpose_acc(const OcWeightView *w, const float *in,
 static OcError forward_layer(OcLlamaSession *s, uint32_t layer);
 static void forward_dense_ffn(OcLlamaSession *s, const OcLlamaLayer *L);
 /* `query_pos` is the position of the query token: attention runs over cached
- * positions [start, query_pos]. Split out from attention_head() so batched
- * prefill can drive many query positions concurrently — the single-token
- * path always passes s->pos. */
+ * positions [start, query_pos]. Batched prefill drives many query positions
+ * concurrently; the single-token path always passes s->pos. */
 static const OcLlamaLayer *layer_for_attn(const OcLlamaSession *s, uint32_t layer)
 {
     if (s->model->mtp.present && layer >= s->model->cfg.n_layer)
@@ -3637,7 +3628,6 @@ static void attention_head_at(const OcLlamaSession *s, uint32_t head,
     } else if (!c->uses_gemma4 && c->layer_is_swa == NULL &&
                c->sliding_window > 0 && c->sliding_window_pattern > 1) {
         if (layer % c->sliding_window_pattern == 1) {
-            /* Sliding window layer: only attend to recent tokens. */
             int64_t sw = (int64_t)c->sliding_window;
             start = (seq_len > sw) ? (seq_len - sw) : 0;
         }
@@ -3814,7 +3804,7 @@ static OcError store_compressed_token(OcLlamaSession *s, uint32_t layer,
 
 /* ─── Flash attention over any cache type ─────────────────────────────── */
 
-/* OC_ATTN_LEGACY=1 restores the per-position f32/q8 kernels (before/after
+/* OC_ATTN_LEGACY=1 selects the per-position f32/q8 kernels (before/after
  * benchmarks). RQ has no legacy path. */
 static bool attn_legacy(void)
 {
@@ -4334,10 +4324,10 @@ static void forward_moe_ffn(OcLlamaSession *s, const OcLlamaLayer *L)
     }
 
     if (!predicted) {
-        /* 1. Router logits: ffn_gate_inp @ normed → [n_slots]. */
+        /* Router logits: ffn_gate_inp @ normed → [n_slots]. */
         matvec(&L->ffn_gate_inp, s->normed, s->router_logits, s->dequant_temp);
 
-        /* 2. Gating: softmax (Qwen3-MoE) or sigmoid (DeepSeek). */
+        /* Gating: softmax (Qwen3-MoE) or sigmoid (DeepSeek). */
         if (!c->expert_gating_sigmoid) {
             float mx = s->router_logits[0];
             for (uint32_t i = 1; i < n_slots; i++) {
@@ -4358,7 +4348,7 @@ static void forward_moe_ffn(OcLlamaSession *s, const OcLlamaLayer *L)
             }
         }
 
-        /* 3. Top-k selection by descending weight (partial selection sort). */
+        /* Top-k selection by descending weight (partial selection sort). */
         for (uint32_t i = 0; i < n_slots; i++) sel[i] = i;
         /* exp_probs_b steers WHICH slots win top-k without changing how much
          * their output counts, so ranking uses logit + bias while the applied
@@ -4394,7 +4384,7 @@ static void forward_moe_ffn(OcLlamaSession *s, const OcLlamaLayer *L)
         }
     }
 
-    /* 4. Renormalize top-k weights (norm_topk_prob).
+    /* Renormalize top-k weights (norm_topk_prob).
      *
      * NOT for zero-expert models: their softmax already spans every slot and
      * routed mass summing to less than 1 is exactly how a token skips work.
@@ -4408,23 +4398,19 @@ static void forward_moe_ffn(OcLlamaSession *s, const OcLlamaLayer *L)
     }
     float routed_scale = c->expert_weights_scale;
 
-    /* 5. Per-expert SwiGLU FFN, accumulated into s->expert_out (zeroed).
-     *    Each expert's down output goes into s->shexp_out (temp, n_embd),
-     *    then is scaled by w and added to s->expert_out. */
+    /* Per-expert SwiGLU FFN, accumulated into s->expert_out (zeroed).
+     * Each expert's down output goes into s->shexp_out (temp, n_embd),
+     * then is scaled by w and added to s->expert_out. */
     memset(s->expert_out, 0, c->n_embd * sizeof(float));
     size_t gate_row_bytes = L->ffn_gate_exps.row_bytes;
     size_t up_row_bytes   = L->ffn_up_exps.row_bytes;
     size_t down_row_bytes = L->ffn_down_exps.row_bytes;
 
-#if defined(OC_MOE_SERIAL)
-    bool grouped = false;
-#else
     bool grouped = s->expert_gate_all && s->expert_up_all &&
                    s->expert_down_all &&
                    L->ffn_gate_exps.qtype != OC_QUANT_F32 &&
                    L->ffn_up_exps.qtype != OC_QUANT_F32 &&
                    L->ffn_down_exps.qtype != OC_QUANT_F32;
-#endif
     uint32_t n_routed = 0;
     for (uint32_t ei = 0; ei < k; ei++)
         if (sel[ei] < n_exp) n_routed++;
@@ -4644,8 +4630,8 @@ static void forward_moe_ffn(OcLlamaSession *s, const OcLlamaLayer *L)
         }
     }
 
-    /* 6. Shared expert (always active, added with weight 1.0). Optional
-     *    sigmoid gate via ffn_gate_inp_shexp (Qwen2-MoE shared_expert_gate). */
+    /* Shared expert (always active, added with weight 1.0). Optional
+     * sigmoid gate via ffn_gate_inp_shexp (Qwen2-MoE shared_expert_gate). */
     if (shexp_fused) {
         /* Computed alongside the routed experts above. */
         memcpy(s->shexp_out, s->expert_down_all + (size_t)n_routed * c->n_embd,
@@ -4686,7 +4672,7 @@ static void forward_moe_ffn(OcLlamaSession *s, const OcLlamaLayer *L)
     if (s->prerouter && layer != UINT32_MAX)
         (void)oc_prerouter_commit(s->prerouter, layer, s->normed, sel, k);
 
-    /* 7. Residual add: x += ffn_out. */
+    /* Residual add: x += ffn_out. */
     for (size_t i = 0; i < c->n_embd; i++) s->x[i] += s->expert_out[i];
 }
 
@@ -4712,20 +4698,20 @@ static void forward_mla_attention(OcLlamaSession *s, uint32_t layer)
     uint32_t v_hd = c->mla_v_head_dim;
     uint32_t q_hd = c->head_dim;
 
-    /* 1. Q down-projection: q_a_proj @ normed → c_q [q_lora] */
+    /* Q down-projection: q_a_proj @ normed → c_q [q_lora] */
     matvec(&L->mla_q_a, s->normed, s->mla_c_q, s->dequant_temp);
 
-    /* 2. RMSNorm c_q with q_a_norm. */
+    /* RMSNorm c_q with q_a_norm. */
     oc_rms_norm_f32(s->mla_c_q, L->mla_q_a_norm, s->mla_c_q,
                     q_lora, c->rms_norm_eps);
 
-    /* 3. Q up-projection: q_b_proj @ c_q → q_full [n_head * q_hd] */
+    /* Q up-projection: q_b_proj @ c_q → q_full [n_head * q_hd] */
     matvec(&L->mla_q_b, s->mla_c_q, s->mla_q_full, s->dequant_temp);
 
-    /* 4. KV down-projection: kv_a_proj_with_mqa @ normed → kv_compressed */
+    /* KV down-projection: kv_a_proj_with_mqa @ normed → kv_compressed */
     matvec(&L->mla_kv_a_mqa, s->normed, s->mla_kv_compressed, s->dequant_temp);
 
-    /* 5. RMSNorm the kv_lora portion of kv_compressed. */
+    /* RMSNorm the kv_lora portion of kv_compressed. */
     oc_rms_norm_f32(s->mla_kv_compressed, L->mla_kv_a_norm,
                     s->mla_c_kv, kv_lora, c->rms_norm_eps);
     memcpy(s->mla_kv_compressed, s->mla_c_kv, kv_lora * sizeof(float));
@@ -4745,7 +4731,7 @@ static void forward_mla_attention(OcLlamaSession *s, uint32_t layer)
                                       &rope_amp, &attn_scale);
     }
 
-    /* 6. RoPE on k_pe (the trailing q_rope slots of kv_compressed).
+    /* RoPE on k_pe (the trailing q_rope slots of kv_compressed).
      *
      * YaRN changes the ROTATION FREQUENCIES, not just an amplitude, so it is
      * still required here even for LongCat where the amplitude cancels to
@@ -4760,7 +4746,7 @@ static void forward_mla_attention(OcLlamaSession *s, uint32_t layer)
         oc_apply_rope_f32(k_pe, k_pe, q_rope, q_rope, s->pos, c->rope_theta);
     }
 
-    /* 7. Cache the LATENT, not the expanded per-head K/V.
+    /* Cache the LATENT, not the expanded per-head K/V.
      *
      * The obvious implementation decompresses c_kv into 64 heads of K and V
      * and caches those: 64 * 192 floats for K plus the same for V, i.e.
@@ -4783,7 +4769,7 @@ static void forward_mla_attention(OcLlamaSession *s, uint32_t layer)
     memcpy(latent_row, s->mla_c_kv, kv_lora * sizeof(float));
     memcpy(latent_row + kv_lora, k_pe, q_rope * sizeof(float));
 
-    /* 8. RoPE on q_pe (the trailing q_rope slots of each q head). Must match
+    /* RoPE on q_pe (the trailing q_rope slots of each q head). Must match
      * the k_pe treatment above exactly, or Q and K rotate apart. */
     for (uint32_t h = 0; h < n_head; h++) {
         float *q_pe = s->mla_q_full + h * q_hd + k_nope_hd;
@@ -4796,7 +4782,7 @@ static void forward_mla_attention(OcLlamaSession *s, uint32_t layer)
         }
     }
 
-    /* 9. Attention, scoring against the cached latent.
+    /* Attention, scoring against the cached latent.
      *
      * The position loop is OUTER and the head loop INNER. That ordering is
      * the whole point: all 64 heads score against the SAME cached row, so a
@@ -4865,7 +4851,7 @@ static void forward_mla_attention(OcLlamaSession *s, uint32_t layer)
         matvec(&v_b_h, ctx, s->attn_out + (size_t)h * v_hd, s->dequant_temp);
     }
 
-    /* 10. Output projection. */
+    /* Output projection. */
     matvec(&L->attn_output, s->attn_out, s->normed, s->dequant_temp);
     oc_attn_add_f32(s->x, s->normed, n_embd);
 }
@@ -4966,7 +4952,6 @@ static void forward_qwen35_full_attention_w(OcLlamaSession *s,
 {
     const OcLlamaConfig *c = &s->model->cfg;
     const size_t head_dim = weights->head_dim;
-    const size_t kv_dim = (size_t)weights->n_head_kv * head_dim;
 
     if (weights->attn_q.qtype != OC_QUANT_F32 &&
         weights->attn_k.qtype != OC_QUANT_F32 &&
@@ -5024,9 +5009,8 @@ static void forward_qwen35_full_attention_w(OcLlamaSession *s,
         memcpy(s->q + (size_t)head * head_dim, s->qwen35_conv_output,
                head_dim * sizeof(float));
         /* YaRN when the GGUF asks for it. qwen35 ships
-         * rope.scaling.type=yarn (factor 4, original_context 262144) and this
-         * path used to call the unscaled RoPE, silently ignoring cfg's
-         * yarn_factor -- fine at short positions, wrong past orig_ctx.
+         * rope.scaling.type=yarn (factor 4, original_context 262144);
+         * unscaled RoPE is fine at short positions but wrong past orig_ctx.
          * attn_factor -1 selects the standard mscale = 1 + 0.1*ln(factor),
          * matching llama.cpp's rope_yarn() with its default attn_factor 1.0.
          * The helper falls back to plain RoPE when yarn_factor <= 1. */
@@ -5066,7 +5050,6 @@ static void forward_qwen35_full_attention_w(OcLlamaSession *s,
                           c->yarn_factor, c->yarn_orig_ctx, -1.0f);
     }
 
-    (void)kv_dim;
     kv_store_pos(s, weights->kv_cache_index, s->pos, s->k, s->v,
                  s->dequant_temp);
 
@@ -5152,7 +5135,7 @@ static OcError forward_layer(OcLlamaSession *s, uint32_t layer)
 {
     const OcLlamaConfig *c = &s->model->cfg;
     OcLlamaLayer *L = &s->model->layers[layer];
-    /* Per-layer geometry (see attention_head). */
+    /* Per-layer geometry (see attention_head_at). */
     size_t hd = L->head_dim ? (size_t)L->head_dim : (size_t)c->head_dim;
     const uint32_t n_kv = L->n_head_kv ? L->n_head_kv : c->n_head_kv;
     const uint32_t rope_dim = L->head_dim ? L->rope_dim : c->rope_dim;
@@ -5356,7 +5339,6 @@ static OcError forward_layer(OcLlamaSession *s, uint32_t layer)
         }
         }
 
-        /* KV cache write at position `pos`. */
         if (!use_compressed_attn(s, layer))
             kv_store_pos(s, layer, s->pos, s->k, s->v, s->dequant_temp);
 
@@ -5372,7 +5354,6 @@ static OcError forward_layer(OcLlamaSession *s, uint32_t layer)
             const size_t nq = (size_t)c->n_head * hd;
             if (c->attn_gate_kind == OC_ATTN_GATE_SOFTPLUS_LN2) {
                 /* Already applied per head by attention_decode_layer. */
-                (void)nq;
             } else {
                 for (size_t i = 0; i < nq; i++)
                     s->attn_out[i] *= qwen35_sigmoid(s->muse_gate[i]);
@@ -6443,7 +6424,7 @@ static void prefill_moe_ffn(OcLlamaSession *s, const OcLlamaLayer *L,
     const float routed_scale = c->expert_weights_scale;
     uint32_t layer = moe_layer_index(s, L);
 
-    /* 1. Router logits for every token in one matmul. */
+    /* Router logits for every token in one matmul. */
     double t_r0 = pf_now();
     mm_batch(&L->ffn_gate_inp, b->normed, b->n_embd, b->router, b->n_slots,
              n, b);
@@ -6453,8 +6434,8 @@ static void prefill_moe_ffn(OcLlamaSession *s, const OcLlamaLayer *L,
     memset(b->ex_fill, 0, n_slots * sizeof(uint32_t));
     for (uint32_t e = 0; e <= n_slots; e++) b->ex_off[e] = 0;
 
-    /* 2-4. Gating, top-k and weight normalization, per token. Identical to
-     *      the single-token path — this is cheap and touches no weights. */
+    /* Gating, top-k and weight normalization, per token. Identical to the
+     * single-token path — this is cheap and touches no weights. */
     for (size_t j = 0; j < n; j++) {
         float *rl = b->router + j * b->n_slots;
         if (!c->expert_gating_sigmoid) {
@@ -6548,7 +6529,7 @@ static void prefill_moe_ffn(OcLlamaSession *s, const OcLlamaLayer *L,
         }
     }
 
-    /* 5. Counting sort of (token, weight) pairs into per-expert groups. */
+    /* Counting sort of (token, weight) pairs into per-expert groups. */
     for (uint32_t e = 0; e < n_slots; e++) b->ex_off[e + 1] += b->ex_off[e];
     for (size_t j = 0; j < n; j++) {
         for (uint32_t i = 0; i < k; i++) {
@@ -6559,7 +6540,7 @@ static void prefill_moe_ffn(OcLlamaSession *s, const OcLlamaLayer *L,
         }
     }
 
-    /* 6. One pass per expert over all of its tokens. */
+    /* One pass per expert over all of its tokens. */
     const size_t gate_rb = L->ffn_gate_exps.row_bytes;
     const size_t up_rb   = L->ffn_up_exps.row_bytes;
     const size_t down_rb = L->ffn_down_exps.row_bytes;
@@ -6673,7 +6654,7 @@ static void prefill_moe_ffn(OcLlamaSession *s, const OcLlamaLayer *L,
         g_pf_t.scatter += pf_now() - t_s0;
     }
 
-    /* 7. Shared expert (always active), batched over every token. */
+    /* Shared expert (always active), batched over every token. */
     if (L->ffn_gate_shexp.data != NULL && L->ffn_up_shexp.data != NULL &&
         L->ffn_down_shexp.data != NULL) {
         mm_batch(&L->ffn_gate_shexp, b->normed, b->n_embd, b->ffn_a, b->ffw,
@@ -6722,7 +6703,7 @@ static void prefill_moe_ffn(OcLlamaSession *s, const OcLlamaLayer *L,
         }
     }
 
-    /* 8. Residual add. */
+    /* Residual add. */
     for (size_t j = 0; j < n; j++) {
         const float *src = b->expert_out + j * b->n_embd;
         float *dst = b->x + j * b->n_embd;
@@ -6993,7 +6974,6 @@ static void attention_few_rows_slice(size_t begin, size_t end, size_t tid,
         const float *qs[OC_FEW_Q_MAX];
         float *outs[OC_FEW_Q_MAX];
         float run_max[OC_FEW_Q_MAX], run_sum[OC_FEW_Q_MAX];
-        int64_t qpos[OC_FEW_Q_MAX];
         size_t nq = 0;
         for (size_t t = 0; t < j->n; t++) {
             for (uint32_t g = 0; g < j->group; g++) {
@@ -7002,7 +6982,6 @@ static void attention_few_rows_slice(size_t begin, size_t end, size_t tid,
                 outs[nq] = j->b->attn_out + t * j->b->n_qo + (size_t)h * hd;
                 run_max[nq] = -INFINITY;
                 run_sum[nq] = 0.0f;
-                qpos[nq] = j->pos0 + (int64_t)t;
                 for (size_t i = 0; i < hd; i++) outs[nq][i] = 0.0f;
                 nq++;
             }
@@ -7054,7 +7033,6 @@ static void attention_few_rows_slice(size_t begin, size_t end, size_t tid,
             }
         }
         for (size_t q = 0; q < nq; q++) {
-            (void)qpos[q];
             if (run_sum[q] > 0.0f)
                 oc_attn_scale_f32(outs[q], 1.0f / run_sum[q], hd);
             if (j->mgate != NULL) {
@@ -7328,7 +7306,7 @@ static void prefill_qwen35_attention(OcLlamaSession *s, uint32_t layer,
     /* Per-token QK-norm + RoPE + KV store. Every token is independent, and at
      * a 512-token chunk this is 512*24 head-sized RMSNorms — enough that
      * running it on one thread showed up as half the cost of the whole
-     * full-attention layer. Each worker needs its own head-sized scratch, so
+     * full-attention layer. Each worker needs its own scratch, so
      * reserve it up front (a failure inside the region could not be reported)
      * and fall back to serial if the pool cannot provide it. */
     const uint32_t qk_rope_len =
@@ -7340,11 +7318,11 @@ static void prefill_qwen35_attention(OcLlamaSession *s, uint32_t layer,
         (void)rope_row(s, L->rope_theta, qk_rope_len,
                        pos0 + (int64_t)n - 1, &rs0);
     Qwen35QkJob qjob = { s, b, L, pos0, hd, kvdim, c->n_head, L->n_head_kv,
-                         c->n_head_kv, (size_t)qdim, c->rms_norm_eps,
+                         c->n_head_kv, qdim, c->rms_norm_eps,
                          c->n_ctx, qk_rope_len,
                          c->yarn_factor, c->yarn_orig_ctx,
                          c->rope_norm_pairs };
-    const size_t qk_scratch = hd * sizeof(float);
+    const size_t qk_scratch = 3 * hd * sizeof(float);
     bool qk_serial = false;
     const size_t nt = oc_parallel_n_threads();
     for (size_t t = 0; t < nt; t++) {
@@ -7562,7 +7540,7 @@ static OcError prefill_qwen4exp_attention(OcLlamaSession *s, uint32_t layer,
         (void)rope_row(s, L->rope_theta, qk_rope_len,
                        pos0 + (int64_t)n - 1, &rs0);
     Qwen35QkJob qjob = { s, b, L, pos0, hd, kvdim, c->n_head, L->n_head_kv,
-                         c->n_head_kv, (size_t)qdim, c->rms_norm_eps,
+                         c->n_head_kv, qdim, c->rms_norm_eps,
                          c->n_ctx, qk_rope_len,
                          c->yarn_factor, c->yarn_orig_ctx,
                          c->rope_norm_pairs };
@@ -8045,7 +8023,7 @@ static OcError k2_mtp_prefill_chunk(OcLlamaSession *s, PrefillBuf *b,
                                     int64_t pos0);
 
 /* Whether the batched path covers this model. Everything it does not cover
- * falls back to the per-token loop, which is unchanged. MLA, Gemma 4's dual
+ * falls back to the per-token loop. MLA, Gemma 4's dual
  * geometry (per-layer head_dim / k_eq_v aliasing) and the LayerNorm archs
  * with their own forward passes each need their own batched form; none of
  * them is the MoE prefill case this targets. */
@@ -8133,7 +8111,7 @@ static OcError prefill_impl(OcLlamaSession *sess, const uint32_t *tokens,
                                 first_logit, cb, ud);
 
     /* Fall back to the per-token path when batching cannot help or is not
-     * supported: identical results, just the old speed. A one-token prefill
+     * supported: identical results at per-token speed. A one-token prefill
      * of a supported model is the normal call, so that case stays at DEBUG. */
     const int unsupported = !prefill_batch_supported(m);
     const int single = n_tokens < 2 && sess->k2mtp == NULL;
@@ -8228,7 +8206,6 @@ static OcError prefill_impl(OcLlamaSession *sess, const uint32_t *tokens,
                 for (size_t i = 0; i < m->cfg.n_embd; i++)
                     sess->normed[i] *= m->cfg.norm_scale;
             }
-            sess->last_token = tokens[n_tokens - 1];
             matvec(&m->output, sess->normed, logits_out, sess->dequant_temp);
             /* Mirrors the per-token path: scale, then softcap. */
             if (m->cfg.logit_scale > 0.0f && m->cfg.logit_scale != 1.0f) {
@@ -9330,9 +9307,9 @@ OcError oc_batch_session_init(OcLlamaModel *model, size_t max_seqs,
     out->max_seqs = max_seqs;
     if (model->cfg.uses_mla) {
         /* Must agree with kv_row_floats_for(): the latent, not the expanded
-         * per-head K/V. Sizing this the old way allocated 12288 floats per
-         * row per sequence -- about 76 GB for a 2-sequence 8k-context
-         * LongCat batch, against the 3.6 GB the latent needs. */
+         * per-head K/V. The expanded form is 12288 floats per row per
+         * sequence -- about 76 GB for a 2-sequence 8k-context LongCat
+         * batch, against the 3.6 GB the latent needs. */
         out->kv_row_floats = kv_row_floats_for(model);
     } else {
         out->kv_row_floats = (size_t)model->cfg.n_head_kv * model->cfg.kv_head_dim;
@@ -9424,18 +9401,15 @@ OcError oc_batch_forward(OcBatchSession *bs, OcBatchSeq *seqs)
     exl3_compute_error = OC_OK;
     if (bs == NULL || seqs == NULL) return OC_ERR_INVALID_ARG;
     OcLlamaModel *m = bs->model;
-    /* Process each active sequence sequentially through the same weights.
-     * This is a simple batch implementation - true parallel batch (multiple
-     * sequences through the same matvec) requires a batched matvec. */
+    /* Each active sequence runs sequentially through the same weights; no
+     * batched matvec shares a weight read across sequences. */
     for (size_t s = 0; s < bs->max_seqs; s++) {
         if (!seqs[s].active) continue;
         if (seqs[s].pos < 0 || (uint64_t)seqs[s].pos >= m->cfg.n_ctx)
             return OC_ERR_INVALID_ARG;
-        /* Set up a temporary session view sharing the workspace. */
-        /* Zeroed, not just field-by-field assigned: this struct has grown
-         * several times (MLA scratch, Q8 KV code/scale pointers) and each
-         * time the un-assigned tail became stack garbage that the forward
-         * pass then wrote through. kv_type 0 is OC_KV_F32, which is what the
+        /* Temporary session view sharing the workspace. Zeroed so every field
+         * not assigned below is NULL/0 rather than stack garbage the forward
+         * pass would write through. kv_type 0 is OC_KV_F32, which is what the
          * batch path uses. */
         OcLlamaSession tmp;
         memset(&tmp, 0, sizeof tmp);
@@ -9474,7 +9448,6 @@ OcError oc_batch_forward(OcBatchSession *bs, OcBatchSeq *seqs)
         tmp.mla_run_max = bs->mla_run_max;
         tmp.mla_run_sum = bs->mla_run_sum;
 
-        /* Embed and forward. */
         embed_token(&tmp, seqs[s].token);
         for (uint32_t l = 0; l < m->cfg.n_layer; l++) {
             OcError error = forward_layer(&tmp, l);

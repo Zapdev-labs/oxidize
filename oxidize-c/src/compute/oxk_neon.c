@@ -7,7 +7,7 @@
  * multiply-accumulate the scalar reference performs is performed in integer
  * arithmetic here too (int8 → int16 widening multiply, pairwise accumulate
  * into int32), and the surrounding f32 expressions are evaluated in scalar C
- * in the same source order as oxk.c. Q6_K is the single documented exception.
+ * in the same source order as oxk.c.
  *
  * Per CONTRIBUTING.md intrinsics stay confined to the ISA-specific kernel
  * files; this file contains all of the NEON intrinsics for OXK.
@@ -83,17 +83,17 @@ float oc_oxk_dot_q4_0_q8_0_neon(const uint8_t *row, size_t blocks,
         float dw = oc_oxk_f16_le_to_f32(wb);
         float dq = oc_oxk_f16_le_to_f32(qb);
 
-        /* 16 packed bytes → 32 nibbles. Nibble i's low half pairs with the
-         * even-indexed activation qv[2i], the high half with qv[2i+1], so
-         * de-interleave the 32 activations into even/odd halves. */
+        /* 16 packed bytes → 32 nibbles. GGUF Q4_0 splits the block into
+         * halves: the low nibble of byte i is element i, the high nibble is
+         * element i+16. */
         uint8x16_t packed = vld1q_u8(wb + 2);
         int8x16_t lo = vsubq_s8(vreinterpretq_s8_u8(vandq_u8(packed, nib)), bias);
         int8x16_t hi = vsubq_s8(vreinterpretq_s8_u8(vshrq_n_u8(packed, 4)), bias);
 
-        int8x16x2_t qv = vld2q_s8((const int8_t *)(qb + 2));
+        const int8_t *qv = (const int8_t *)(qb + 2);
 
-        int32_t isum = oc_neon_dot16(lo, qv.val[0]) +
-                       oc_neon_dot16(hi, qv.val[1]);
+        int32_t isum = oc_neon_dot16(lo, vld1q_s8(qv)) +
+                       oc_neon_dot16(hi, vld1q_s8(qv + 16));
 
         sum += dw * dq * (float)isum;
     }
@@ -120,13 +120,13 @@ float oc_oxk_dot_q4_1_q8_0_neon(const uint8_t *row, size_t blocks,
         int8x16_t lo = vreinterpretq_s8_u8(vandq_u8(packed, nib));
         int8x16_t hi = vreinterpretq_s8_u8(vshrq_n_u8(packed, 4));
 
+        /* Same half-split layout as Q4_0. */
         const int8_t *qraw = (const int8_t *)(qb + 2);
-        int8x16x2_t qv = vld2q_s8(qraw);
+        int8x16_t q0 = vld1q_s8(qraw);
+        int8x16_t q1 = vld1q_s8(qraw + 16);
 
-        int32_t dot_prod = oc_neon_dot16(lo, qv.val[0]) +
-                           oc_neon_dot16(hi, qv.val[1]);
-        int32_t q8_sum = oc_neon_hsum_s8(vld1q_s8(qraw)) +
-                         oc_neon_hsum_s8(vld1q_s8(qraw + 16));
+        int32_t dot_prod = oc_neon_dot16(lo, q0) + oc_neon_dot16(hi, q1);
+        int32_t q8_sum = oc_neon_hsum_s8(q0) + oc_neon_hsum_s8(q1);
 
         sum += dw * dq * (float)dot_prod + mw * dq * (float)q8_sum;
     }
@@ -154,6 +154,7 @@ float oc_oxk_dot_q4_k_q8_k_neon(const uint8_t *row, size_t blocks,
         const int8_t  *q8v   = (const int8_t *)(qb + 4);
         const uint8_t *bsums = qb + 4 + 256;
 
+        int32_t pos = 0, min_acc = 0;
         for (int gp = 0; gp < 4; gp++) {
             uint8_t sc1, m1, sc2, m2;
             oc_oxk_get_scale_min_k4((unsigned)(gp * 2),     scales, &sc1, &m1);
@@ -177,12 +178,13 @@ float oc_oxk_dot_q4_k_q8_k_neon(const uint8_t *row, size_t blocks,
             int32_t bs2 = oc_oxk_read_q8_k_bsum(bsums, (size_t)(gp * 4 + 2)) +
                           oc_oxk_read_q8_k_bsum(bsums, (size_t)(gp * 4 + 3));
 
-            /* Same f32 op sequence as the scalar reference (no FMA folding:
-             * -ffp-contract is not enabled for this build). */
-            float term1 = dw * dq * (float)sc1 * (float)sum1 - dw * dmin * dq * (float)m1 * (float)bs1;
-            float term2 = dw * dq * (float)sc2 * (float)sum2 - dw * dmin * dq * (float)m2 * (float)bs2;
-            sum += term1 + term2;
+            pos     += (int32_t)sc1 * sum1 + (int32_t)sc2 * sum2;
+            min_acc += (int32_t)m1  * bs1  + (int32_t)m2  * bs2;
         }
+
+        /* Same f32 op sequence as the scalar reference (no FMA folding:
+         * the build passes -ffp-contract=off). */
+        sum += dw * dq * (float)pos - dmin * dq * (float)min_acc;
     }
     return sum;
 }
@@ -209,6 +211,7 @@ float oc_oxk_dot_q5_k_q8_k_neon(const uint8_t *row, size_t blocks,
         const int8_t  *q8v   = (const int8_t *)(qb + 4);
         const uint8_t *bsums = qb + 4 + 256;
 
+        int32_t pos = 0, min_acc = 0;
         for (int gp = 0; gp < 4; gp++) {
             uint8_t sc1, m1, sc2, m2;
             oc_oxk_get_scale_min_k4((unsigned)(gp * 2),     scales, &sc1, &m1);
@@ -254,10 +257,11 @@ float oc_oxk_dot_q5_k_q8_k_neon(const uint8_t *row, size_t blocks,
             int32_t bs2 = oc_oxk_read_q8_k_bsum(bsums, (size_t)(gp * 4 + 2)) +
                           oc_oxk_read_q8_k_bsum(bsums, (size_t)(gp * 4 + 3));
 
-            float term1 = dw * dq * (float)sc1 * (float)sum1 - dw * dmin * dq * (float)m1 * (float)bs1;
-            float term2 = dw * dq * (float)sc2 * (float)sum2 - dw * dmin * dq * (float)m2 * (float)bs2;
-            sum += term1 + term2;
+            pos     += (int32_t)sc1 * sum1 + (int32_t)sc2 * sum2;
+            min_acc += (int32_t)m1  * bs1  + (int32_t)m2  * bs2;
         }
+
+        sum += dw * dq * (float)pos - dmin * dq * (float)min_acc;
     }
     return sum;
 }
@@ -265,18 +269,16 @@ float oc_oxk_dot_q5_k_q8_k_neon(const uint8_t *row, size_t blocks,
 /* ─── Q6_K × Q8_K ───────────────────────────────────────────────────────── */
 
 /*
- * PARITY CAVEAT (the one deviation in this file): the scalar reference adds
- * one f32 term per element. Here each 16-element scale group is reduced in
- * int32 and contributes a single f32 multiply-add, so the f32 addition tree
- * differs. Results agree to ~1e-6 relative; the NEON form is the more
- * accurate of the two (fewer roundings), but it is NOT bit-exact.
+ * Mirrors the scalar reference: q stays unsigned (0..63) and the -32 offset
+ * is folded out through the activation's stored block sums,
+ * sum(sc*(q-32)*a) = sum(sc*q*a) - 32*sum(sc*bsum), so the whole block
+ * reduces in int32 and takes one f32 multiply.
  */
 float oc_oxk_dot_q6_k_q8_k_neon(const uint8_t *row, size_t blocks,
                                 const uint8_t *q8)
 {
     const uint8x16_t nib  = vdupq_n_u8(0x0F);
     const uint8x16_t mask2 = vdupq_n_u8(0x03);
-    const int8x16_t  bias = vdupq_n_s8(32);
 
     float sum = 0.0f;
     for (size_t b = 0; b < blocks; b++) {
@@ -289,8 +291,10 @@ float oc_oxk_dot_q6_k_q8_k_neon(const uint8_t *row, size_t blocks,
         const uint8_t *qb = q8 + b * OC_OXK_BLOCK_Q8_K_SIZE;
         float dq;
         memcpy(&dq, qb, 4);
-        const int8_t *q8v = (const int8_t *)(qb + 4);
+        const int8_t  *q8v   = (const int8_t *)(qb + 4);
+        const uint8_t *bsums = qb + 4 + 256;
 
+        int32_t pos = 0, minc = 0;
         for (int n = 0; n < 2; n++) {
             const uint8_t *ql_chunk = ql + n * 64;
             const uint8_t *qh_chunk = qh + n * 32;
@@ -304,14 +308,15 @@ float oc_oxk_dot_q6_k_q8_k_neon(const uint8_t *row, size_t blocks,
                 uint8x16_t c = vld1q_u8(ql_chunk + 32 + l0);
                 uint8x16_t h = vld1q_u8(qh_chunk + l0);
 
-                int8x16_t q1 = vsubq_s8(vreinterpretq_s8_u8(vorrq_u8(
-                    vandq_u8(a, nib), vshlq_n_u8(vandq_u8(h, mask2), 4))), bias);
-                int8x16_t q2 = vsubq_s8(vreinterpretq_s8_u8(vorrq_u8(
-                    vandq_u8(c, nib), vshlq_n_u8(vandq_u8(vshrq_n_u8(h, 2), mask2), 4))), bias);
-                int8x16_t q3 = vsubq_s8(vreinterpretq_s8_u8(vorrq_u8(
-                    vshrq_n_u8(a, 4), vshlq_n_u8(vandq_u8(vshrq_n_u8(h, 4), mask2), 4))), bias);
-                int8x16_t q4 = vsubq_s8(vreinterpretq_s8_u8(vorrq_u8(
-                    vshrq_n_u8(c, 4), vshlq_n_u8(vshrq_n_u8(h, 6), 4))), bias);
+                /* 0..63 — still representable as a non-negative int8. */
+                int8x16_t q1 = vreinterpretq_s8_u8(vorrq_u8(
+                    vandq_u8(a, nib), vshlq_n_u8(vandq_u8(h, mask2), 4)));
+                int8x16_t q2 = vreinterpretq_s8_u8(vorrq_u8(
+                    vandq_u8(c, nib), vshlq_n_u8(vandq_u8(vshrq_n_u8(h, 2), mask2), 4)));
+                int8x16_t q3 = vreinterpretq_s8_u8(vorrq_u8(
+                    vshrq_n_u8(a, 4), vshlq_n_u8(vandq_u8(vshrq_n_u8(h, 4), mask2), 4)));
+                int8x16_t q4 = vreinterpretq_s8_u8(vorrq_u8(
+                    vshrq_n_u8(c, 4), vshlq_n_u8(vshrq_n_u8(h, 6), 4)));
 
                 int base = n * 128 + l0;
                 int32_t s1 = oc_neon_dot16(q1, vld1q_s8(q8v + base));
@@ -319,12 +324,16 @@ float oc_oxk_dot_q6_k_q8_k_neon(const uint8_t *row, size_t blocks,
                 int32_t s3 = oc_neon_dot16(q3, vld1q_s8(q8v + base + 64));
                 int32_t s4 = oc_neon_dot16(q4, vld1q_s8(q8v + base + 96));
 
-                sum += dw * dq * (float)sc_chunk[is + 0] * (float)s1;
-                sum += dw * dq * (float)sc_chunk[is + 2] * (float)s2;
-                sum += dw * dq * (float)sc_chunk[is + 4] * (float)s3;
-                sum += dw * dq * (float)sc_chunk[is + 6] * (float)s4;
+                pos += (int32_t)sc_chunk[is + 0] * s1 +
+                       (int32_t)sc_chunk[is + 2] * s2 +
+                       (int32_t)sc_chunk[is + 4] * s3 +
+                       (int32_t)sc_chunk[is + 6] * s4;
             }
         }
+        for (int g = 0; g < 16; g++)
+            minc += (int32_t)sc[g] *
+                    (int32_t)oc_oxk_read_q8_k_bsum(bsums, (size_t)g);
+        sum += dw * dq * (float)(pos - 32 * minc);
     }
     return sum;
 }

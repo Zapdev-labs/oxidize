@@ -1,6 +1,7 @@
 /* test_backend.c — Backend interface tests. */
 #include <criterion/criterion.h>
 #include "oxidize/backend.h"
+#include "oxidize/vk.h"
 #include <string.h>
 
 Test(backend, type_name_all)
@@ -49,6 +50,21 @@ Test(backend, detect_cuda)
     /* In the dependency-free C11 port (no OC_CUDA), CUDA is unavailable. */
     cr_assert_str_eq(info.name, "cuda");
     /* available depends on build; just verify the call succeeds. */
+}
+
+/* Vulkan is usable exactly when the Vulkan runtime can open a device: never
+ * in the default build, and on a GPU host in an OC_VULKAN build. */
+Test(backend, detect_vulkan_matches_runtime)
+{
+    OcVk *vk = NULL;
+    const bool can_open = oc_vk_init(&vk) == OC_OK;
+    oc_vk_free(vk);
+
+    OcBackendInfo info;
+    cr_assert_eq(oc_backend_detect(OC_BACKEND_VULKAN, &info), OC_OK);
+    cr_assert_eq(info.available, can_open,
+                 "detect says available=%d, but oc_vk_init %s",
+                 (int)info.available, can_open ? "opened a device" : "failed");
 }
 
 Test(backend, detect_all)

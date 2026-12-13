@@ -74,6 +74,14 @@ typedef struct OcQwenModel {
     float         *tok_emb;       /* [vocab_size, hidden_dim] */
     float         *output_norm;   /* [hidden_dim] */
     float         *output;        /* [vocab_size, hidden_dim] (NULL if tied) */
+    /* Decode KV cache, [n_layers][kv_cache_cap][n_kv_heads * head_dim],
+     * allocated by the first forward and freed by oc_qwen_free().
+     * kv_cache_cap is config.max_position; once that many tokens are
+     * decoded the forward returns OC_ERR_INVALID_ARG. */
+    float         *kv_cache_k;
+    float         *kv_cache_v;
+    size_t         kv_cache_cap;
+    size_t         kv_seq_len;
     bool           initialized;
 } OcQwenModel;
 

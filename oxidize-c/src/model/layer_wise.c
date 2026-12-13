@@ -189,12 +189,9 @@ OcError oc_lw_forward_single(OcLayerWiseState *state,
     /* Run layers one at a time, loading/unloading as needed. */
     for (size_t li = 0; li < state->n_layers && li < oc_inf_model_kv_layer_count(m); li++) {
         /* Ensure this layer is loaded. */
-        if (li < state->n_layers) {
-            oc_lw_load_layer(state, (uint32_t)li);
-            state->current_layer = (uint32_t)li;
-        }
+        oc_lw_load_layer(state, (uint32_t)li);
+        state->current_layer = (uint32_t)li;
 
-        /* Run just this layer. */
         oc_inf_model_run_layer_range(m, li, li + 1, pos);
 
         /* Unload if we're over budget (except the last layer). */
@@ -244,7 +241,6 @@ OcError oc_lw_forward_normed_hidden(OcLayerWiseState *state,
             state->current_layer = (uint32_t)li;
         }
 
-        /* Run just this layer. */
         oc_inf_model_run_layer_range(m, li, li + 1, pos);
 
         /* Unload if over budget. */

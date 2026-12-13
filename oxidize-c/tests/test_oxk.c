@@ -189,6 +189,63 @@ Test(oxk, matvec_q8_0_f32_basic)
     cr_assert_float_eq(out[1], 64.0f, 0.01f);
 }
 
+/* ggml Q4_0: the low nibble of byte i is element i, the high nibble is
+ * element i+16. Every value is a small integer, so the sum is exact in f32
+ * whatever the accumulation order. */
+Test(oxk, matvec_q4_0_f32_ggml_layout)
+{
+    uint8_t w[18];
+    float x[32];
+    float out[1];
+    w[0] = 0x00; w[1] = 0x3C;  /* d = 1.0 */
+    for (int i = 0; i < 16; i++) w[2 + i] = (uint8_t)(((15 - i) << 4) | i);
+    for (int j = 0; j < 32; j++) x[j] = (float)((j * 5) % 11) - 3.0f;
+
+    float expected = 0.0f;
+    for (int i = 0; i < 16; i++) {
+        expected += (float)((w[2 + i] & 0x0F) - 8) * x[i];
+        expected += (float)((w[2 + i] >> 4) - 8) * x[i + 16];
+    }
+    oc_oxk_matvec_q4_0_f32(w, 1, 18, x, out);
+    cr_assert_float_eq(out[0], expected, 0.0f, "got %g, want %g",
+                       (double)out[0], (double)expected);
+}
+
+/* ggml Q4_K dequant: w = d*sc*q - dmin*m. The min term carries dmin alone,
+ * so d != 1 separates it from d*dmin*m. d=0.5, dmin=2, sc=2, m=3 for every
+ * sub-group keeps all values exact in f32. */
+Test(oxk, matvec_q4_k_f32_min_scaled_by_dmin)
+{
+    uint8_t w[OC_OXK_BLOCK_Q4_K_SIZE];
+    float x[256];
+    float out[1];
+    w[0] = 0x00; w[1] = 0x38;  /* d    = 0.5 */
+    w[2] = 0x00; w[3] = 0x40;  /* dmin = 2.0 */
+    /* get_scale_min_k4 packing for sc=2, m=3 in all eight sub-groups. */
+    for (int j = 0; j < 4; j++) {
+        w[4 + j]     = 2;
+        w[4 + j + 4] = 3;
+        w[4 + j + 8] = (3 << 4) | 2;
+    }
+    uint8_t *qs = w + 16;
+    int q[256];
+    for (int gp = 0; gp < 4; gp++) {
+        for (int l = 0; l < 32; l++) {
+            q[gp * 64 + l]      = (l * 3 + gp) & 0x0F;
+            q[gp * 64 + 32 + l] = (l * 5 + gp * 7) & 0x0F;
+            qs[gp * 32 + l] = (uint8_t)(q[gp * 64 + l] | (q[gp * 64 + 32 + l] << 4));
+        }
+    }
+    for (int k = 0; k < 256; k++) x[k] = (float)(k % 5 + 1);
+
+    float expected = 0.0f;
+    for (int k = 0; k < 256; k++)
+        expected += (0.5f * 2.0f * (float)q[k] - 2.0f * 3.0f) * x[k];
+    oc_oxk_matvec_q4_k_f32(w, 1, OC_OXK_BLOCK_Q4_K_SIZE, x, out);
+    cr_assert_float_eq(out[0], expected, 0.0f, "got %g, want %g",
+                       (double)out[0], (double)expected);
+}
+
 Test(oxk, read_q8_k_bsum)
 {
     uint8_t bsums[32] = {0};

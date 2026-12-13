@@ -1,8 +1,8 @@
 /*
  * simd.c — runtime SIMD dispatch hub.
  *
- * Detects host CPU capabilities once (via __builtin_cpu_supports on gcc/clang,
- * falling back to SCALAR on other compilers) and routes dequant kernels to
+ * Detects host CPU capabilities once (via cpuid on gcc/clang x86, falling
+ * back to SCALAR on other compilers) and routes dequant kernels to
  * the best available SIMD implementation. Intrinsics live ONLY in
  * simd_avx2.c / simd_avx512.c (per CONTRIBUTING.md); this file contains no
  * intrinsics, only function-pointer routing.
@@ -240,11 +240,8 @@ bool oc_simd_try_dequant(OcGgufQuantizationType qtype,
 
     const OcSimdCaps *caps = oc_simd_caps();
     switch (caps->level) {
-/* The AVX kernels are only *defined* on x86 (simd_avx2.c / simd_avx512.c are
- * wholly inside an `#if defined(__x86_64__) || defined(__i386__)`). These
- * branches are unreachable elsewhere — caps->level can never report an x86
- * tier on another architecture — but an unguarded call still needs the symbol
- * at link time, which is what broke the aarch64 link. */
+/* These branches are unreachable off x86 — caps->level never reports an x86
+ * tier on another architecture — so they are compiled only on x86. */
 #if defined(__x86_64__) || defined(__i386__)
     case OC_SIMD_AVX512:
         switch (qtype) {

@@ -113,6 +113,7 @@ OcError oc_sp_new(const OcSpPiece *pieces, size_t n_pieces,
     sp->piece_scores = oc_arena_alloc(arena,
                                        n_pieces * sizeof(float), sizeof(float));
     if (!sp->vocab || !sp->id_to_token || !sp->piece_scores) {
+        oc_sp_free(sp);
         return OC_ERR_OOM;
     }
 
@@ -122,10 +123,11 @@ OcError oc_sp_new(const OcSpPiece *pieces, size_t n_pieces,
          * We dup into the arena so the hashtable key outlives the caller's
          * stack array. */
         char *dup = oc_arena_dup(arena, piece);
-        if (!dup) return OC_ERR_OOM;
+        if (!dup) { oc_sp_free(sp); return OC_ERR_OOM; }
         sp->id_to_token[id] = dup;
         sp->piece_scores[id] = pieces[id].score;
-        oc_hashtable_put(sp->vocab, dup, (void *)(uintptr_t)id, NULL);
+        OcError e = oc_hashtable_put(sp->vocab, dup, (void *)(uintptr_t)id, NULL);
+        if (e != OC_OK) { oc_sp_free(sp); return e; }
     }
 
     *out = sp;
@@ -149,7 +151,6 @@ OcError oc_sp_with_unknown_token(OcSentencePieceTokenizer *sp, OcArena *arena,
         id = (uint32_t)sp->vocab_size;
         char *dup = oc_arena_dup(arena, token);
         if (!dup) return OC_ERR_OOM;
-        oc_hashtable_put(sp->vocab, dup, (void *)(uintptr_t)id, NULL);
 
         char **new_tokens = oc_arena_alloc(arena,
                                             (sp->vocab_size + 1) * sizeof(char *),
@@ -158,6 +159,8 @@ OcError oc_sp_with_unknown_token(OcSentencePieceTokenizer *sp, OcArena *arena,
                                             (sp->vocab_size + 1) * sizeof(float),
                                             sizeof(float));
         if (!new_tokens || !new_scores) return OC_ERR_OOM;
+        OcError e = oc_hashtable_put(sp->vocab, dup, (void *)(uintptr_t)id, NULL);
+        if (e != OC_OK) return e;
         for (size_t i = 0; i < sp->vocab_size; ++i) {
             new_tokens[i] = sp->id_to_token[i];
             new_scores[i] = sp->piece_scores[i];
@@ -297,8 +300,8 @@ static OcError sp_best_segmentation(const OcSentencePieceTokenizer *sp,
     size_t cursor = end;
     while (cursor > 0) {
         if (back_prev[cursor] == SIZE_MAX) {
-            /* Shouldn't happen if best_scores[end] is finite, but guard.
-             * Treated as "no segmentation" (not OOM). */
+            /* Unreachable while best_scores[end] is finite. Treated as
+             * "no segmentation" (not OOM). */
             free(ids_rev);
             free(boundaries); free(best_scores); free(back_prev); free(back_id);
             return OC_OK;
@@ -552,7 +555,12 @@ OcError oc_sp_load_from_gguf(const OcGgufFile *gguf, OcArena *arena,
         char *tok = *(char *const *)oc_vector_get(&tokens, id);
         sp->id_to_token[id] = tok;
         sp->piece_scores[id] = scores[id];
-        oc_hashtable_put(sp->vocab, tok, (void *)(uintptr_t)id, NULL);
+        e = oc_hashtable_put(sp->vocab, tok, (void *)(uintptr_t)id, NULL);
+        if (e != OC_OK) {
+            oc_vector_free(&tokens); free(scores);
+            oc_sp_free(sp);
+            return e;
+        }
     }
 
     oc_vector_free(&tokens);

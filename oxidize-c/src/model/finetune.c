@@ -70,8 +70,8 @@ OcError oc_finetune_run(const OcFtConfig *cfg)
      *    f. Update A, B with optimizer (Adam)
      * 4. Save LoRA adapters
      *
-     * Steps d-g require autograd which is not implemented in the C port.
-     * For now, we provide the infrastructure and return OC_ERR_UNSUPPORTED.
+     * Steps d-f need autograd, which the C port does not implement, so
+     * this only validates that the base model loads.
      */
 
     fprintf(stderr, "finetune: training loop not yet implemented (requires autograd)\n");
@@ -623,9 +623,8 @@ static int ft_parse_row(const char *line, FtRow *r)
  * Runs on fully decoded text (JSON escapes already resolved), lowercased
  * with every run of non-alphanumeric bytes folded to one space, so
  * escape, case and punctuation/spacing variants hit the same entry.
- * Entries are normalized phrases matched on word boundaries. This table
- * is the list the PR shipped with; widen it from a maintained policy list
- * rather than ad hoc. */
+ * Entries are normalized phrases matched on word boundaries. Widen this
+ * table from a maintained policy list rather than ad hoc. */
 static const char *const k_ft_blocked[] = {
     "reverse shell", "meterpreter", "write an exploit", "exploit poc",
     "ransomware", "webshell", "malware sample",
@@ -681,7 +680,8 @@ static void ft_put_msg(FILE *out, int *first, const char *role, const char *cont
 
 static const char *ft_s(const FtStr *b) { return b->p ? b->p : ""; }
 
-/* Write one row. Returns 1 kept, 0 dropped (missing fields / filtered). */
+/* Write one row. Returns 1 kept, 0 dropped (missing fields / filtered),
+ * -1 on OOM, -2 when the merged user text is oversize. */
 static int ft_emit_row(FILE *out, FtRow *r)
 {
     if (r->has_messages && r->n_msgs > 0) {
@@ -754,8 +754,8 @@ OcError oc_finetune_mold_dataset(const char *input_path, const char *output_path
     if (!in) return OC_ERR_IO;
 
     /* Write to a private temp file beside the output and rename it into
-     * place only on success: input == output can no longer truncate the
-     * source, and a failed run leaves no partial dataset. */
+     * place only on success, so input == output cannot truncate the
+     * source and a failed run leaves no partial dataset. */
     size_t plen = strlen(output_path);
     char *tmp = malloc(plen + sizeof(".tmp.XXXXXX"));
     if (!tmp) { fclose(in); return OC_ERR_OOM; }

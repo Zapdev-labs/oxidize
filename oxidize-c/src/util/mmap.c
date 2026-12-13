@@ -58,7 +58,6 @@ struct OcMmap {
     bool    heap_alloc; /* true if addr was malloc'd (non-Linux fallback) */
 };
 
-/* Allocate an OcMmap on the heap and zero-initialize it. */
 static OcMmap *mmap_alloc(void)
 {
     OcMmap *m = (OcMmap *)calloc(1, sizeof(OcMmap));

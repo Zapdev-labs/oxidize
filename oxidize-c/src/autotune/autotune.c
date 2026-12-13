@@ -68,19 +68,11 @@ static bool read_first_int(const char *path, long *out)
 }
 #endif
 
-/* Count entries (dirs matching "node[0-9]+") under /sys/devices/system/node/. */
+/* Count online NUMA nodes from /sys/devices/system/node/online
+ * (format "0-3" → 4 nodes). */
 static uint32_t count_numa_nodes(void)
 {
 #if OC_LINUX
-    /* /sys/devices/system/node/possible gives "0-N" or "0". */
-    long possible = 1;
-    if (read_first_int("/sys/devices/system/node/possible", &possible)) {
-        /* The file contains "0" or "0-3"; fscanf reads the leading 0, but we
-         * need the count. Re-parse for the "N" in "0-N". */
-    }
-    /* Simpler: count /sys/devices/system/node/nodeN dirs via /proc. Use the
-     * kernel's online node count from /sys/devices/system/node/online if it
-     * exists (format "0-3" → 4 nodes). */
     FILE *f = fopen("/sys/devices/system/node/online", "r");
     if (f == NULL) return 1;   /* no NUMA sysfs → assume UMA */
     char buf[64];
@@ -212,8 +204,8 @@ static void read_model_name(char *buf, size_t cap)
  * would also work but needs a set; this needs two integers.
  *
  * Returns `logical` unchanged when the fields are missing or implausible.
- * That was the previous unconditional behaviour and it is the safe direction
- * to fail — the thread count merely stops excluding SMT siblings.
+ * That is the safe direction to fail — the thread count merely stops
+ * excluding SMT siblings.
  *
  * This matters more than it looks: the tuning plan sizes the compute pool
  * from it, and on a 2x24-core box reporting 96 instead of 48 costs about
@@ -306,9 +298,7 @@ OcError oc_autotune_fingerprint_gguf(const OcGgufMmappedFile *m,
     const OcGgufFile *f = &m->unified;
     const char *arch_str = NULL;
     size_t arch_len = 0;
-    if (oc_gguf_metadata_get_str(f, "general.architecture", &arch_str, &arch_len)) {
-        /* ok */
-    } else {
+    if (!oc_gguf_metadata_get_str(f, "general.architecture", &arch_str, &arch_len)) {
         arch_str = oc_model_arch_name(out->arch);
     }
     char prefix[64];
@@ -335,7 +325,6 @@ OcError oc_autotune_fingerprint_gguf(const OcGgufMmappedFile *m,
     OcError e = oc_gguf_map_mapped_tensor_infos(m, arena, &infos, &n);
     if (e != OC_OK) { oc_arena_free(arena); return e; }
 
-    /* Per-qtype byte accumulator. */
     uint64_t bytes_per_qtype[OC_QUANT__COUNT];
     memset(bytes_per_qtype, 0, sizeof(bytes_per_qtype));
     uint64_t total_weight_bytes = 0;
@@ -353,7 +342,6 @@ OcError oc_autotune_fingerprint_gguf(const OcGgufMmappedFile *m,
             out->param_count += elems;
         }
     }
-    /* Find dominant qtype. */
     uint64_t best_bytes = 0;
     for (int q = 0; q < (int)OC_QUANT__COUNT; q++) {
         if (bytes_per_qtype[q] > best_bytes) {
@@ -548,12 +536,9 @@ OcTuningPlan oc_autotune_plan(const OcCpuInfo *cpu,
 
     /* Threads + NUMA.
      *
-     * The old rule capped dense models at 16 threads. That was measured when
-     * the forward pass dequantized every weight row to f32 and was bound on
-     * scratch traffic, where extra threads bought nothing. With the fused
-     * integer kernels the work is compute-bound and the optimum moved a long
-     * way up. Measured on 2x Xeon Gold 5220R (24 cores/socket, 96 logical),
-     * Llama-3.1-8B-Q4_K_M, tokens/sec:
+     * With the fused integer kernels the forward pass is compute-bound, so
+     * throughput keeps rising well past 16 threads. Measured on 2x Xeon Gold
+     * 5220R (24 cores/socket, 96 logical), Llama-3.1-8B-Q4_K_M, tokens/sec:
      *
      *     16 threads  2.94      40 threads  5.43
      *     24 threads  4.09      64 threads  5.41
@@ -726,7 +711,7 @@ void oc_autotune_plan_dump(const OcTuningPlan *plan,
     }
 }
 
-/* ─── Apply (autotune-plan-apply feature) ────────────────────────────────
+/* ─── Apply ──────────────────────────────────────────────────────────────
  *
  * Applies the memory-side of the plan (hugepages + mlock) to the mmap'd
  * GGUF. Thread/NUMA policy is caller-side (set via pthread_setaffinity on
@@ -818,10 +803,9 @@ void oc_autotune_apply_thread_numa(const OcTuningPlan *plan,
 OcError oc_autotune_bind_to_numa_node(uint32_t node)
 {
 #if OC_LINUX
-    /* Use libnuma if available, else best-effort via CPU affinity to the
-     * node's CPUs. The simplest portable approach is to read the node's
-     * CPU list from /sys/devices/system/node/nodeN/cpulist and apply it
-     * via sched_setaffinity. */
+    /* Best-effort CPU affinity: read the node's CPU list from
+     * /sys/devices/system/node/nodeN/cpulist and apply it via
+     * sched_setaffinity. */
     char path[128];
     snprintf(path, sizeof(path),
              "/sys/devices/system/node/node%u/cpulist", node);
@@ -847,7 +831,6 @@ OcError oc_autotune_bind_to_numa_node(uint32_t node)
             for (unsigned long c = lo; c <= hi && c < CPU_SETSIZE; c++) {
                 CPU_SET((int)c, &set);
             }
-            /* skip past the range */
             while (*p && *p != ',' && *p != '\n') p++;
         } else if (sscanf(p, "%lu", &lo) == 1) {
             if (lo < CPU_SETSIZE) CPU_SET((int)lo, &set);

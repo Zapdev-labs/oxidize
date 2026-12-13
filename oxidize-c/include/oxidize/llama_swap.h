@@ -58,8 +58,7 @@ OcError oc_model_swap_load(OcModelSwap *sw, int idx);
 /* Unload a model from memory (free its data). */
 OcError oc_model_swap_unload(OcModelSwap *sw, int idx);
 
-/* Switch the active model. Loads the target if needed, may unload others
- * if memory is constrained. */
+/* Switch the active model. Loads the target if needed. */
 OcError oc_model_swap_activate(OcModelSwap *sw, int idx);
 
 /* Get the active model index (-1 if none). */

@@ -23,8 +23,6 @@ OcError oc_cpu_kernels_detect(OcCpuKernelCaps *caps)
     /* CPUID 1 for feature flags. */
     if (__get_cpuid(1, &eax, &ebx, &ecx, &edx)) {
         caps->has_sse42 = (ecx & bit_SSE4_2) != 0;
-        caps->has_avx2 = false;
-        caps->has_avx512 = false;
         caps->has_fma = (ecx & bit_FMA) != 0;
     }
 
@@ -36,15 +34,12 @@ OcError oc_cpu_kernels_detect(OcCpuKernelCaps *caps)
         caps->has_avx512_vnni = (ecx7 & bit_AVX512VNNI) != 0;
     }
 
-    /* Determine best level. */
     if (caps->has_avx512_vnni)
         caps->level = OC_CPU_KERNEL_AVX512_VNNI;
     else if (caps->has_avx512)
         caps->level = OC_CPU_KERNEL_AVX512;
     else if (caps->has_avx2)
         caps->level = OC_CPU_KERNEL_AVX2;
-    else if (caps->has_sse42)
-        caps->level = OC_CPU_KERNEL_SCALAR;
     else
         caps->level = OC_CPU_KERNEL_SCALAR;
 
@@ -61,7 +56,6 @@ OcError oc_cpu_kernels_detect(OcCpuKernelCaps *caps)
         name_int[8] = eax; name_int[9] = ebx; name_int[10] = ecx; name_int[11] = edx;
     }
     name[48] = '\0';
-    /* Trim leading spaces. */
     char *p = name;
     while (*p == ' ') p++;
     caps->cpu_name = strdup(p);
@@ -70,7 +64,6 @@ OcError oc_cpu_kernels_detect(OcCpuKernelCaps *caps)
     caps->cpu_name = strdup("unknown");
 #endif
 
-    caps->has_neon = false;
     return OC_OK;
 }
 
@@ -251,7 +244,6 @@ bool oc_cpu_kernels_is_skylake_sp(void)
     if (oc_cpu_kernels_detect(&caps) != OC_OK) return false;
     bool is_skl = false;
     if (caps.cpu_name) {
-        /* Check for Skylake-SP / Xeon Scalable. */
         if (strstr(caps.cpu_name, "Skylake") ||
             (strstr(caps.cpu_name, "Xeon") && strstr(caps.cpu_name, "Gold")))
             is_skl = true;

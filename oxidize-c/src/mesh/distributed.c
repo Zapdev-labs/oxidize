@@ -126,10 +126,6 @@ static void parse_addr(const char *addr, char *host, size_t host_cap,
                        uint16_t *port)
 {
     *port = OC_DIST_PORT_DEFAULT;
-    if (!addr) {
-        if (host_cap > 0) host[0] = '\0';
-        return;
-    }
     const char *colon = strrchr(addr, ':');
     if (colon) {
         size_t hlen = (size_t)(colon - addr);
@@ -235,7 +231,6 @@ OcNodeRole oc_distributed_resolve_role(const OcDistributedConfig *cfg)
     if (!cfg) return OC_NODE_ROLE_NONE;
 
     if (cfg->n_nodes == 1) {
-        /* Single node: it's the pipeline master. */
         return OC_NODE_ROLE_PIPELINE_MASTER;
     }
 
@@ -282,10 +277,6 @@ static OcError ensure_buffers(OcDistributedScheduler *sched)
 /* ------------------------------------------------------------------ */
 
 /* Find the peer that is the "next pipeline stage" for this node.
- * In a simple linear pipeline, that's the node with pipeline_rank+1.
- * For this implementation we assume peers are ranked by global node rank
- * and pipeline stages map 1:1 to ranks in pipeline order.
- *
  * Returns a pointer to the next-stage peer, or NULL if this is the last
  * stage or single-node. */
 static OcDistPeer *find_next_pipeline_peer(OcDistributedScheduler *sched)
@@ -294,9 +285,8 @@ static OcDistPeer *find_next_pipeline_peer(OcDistributedScheduler *sched)
     if (sched->config.pipeline_rank + 1 >= sched->config.pipeline_stages)
         return NULL;
 
-    /* Find peer with the next pipeline rank. We use node_rank+1 as a
-     * simple linear mapping (works for pure pipeline parallelism).
-     * For TP, the "next stage" peer is the first node of the next TP group. */
+    /* node_rank == pipeline_rank * tensor_parallel_size + tensor_rank, so
+     * the same TP slot in the next stage is tensor_parallel_size ranks on. */
     uint32_t next_rank = sched->config.node_rank + sched->config.tensor_parallel_size;
     if (next_rank >= sched->n_peers) return NULL;
     return &sched->peers[next_rank];
@@ -348,7 +338,6 @@ OcError oc_distributed_init(OcDistributedScheduler *sched,
     sched->recv_buf = NULL;
     sched->buf_capacity = 0;
 
-    /* Initialize peer table. */
     sched->n_peers = cfg->n_nodes;
 
     for (uint32_t i = 0; i < sched->n_peers; i++) {
@@ -431,7 +420,6 @@ OcError oc_distributed_init(OcDistributedScheduler *sched,
                     p->socket_fd = cfd;
                     p->online = true;
                     connected++;
-                    /* Store the peer's address. */
                     char ip[INET_ADDRSTRLEN];
                     inet_ntop(AF_INET, &caddr.sin_addr, ip, sizeof(ip));
                     snprintf(p->addr, sizeof(p->addr), "%s:%u",
@@ -477,7 +465,6 @@ OcError oc_distributed_init(OcDistributedScheduler *sched,
 
             /* Store coordinator as peer 0. */
             OcDistPeer *p = &sched->peers[0];
-            if (p->socket_fd >= 0) close(p->socket_fd);
             p->socket_fd = fd;
             p->online = true;
             snprintf(p->addr, sizeof(p->addr), "%s", cfg->coordinator_addr);
@@ -519,7 +506,6 @@ void oc_distributed_free(OcDistributedScheduler *sched)
         }
     }
 
-    /* Free buffers. */
     free(sched->send_buf);
     free(sched->recv_buf);
 
@@ -544,7 +530,6 @@ OcError oc_distributed_reconnect(OcDistributedScheduler *sched,
     int fd = tcp_connect(p->addr);
     if (fd < 0) return OC_ERR_NETWORK;
 
-    /* Close old socket if any. */
     if (p->socket_fd >= 0) close(p->socket_fd);
     p->socket_fd = fd;
     p->online = true;
@@ -552,11 +537,10 @@ OcError oc_distributed_reconnect(OcDistributedScheduler *sched,
     return OC_OK;
 }
 
-/* Mark a peer as disconnected and close its socket. */
 static void mark_peer_disconnected(OcDistributedScheduler *sched,
                                    OcDistPeer *p)
 {
-    if (!p || !p->online) return;
+    if (!p->online) return;
     if (p->socket_fd >= 0) {
         close(p->socket_fd);
         p->socket_fd = -1;
@@ -572,7 +556,7 @@ static void mark_peer_disconnected(OcDistributedScheduler *sched,
 static OcError send_chunked(OcDistributedScheduler *sched, OcDistPeer *p,
                             const void *data, size_t len)
 {
-    if (!p || p->socket_fd < 0) return OC_ERR_NETWORK;
+    if (p->socket_fd < 0) return OC_ERR_NETWORK;
 
     /* Send length header first (uint64_t, big-endian/network byte order). */
     uint8_t hdr_n[8];
@@ -584,7 +568,6 @@ static OcError send_chunked(OcDistributedScheduler *sched, OcDistPeer *p,
         return e;
     }
 
-    /* Send payload in chunks. */
     const char *src = (const char *)data;
     size_t off = 0;
     while (off < len) {
@@ -606,7 +589,7 @@ static OcError send_chunked(OcDistributedScheduler *sched, OcDistPeer *p,
 static OcError recv_chunked(OcDistributedScheduler *sched, OcDistPeer *p,
                             void *data, size_t expected_len)
 {
-    if (!p || p->socket_fd < 0) return OC_ERR_NETWORK;
+    if (p->socket_fd < 0) return OC_ERR_NETWORK;
 
     /* Receive length header (big-endian/network byte order). */
     uint8_t hdr_n[8];
@@ -620,7 +603,6 @@ static OcError recv_chunked(OcDistributedScheduler *sched, OcDistPeer *p,
         hdr = (hdr << 8) | hdr_n[i];
     if (hdr != expected_len) return OC_ERR_NETWORK; /* size mismatch */
 
-    /* Receive payload in chunks. */
     char *dst = (char *)data;
     size_t off = 0;
     while (off < expected_len) {
@@ -666,7 +648,6 @@ OcError oc_distributed_send_activations(OcDistributedScheduler *sched,
     if (total_bytes == 0) return OC_OK;
 
     if (!next->online || next->socket_fd < 0) {
-        /* Try to reconnect. */
         OcError re = oc_distributed_reconnect(sched, next->rank);
         if (re != OC_OK) return OC_ERR_NETWORK;
     }
@@ -696,7 +677,6 @@ OcError oc_distributed_recv_activations(OcDistributedScheduler *sched,
     if (total_bytes == 0) return OC_OK;
 
     if (!prev->online || prev->socket_fd < 0) {
-        /* Try to reconnect. */
         OcError re = oc_distributed_reconnect(sched, prev->rank);
         if (re != OC_OK) return OC_ERR_NETWORK;
     }
@@ -734,7 +714,6 @@ OcError oc_distributed_all_reduce(OcDistributedScheduler *sched,
         free(sched->recv_buf);
         sched->recv_buf = malloc(byte_len);
         if (!sched->recv_buf) {
-            sched->recv_buf = NULL;
             return OC_ERR_OOM;
         }
         sched->buf_capacity = byte_len;
@@ -782,12 +761,11 @@ OcError oc_distributed_barrier(OcDistributedScheduler *sched)
     if (sched->config.n_nodes <= 1) return OC_OK;
 
     /* NOTE: this ping/pong is NOT a global barrier (the first stage exits
-     * after its outbound ping without waiting for later stages). It is
-     * unreachable today because init rejects multi-node configs; a proper
-     * arrival + release protocol is required before enabling multi-node. */
+     * after its outbound ping without waiting for later stages). A real
+     * barrier needs an arrival + release protocol. */
     uint8_t ping = 0x42;
 
-    /* Send to next pipeline peer (or TP peer). */
+    /* Send to next pipeline peer. */
     OcDistPeer *next = find_next_pipeline_peer(sched);
     if (next && next->online && next->socket_fd >= 0) {
         uint64_t hdr = 1;

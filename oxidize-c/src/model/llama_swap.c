@@ -61,13 +61,11 @@ OcError oc_model_swap_load(OcModelSwap *sw, int idx)
     OcSwapModelEntry *e = &sw->models[idx];
     if (e->loaded) return OC_OK;
 
-    /* Open the file. */
     int fd = open(e->path, O_RDONLY);
     if (fd < 0) {
         return OC_ERR_IO;
     }
 
-    /* Get file size. */
     struct stat st;
     if (fstat(fd, &st) != 0) {
         close(fd);
@@ -78,23 +76,19 @@ OcError oc_model_swap_load(OcModelSwap *sw, int idx)
         return OC_ERR_MODEL;
     }
 
-    /* mmap the file. */
     void *mapped = mmap(NULL, (size_t)st.st_size, PROT_READ, MAP_PRIVATE, fd, 0);
     if (mapped == MAP_FAILED) {
         close(fd);
         return OC_ERR_OOM;
     }
 
-    /* Store the mapping. The fd stays open for the lifetime of the mapping. */
     e->model_data = mapped;
     e->model_data_size = (size_t)st.st_size;
     e->size_bytes = (uint64_t)st.st_size;
     e->loaded = true;
     sw->total_loaded_bytes += e->model_data_size;
 
-    /* We can close fd after mmap on most Unix systems, but keeping it open
-     * is safer for portability. Store fd in name field padding? No, use
-     * a separate approach: close fd since MAP_PRIVATE keeps the mapping. */
+    /* The mapping outlives the descriptor. */
     close(fd);
 
     return OC_OK;
@@ -108,7 +102,6 @@ OcError oc_model_swap_unload(OcModelSwap *sw, int idx)
     OcSwapModelEntry *e = &sw->models[idx];
     if (!e->loaded) return OC_OK;
 
-    /* Unmap the file from memory. */
     if (e->model_data) {
         munmap(e->model_data, e->model_data_size);
     }
@@ -125,7 +118,6 @@ OcError oc_model_swap_activate(OcModelSwap *sw, int idx)
     if (!sw || idx < 0 || (size_t)idx >= sw->n_models)
         return OC_ERR_INVALID_ARG;
 
-    /* Load if needed. */
     OcError e = oc_model_swap_load(sw, idx);
     if (e != OC_OK) return e;
 

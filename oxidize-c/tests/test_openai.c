@@ -302,3 +302,118 @@ Test(openai, chat_missing_messages_returns_400)
     oc_http_server_stop(&srv);
     oc_http_server_join(&srv);
 }
+
+/* ─── Realtime WebSocket (/v1/realtime) ────────────────────────────────── */
+
+static int connect_local(uint16_t port)
+{
+    int fd = socket(AF_INET, SOCK_STREAM, 0);
+    cr_assert_geq(fd, 0);
+    struct sockaddr_in addr;
+    memset(&addr, 0, sizeof(addr));
+    addr.sin_family = AF_INET;
+    addr.sin_port = htons(port);
+    inet_pton(AF_INET, "127.0.0.1", &addr.sin_addr);
+    for (int i = 0; i < 50; i++) {
+        if (connect(fd, (struct sockaddr *)&addr, sizeof(addr)) == 0) return fd;
+        usleep(10 * 1000);
+    }
+    cr_assert_fail("connect failed");
+    return -1;
+}
+
+static void read_exact(int fd, void *buf, size_t n)
+{
+    size_t got = 0;
+    while (got < n) {
+        ssize_t rd = read(fd, (char *)buf + got, n - got);
+        cr_assert_gt(rd, 0, "connection closed after %zu of %zu bytes", got, n);
+        got += (size_t)rd;
+    }
+}
+
+static const char *const REALTIME_UPGRADE =
+    "GET /v1/realtime HTTP/1.1\r\n"
+    "Host: localhost\r\n"
+    "Upgrade: websocket\r\n"
+    "Connection: Upgrade\r\n"
+    "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n"
+    "Sec-WebSocket-Version: 13\r\n"
+    "\r\n";
+
+/* Without a model the upgrade is refused like the other inference routes. */
+Test(openai, realtime_upgrade_without_model_returns_503)
+{
+    OcHttpServer srv;
+    memset(&g_state, 0, sizeof(g_state));
+    start_server(&srv);
+    size_t len;
+    char *resp = send_raw(srv.port, REALTIME_UPGRADE, strlen(REALTIME_UPGRADE), &len);
+    cr_assert(strstr(resp, "503 Service Unavailable") != NULL, "got:\n%s", resp);
+    cr_assert(strstr(resp, "no model loaded") != NULL, "got:\n%s", resp);
+    free(resp);
+    oc_http_server_stop(&srv);
+    oc_http_server_join(&srv);
+}
+
+static bool allow_all(const OcHttpRequest *req, int *out_status,
+                      const char **out_body, void *user_data)
+{
+    (void)req; (void)out_status; (void)out_body; (void)user_data;
+    return true;
+}
+
+/* Past the gate, the connection is a realtime session: here, with no model,
+ * the session answers a text input with an error event. */
+Test(openai, realtime_upgrade_runs_a_websocket_session)
+{
+    OcHttpServer srv;
+    memset(&g_state, 0, sizeof(g_state));
+    memset(&srv, 0, sizeof(srv));
+    oc_openai_attach_http(&srv, &g_state);
+    oc_http_server_set_stream_authorizer(&srv, allow_all);
+    cr_assert_eq(oc_http_server_start_configured("127.0.0.1", 0, 1, oc_openai_handler,
+                                                 &g_state, &srv), OC_OK);
+    int fd = connect_local(srv.port);
+    cr_assert_eq(write(fd, REALTIME_UPGRADE, strlen(REALTIME_UPGRADE)),
+                 (ssize_t)strlen(REALTIME_UPGRADE));
+
+    /* Handshake response, byte by byte so no frame bytes are consumed. */
+    char hs[1024];
+    size_t used = 0;
+    while (used + 1 < sizeof(hs)) {
+        read_exact(fd, hs + used, 1);
+        hs[++used] = '\0';
+        if (used >= 4 && memcmp(hs + used - 4, "\r\n\r\n", 4) == 0) break;
+    }
+    cr_assert(strncmp(hs, "HTTP/1.1 101", 12) == 0, "expected 101, got:\n%s", hs);
+    /* RFC 6455 section 1.3 worked example of the key/accept pair. */
+    cr_assert(strstr(hs, "Sec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n") != NULL,
+              "bad accept header:\n%s", hs);
+
+    /* One masked client text frame. */
+    const char *msg = "{\"type\":\"input_text_delta\",\"delta\":\"hi\"}";
+    size_t mlen = strlen(msg);
+    const uint8_t mask[4] = { 0x11, 0x22, 0x33, 0x44 };
+    uint8_t frame[128];
+    frame[0] = 0x81;
+    frame[1] = (uint8_t)(0x80u | mlen);
+    memcpy(frame + 2, mask, 4);
+    for (size_t i = 0; i < mlen; i++) frame[6 + i] = (uint8_t)msg[i] ^ mask[i % 4];
+    cr_assert_eq(write(fd, frame, 6 + mlen), (ssize_t)(6 + mlen));
+
+    uint8_t h[2];
+    read_exact(fd, h, 2);
+    cr_assert_eq(h[0], 0x81, "expected a final text frame, got 0x%02x", h[0]);
+    size_t plen = h[1] & 0x7Fu;
+    cr_assert_lt(plen, 126u);
+    char payload[128];
+    read_exact(fd, payload, plen);
+    payload[plen] = '\0';
+    cr_assert(strstr(payload, "\"type\":\"error\"") != NULL, "got %s", payload);
+    cr_assert(strstr(payload, "no model loaded") != NULL, "got %s", payload);
+
+    close(fd);
+    oc_http_server_stop(&srv);
+    oc_http_server_join(&srv);
+}

@@ -474,12 +474,10 @@ size_t oc_moe_stats_format(const OcMoeStats *stats, char *buf, size_t cap)
 {
     if (!stats) return 0;
 
-    /* Compute the length we would write by formatting into a temp buffer
-     * or directly into buf. We use a two-pass approach: first compute the
-     * size needed, then write. */
+    /* One pass: each append advances `off` and writes into `buf` only what
+     * fits. */
     size_t off = 0;
 
-    /* Helper to append a string. */
     #define APPEND_STR(s) do { \
         size_t len = strlen(s); \
         if (buf) { \

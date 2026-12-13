@@ -110,6 +110,20 @@ Test(vp, render_mplug_owl)
     oc_vision_prompt_free(&vp);
 }
 
+Test(vp, render_qwen_vl_header_fills_buffer)
+{
+    OcVisionPrompt vp;
+    oc_vision_prompt_init(&vp, OC_VP_FORMAT_QWEN_VL);
+    float f[] = {1.0f};
+    oc_vision_prompt_add_image(&vp, f, 1);
+    oc_vision_prompt_set_text(&vp, "hi");
+    /* "<|image_1|>" and its NUL fill all 12 bytes, so the "\n" that ends
+     * the image header does not fit. */
+    char out[12];
+    cr_assert_eq(oc_vision_prompt_render(&vp, out, sizeof(out)), OC_ERR_OOM);
+    oc_vision_prompt_free(&vp);
+}
+
 Test(vp, render_null)
 {
     cr_assert_neq(oc_vision_prompt_render(NULL, NULL, 0), OC_OK);

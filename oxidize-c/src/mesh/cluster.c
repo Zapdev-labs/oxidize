@@ -8,7 +8,6 @@
 
 static void copy_str(char *dst, size_t cap, const char *src)
 {
-    if (!dst || cap == 0 || !src) return;
     size_t n = strlen(src);
     if (n >= cap) n = cap - 1;
     memcpy(dst, src, n);
@@ -32,7 +31,6 @@ OcError oc_cluster_add_node(OcGpuCluster *cluster, const char *name,
     if (!cluster || !name) return OC_ERR_INVALID_ARG;
     if (cluster->n_nodes >= OC_CLUSTER_MAX_NODES) return OC_ERR_OOM;
 
-    /* Check for duplicate. */
     for (uint32_t i = 0; i < cluster->n_nodes; i++) {
         if (strcmp(cluster->nodes[i].name, name) == 0) return OC_OK;
     }

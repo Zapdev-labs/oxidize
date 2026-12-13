@@ -101,7 +101,6 @@ OcError oc_gossip_add_node(OcGossipState *state, uint64_t id,
 
     int32_t idx = gossip_find(state, id);
     if (idx >= 0) {
-        /* Refresh existing. */
         OcGossipNode *n = &state->nodes[idx];
         snprintf(n->addr, sizeof(n->addr), "%s", addr);
         n->port    = port;
@@ -125,7 +124,6 @@ OcError oc_gossip_remove_node(OcGossipState *state, uint64_t id)
     int32_t idx = gossip_find(state, id);
     if (idx < 0) return OC_OK; /* already absent */
 
-    /* Shift down. */
     for (uint32_t i = (uint32_t)idx; i + 1 < state->n_nodes; i++) {
         state->nodes[i] = state->nodes[i + 1];
     }
@@ -214,7 +212,6 @@ OcError oc_gossip_merge(OcGossipState *state, uint64_t current_time_ms,
             if (r->last_seen > 0 && r->healthy) {
                 n->healthy = true;
             }
-            /* Copy metadata through. */
             snprintf(n->metadata, sizeof(n->metadata), "%s", r->metadata);
             continue;
         }

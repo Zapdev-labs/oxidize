@@ -150,7 +150,8 @@ OcError oc_audio_compute_mel(const OcAudioConfig *cfg,
                               const float *samples, size_t n_samples,
                               OcAudioFeatures *out_features);
 
-/* Convenience: load WAV then compute mel spectrogram. */
+/* Convenience: compute the mel spectrogram from a parsed WAV. The WAV's
+ * sample rate overrides cfg->sample_rate. */
 OcError oc_audio_compute_mel_from_wav(const OcAudioConfig *cfg,
                                        const OcAudioWav *wav,
                                        OcAudioFeatures *out_features);

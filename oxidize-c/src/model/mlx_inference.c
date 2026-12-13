@@ -1,11 +1,10 @@
 /*
  * mlx_inference.c — MLX (Apple Metal) inference engine, macOS stub.
  *
- * Port of oxidize-core/src/model/mlx_inference.rs. On non-macOS hosts
- * every operation is a stub that returns OC_ERR_BACKEND; the engine
- * object is still constructible so callers can compile and link
- * unconditionally. On macOS a real MLX binding would live here, but
- * this port intentionally ships stubs only.
+ * Port of oxidize-core/src/model/mlx_inference.rs. Every operation is a
+ * stub that returns OC_ERR_BACKEND on every host, macOS included; the
+ * engine object is still constructible so callers can compile and link
+ * unconditionally.
  */
 #define _POSIX_C_SOURCE 200809L
 
@@ -13,14 +12,6 @@
 
 #include <stddef.h>
 #include <string.h>
-
-/* ─── Platform detection ─────────────────────────────────────────────── */
-
-#if defined(__APPLE__) && defined(__MACH__)
-#  define OC_MLX_HOST_MACOS 1
-#else
-#  define OC_MLX_HOST_MACOS 0
-#endif
 
 /* ─── Defaults ───────────────────────────────────────────────────────── */
 
@@ -63,18 +54,8 @@ OcError oc_mlx_engine_load(OcMlxEngine *engine, const char *model_path)
     if (model_path == NULL || model_path[0] == '\0') {
         return OC_ERR_INVALID_ARG;
     }
-#if OC_MLX_HOST_MACOS
-    /* A real MLX load would happen here. For the C port we still treat
-     * macOS as unavailable to keep behaviour deterministic in tests
-     * without a real MLX runtime. */
-    (void)model_path;
     engine->loaded = false;
     return OC_ERR_BACKEND;
-#else
-    (void)model_path;
-    engine->loaded = false;
-    return OC_ERR_BACKEND;
-#endif
 }
 
 OcError oc_mlx_engine_generate(OcMlxEngine *engine,
@@ -92,8 +73,7 @@ OcError oc_mlx_engine_generate(OcMlxEngine *engine,
     if (!engine->loaded) {
         return OC_ERR_BACKEND;
     }
-    /* Unreachable on non-macOS because load() always fails. On macOS the
-     * stub load also fails, so this branch is dead for now. */
+    /* Unreachable: load() always fails in this stub. */
     *out_n = 0;
     return OC_ERR_BACKEND;
 }
@@ -102,13 +82,7 @@ OcError oc_mlx_engine_generate(OcMlxEngine *engine,
 
 bool oc_mlx_is_available(void)
 {
-#if OC_MLX_HOST_MACOS
-    /* Even on macOS the C port ships stubs; report unavailable until a
-     * real MLX binding is wired in. */
     return false;
-#else
-    return false;
-#endif
 }
 
 const char *oc_mlx_backend_name(void)

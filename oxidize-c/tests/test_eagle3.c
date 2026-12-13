@@ -1,6 +1,7 @@
 /* test_eagle3.c — Eagle-3 speculative decoding tests. */
 #include <criterion/criterion.h>
 #include "oxidize/eagle3.h"
+#include <stdlib.h>
 #include <string.h>
 
 Test(eagle, config_init)
@@ -417,5 +418,86 @@ Test(eagle3, logits_from_hidden)
     OcError e = oc_eagle3_logits_from_hidden(&m, hidden, 4, logits, 8);
     cr_assert_eq(e, OC_OK);
 
+    oc_eagle3_model_free(&m);
+}
+
+Test(eagle, acceptance_stats_are_per_state)
+{
+    OcEagleState a, b;
+    cr_assert_eq(oc_eagle_state_init(&a, NULL), OC_OK);
+    cr_assert_eq(oc_eagle_state_init(&b, NULL), OC_OK);
+    uint32_t ctx[] = {1};
+    cr_assert_eq(oc_eagle_generate_draft(&a, ctx, 1, 4), OC_OK);
+    cr_assert_eq(oc_eagle_update_acceptance(&a, 2), OC_OK);
+    /* a accepted 2 of 4 drafted tokens; b has recorded nothing. */
+    cr_assert_float_eq(oc_eagle_acceptance_rate(&a), 0.5f, 1e-6f);
+    cr_assert_float_eq(oc_eagle_acceptance_rate(&b), 0.0f, 1e-6f);
+    oc_eagle_state_free(&a);
+    oc_eagle_state_free(&b);
+}
+
+Test(eagle, dynamic_draft_growth_stays_within_buffers)
+{
+    OcEagleConfig cfg;
+    oc_eagle_config_init(&cfg);
+    cfg.max_draft_tokens = 1;
+    OcEagleState state;
+    cr_assert_eq(oc_eagle_state_init(&state, &cfg), OC_OK);
+    uint32_t ctx[] = {7};
+    /* Accepting every draft grows max_draft_tokens once more than 20
+     * tokens were drafted; the longer drafts must still fit the buffers. */
+    for (int i = 0; i < 40; i++) {
+        cr_assert_eq(oc_eagle_generate_draft(&state, ctx, 1, 0), OC_OK);
+        cr_assert_eq(oc_eagle_update_acceptance(&state, state.n_draft), OC_OK);
+    }
+    cr_assert_gt(state.config.max_draft_tokens, 1u);
+    oc_eagle_state_free(&state);
+}
+
+/* hidden 4, draft vocab 8, with an lm_head bound so logits are computed. */
+static void eagle3_init_with_head(OcEagle3DraftModel *m)
+{
+    OcEagle3Config cfg;
+    oc_eagle3_config_init(&cfg);
+    cfg.hidden_size = 4;
+    cfg.num_attention_heads = 2;
+    cfg.num_key_value_heads = 2;
+    cfg.intermediate_size = 8;
+    cfg.vocab_size = 8;
+    cfg.draft_vocab_size = 8;
+    cfg.target_hidden_size = 4;
+    cfg.n_extract_layers = 1;
+    cr_assert_eq(oc_eagle3_model_init(m, &cfg), OC_OK);
+    m->output.data = calloc(8 * 4, sizeof(float));
+    cr_assert_not_null(m->output.data);
+    m->output.rows = 8;
+    m->output.cols = 4;
+}
+
+Test(eagle3, logits_from_hidden_rejects_short_buffer)
+{
+    OcEagle3DraftModel m;
+    eagle3_init_with_head(&m);
+    float hidden[4] = {1.0f, 0.5f, -0.3f, 0.2f};
+    float *logits = calloc(4, sizeof(float));
+    cr_assert_not_null(logits);
+    cr_assert_eq(oc_eagle3_logits_from_hidden(&m, hidden, 4, logits, 4),
+                 OC_ERR_INVALID_ARG);
+    free(logits);
+    oc_eagle3_model_free(&m);
+}
+
+Test(eagle3, forward_decoder_rejects_short_logits)
+{
+    OcEagle3DraftModel m;
+    eagle3_init_with_head(&m);
+    float hidden[4];
+    float *logits = calloc(4, sizeof(float));
+    cr_assert_not_null(logits);
+    cr_assert_eq(oc_eagle3_forward_decoder(&m, 1, hidden, 4, logits, 4),
+                 OC_ERR_INVALID_ARG);
+    cr_assert_eq(m.position_offset, 0);
+    cr_assert_eq(m.kv_caches[0].seq_len, 0);
+    free(logits);
     oc_eagle3_model_free(&m);
 }

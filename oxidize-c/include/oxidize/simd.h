@@ -36,8 +36,8 @@ extern "C" {
 
 /* ─── Capability detection ──────────────────────────────────────────────
  *
- * Detected once via `__builtin_cpu_supports` (gcc/clang) on first call and
- * cached. The level is monotonic: AVX-512 implies AVX2 implies SCALAR.
+ * Detected once via cpuid (gcc/clang on x86) on first call and cached.
+ * The level is monotonic: AVX-512 implies AVX2 implies SCALAR.
  */
 typedef enum {
     OC_SIMD_SCALAR  = 0,   /* no usable SIMD acceleration                */
@@ -90,9 +90,9 @@ bool oc_simd_try_dequant(OcGgufQuantizationType qtype,
 /* DFlash2 hot paths use the same runtime dispatch boundary as dequantization.
  * Each function returns false without touching its output when no supported
  * SIMD kernel is available, so the model can run its portable scalar path.
- * The BF16 batch entry accepts 1..32 rows. These inference kernels preserve
- * the existing AVX2 reduction order and its last-ulp tolerance; unlike the
- * dequantization kernels above, they are not bit-exact with scalar sums. */
+ * The BF16 batch entry accepts 1..32 rows. These inference kernels keep the
+ * AVX2 reduction order and its last-ulp tolerance; unlike the dequantization
+ * kernels above, they are not bit-exact with scalar sums. */
 bool oc_simd_try_dflash2_dot_f32(const float *a, const float *b, size_t n,
                                  float *result);
 bool oc_simd_try_dflash2_dot_bf16(const uint16_t *w, const float *x, size_t n,

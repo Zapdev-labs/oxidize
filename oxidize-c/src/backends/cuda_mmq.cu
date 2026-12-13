@@ -9,9 +9,8 @@
  * Lanes stride over the row's 32-element groups, accumulate partial dot
  * products, and combine with warp shuffles — no shared memory, no barriers.
  * No thread ever materializes a whole super-block, which keeps register
- * pressure flat (the pre-existing k_q4k_matvec in cuda_kernels.cu declared
- * `float vals[256]` per thread — 1 KiB of local-memory spill each — and is
- * superseded by this file).
+ * pressure flat (cuda_kernels.cu's k_q4k_matvec declares `float vals[256]`
+ * per thread — 1 KiB of local-memory spill each).
  *
  * Block layouts are bit-compatible ports of src/compute/quantization.c:
  *   Q4_K  144 B / 256 vals : d:f16, min:f16, 12 B scale table, 128 B nibbles
@@ -99,9 +98,9 @@ __device__ __forceinline__ void mq_scale_min_k4(uint32_t j,
  *
  * The unit of parallel work is a 32-element GROUP, not a whole super-block.
  * This matters: a Q4_K row of a 1536-wide tensor is only 6 super-blocks, so
- * super-block granularity left 250 of 256 threads idle. At group granularity
- * the same row is 48 units, and consecutive threads read adjacent bytes of
- * `qs`, which also coalesces far better.
+ * super-block granularity would leave 250 of 256 threads idle. At group
+ * granularity the same row is 48 units, and consecutive threads read
+ * adjacent bytes of `qs`, which also coalesces far better.
  *
  * `g` is the group index within the row; `x` points at x[g * 32].
  */
@@ -408,8 +407,8 @@ __device__ __forceinline__ float mq_iq4_xs_group_dot(const uint8_t *row,
 /* ─── Reduction ──────────────────────────────────────────────────────────── */
 
 /* Sum across a warp with shuffles: no shared memory and no __syncthreads.
- * The previous block-wide tree reduction cost six barriers per row for as
- * little as 32 MACs of work per thread, which dominated narrow tensors. */
+ * A block-wide tree reduction would cost six barriers per row for as little
+ * as 32 MACs of work per thread, which dominates narrow tensors. */
 __device__ __forceinline__ float mq_warp_reduce(float v)
 {
     #pragma unroll
@@ -1882,15 +1881,14 @@ extern "C" bool oc_cuda_mmq_matvec_xq(uint32_t qtype, const void *d_weights,
 
 /* ─── Tensor-core prefill GEMM (m16n8k8 f16·f16→f32 mma) ─────────────
  *
- * The first tensor-core revision staged int8 CODES and ran an fp32
- * scale/min epilogue on the s32 accumulators every 32-element group.
- * A phase bisection showed that epilogue cost ~75% of kernel time —
- * the integer accumulators can never roll past a quant-group boundary.
- * This revision folds every scale into fp16 during shared-memory
- * staging instead: swf[] holds true weights (code·(sc·d) − mn·dm) and
- * sxf[] holds scaled activations (xq·xs), so the mma accumulates the
- * finished dot product directly in fp32. There is no per-group epilogue
- * at all — the only tail work is the store.
+ * Every scale is folded into fp16 during shared-memory staging: swf[]
+ * holds true weights (code·(sc·d) − mn·dm) and sxf[] holds scaled
+ * activations (xq·xs), so the mma accumulates the finished dot product
+ * directly in fp32 and the only tail work is the store. Staging int8
+ * CODES instead needs an fp32 scale/min epilogue on the s32 accumulators
+ * every 32-element group (integer accumulators cannot roll past a
+ * quant-group boundary); a phase bisection put that epilogue at ~75% of
+ * kernel time.
  *
  * m16n8k8 is Turing's fp16 shape (sm_75+). Fragment layout (PTX ISA,
  * mma.m16n8k8.row.col.f32.f16.f16.f32):
@@ -2062,16 +2060,15 @@ __device__ __forceinline__ void mg_store(float *out, size_t out_stride,
 }
 
 /* ─── Ping-pong half-superblock pipeline ───────────────────────────────
- * A phase bisection showed staging (gmem prefetch + dequant + smem
- * stores) cost ~70% of kernel time once the sweep moved to ldmatrix —
- * the serial stage -> barrier -> sweep -> barrier chain left the MIO
- * pipe idle during compute and the tensor pipe idle during staging.
- * This revision splits every 256-elem superblock into two 128-elem
- * half tiles and runs them as ping-pong slots i = 0..2*n_sb-1: while
- * the warps sweep slot i out of buffer i&1, they also stage slot i+1
- * into buffer (i+1)&1 — decode/copy instructions fill the HMMA stall
- * slots, and only ONE barrier per half separates producer from
- * consumer. Stage roles split at warp granularity: threads 0-127
+ * With an ldmatrix sweep, a serial stage -> barrier -> sweep -> barrier
+ * chain leaves the MIO pipe idle during compute and the tensor pipe idle
+ * during staging; a phase bisection put staging (gmem prefetch + dequant
+ * + smem stores) at ~70% of kernel time. So every 256-elem superblock is
+ * split into two 128-elem half tiles run as ping-pong slots
+ * i = 0..2*n_sb-1: while the warps sweep slot i out of buffer i&1, they
+ * also stage slot i+1 into buffer (i+1)&1 — decode/copy instructions fill
+ * the HMMA stall slots, and only ONE barrier per half separates producer
+ * from consumer. Stage roles split at warp granularity: threads 0-127
  * decode weights (r2 = tid>>2 row, gc = tid&3 group column inside the
  * half), threads 128-255 copy activations (t2, sc). Total smem stays
  * 32 KB (wt 2x8KB + act 2x8KB) so two blocks still fit per SM. */
@@ -2241,10 +2238,8 @@ k_mmq_gemm_xh_q4k(const uint8_t *w, const __half *xh,
         const uint32_t h_ = i & 1u;
         if (i + 1u < s_hi)
             MG4_PRE(i + 1u);
-#ifndef MG_BENCH_STAGE_ONLY
         mg_sweep_h(sxf + h_ * MGH_H_BYTES, swf + h_ * MGH_H_BYTES,
                    mt, nt, acc);
-#endif
         if (i + 1u < s_hi)
             MG4_STAGE(i + 1u);
         __syncthreads();
@@ -2900,10 +2895,8 @@ k_mmq_gemm_xh_q6k(const uint8_t *w, const __half *xh,
         const uint32_t h_ = i & 1u;
         if (i + 1u < s_hi)
             MG6_PRE(i + 1u);
-#ifndef MG_BENCH_STAGE_ONLY
         mg_sweep_h(sxf + h_ * MGH_H_BYTES, swf + h_ * MGH_H_BYTES,
                    mt, nt, acc);
-#endif
         if (i + 1u < s_hi)
             MG6_STAGE(i + 1u);
         __syncthreads();

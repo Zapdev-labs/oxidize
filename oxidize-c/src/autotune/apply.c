@@ -37,14 +37,12 @@ OcError oc_apply_plan(const OcPlan *plan, OcApplyResult *result)
     result->mlock      = plan->use_mlock;
     result->mmap       = plan->use_mmap;
 
-    /* Translate NUMA strategy enum to string. */
     const char *s = oc_numa_strategy_name(plan->numa);
     strncpy(result->numa_strategy, s, sizeof(result->numa_strategy) - 1);
     result->numa_strategy[sizeof(result->numa_strategy) - 1] = '\0';
 
     result->applied = true;
 
-    /* Also update the process-global runtime state. */
     g_runtime = *result;
 
     return OC_OK;
@@ -69,7 +67,6 @@ OcError oc_apply_set_batch_size(uint32_t n)
 OcError oc_apply_set_numa(const char *strategy)
 {
     if (!strategy) return OC_ERR_INVALID_ARG;
-    /* Validate against known strategy names. */
     if (strcmp(strategy, "none") != 0 &&
         strcmp(strategy, "single") != 0 &&
         strcmp(strategy, "interleave") != 0) {

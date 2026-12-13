@@ -29,14 +29,12 @@ OcError oc_offload_init(OcOffloadPipeline *pipe, OcLlamaModel *model,
     pipe->cpu_sess = calloc(1, sizeof(OcLlamaSession));
     if (!pipe->cpu_sess) {
         free(pipe->transfer_buf);
-        if (pipe->cuda_ptr) oc_cuda_free(pipe->cuda_ptr);
         return OC_ERR_OOM;
     }
     OcError e = oc_llama_session_init(model, pipe->cpu_sess);
     if (e != OC_OK) {
         free(pipe->cpu_sess);
         free(pipe->transfer_buf);
-        if (pipe->cuda_ptr) oc_cuda_free(pipe->cuda_ptr);
         return e;
     }
 
@@ -83,7 +81,7 @@ uint32_t oc_offload_suggest_gpu_layers(uint64_t model_size_bytes,
     if (available_vram_bytes == 0) return 0;
     /* Rough estimate: each layer uses model_size / n_layer bytes.
      * We want to fit gpu_layers * (model_size / n_layer) + KV cache in VRAM.
-     * For simplicity, assume 20% overhead for KV cache + workspace. */
+     * Assume 20% overhead for KV cache + workspace. */
     uint64_t usable = (uint64_t)(available_vram_bytes * 0.8);
     /* Assume 32 layers as default estimate. */
     uint64_t per_layer = model_size_bytes / 32;
@@ -115,7 +113,6 @@ static size_t *collect_layer_indices(const OcPlanTensorInfo *tensors,
                                       size_t n_tensors, size_t *out_n)
 {
     *out_n = 0;
-    if (!tensors || n_tensors == 0) return NULL;
 
     size_t *indices = malloc(n_tensors * sizeof(size_t));
     if (!indices) return NULL;

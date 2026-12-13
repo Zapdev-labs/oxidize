@@ -1,10 +1,10 @@
 /*
  * gpu_dispatch.h — GPU task dispatch for inference workloads.
  *
- * Maintains a simple priority work queue of GPU tasks and a registry of
- * detected GPU devices. Since this is the dependency-free C11 port, the
- * device detector returns 0 devices when CUDA is unavailable — the queue
- * still accepts submissions so callers can test the API surface.
+ * Maintains a priority work queue of GPU tasks and a registry of detected
+ * GPU devices. Device detection is not implemented and always reports 0
+ * devices; the queue still accepts submissions so callers can test the API
+ * surface.
  */
 #ifndef OXIDIZE_GPU_DISPATCH_H
 #define OXIDIZE_GPU_DISPATCH_H
@@ -81,12 +81,11 @@ const char *oc_gpu_task_type_name(OcGpuTaskType type);
 OcError oc_gpu_dispatch_init(const OcGpuDispatchConfig *config,
                              OcGpuDispatch **out);
 
-/* Detect available GPU devices. In the dependency-free C11 port, this
- * returns OC_OK with n_devices=0 when CUDA is not compiled in. Free with
- * oc_gpu_dispatch_free. */
+/* Detect available GPU devices. Not implemented: always returns OC_OK with
+ * n_devices=0, including in OC_CUDA builds. */
 OcError oc_gpu_dispatch_detect(OcGpuDispatch *dispatch);
 
-/* Free all owned storage and reset state. Safe on NULL / already-freed. */
+/* Free the dispatch manager and its task queue. Safe on NULL. */
 void oc_gpu_dispatch_free(OcGpuDispatch *dispatch);
 
 /* ─── Task queue ────────────────────────────────────────────────────── */

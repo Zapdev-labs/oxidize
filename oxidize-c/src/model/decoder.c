@@ -3,7 +3,6 @@
  *
  * Converts token IDs to text with special token handling, BOS/EOS
  * awareness, and streaming support.
- * See include/oxidize/decoder.h for design notes.
  */
 #include "oxidize/decoder.h"
 
@@ -15,7 +14,6 @@
 /* Common special token prefixes used by SentencePiece, Tiktoken, etc. */
 static bool is_special_token(const char *text)
 {
-    if (!text) return false;
     /* <...> pattern: BPE/sentencepiece special tokens like <s>, </s>,
      * <pad>, <unk>, <mask>, etc. */
     if (text[0] == '<') {
@@ -30,17 +28,13 @@ static bool is_special_token(const char *text)
     return false;
 }
 
-/* Check if a token text is the BOS token. */
 static bool is_bos_token(const char *text)
 {
-    if (!text) return false;
     return strcmp(text, "<s>") == 0;
 }
 
-/* Check if a token text is the EOS token. */
 static bool is_eos_token(const char *text)
 {
-    if (!text) return false;
     return strcmp(text, "</s>") == 0 ||
            strcmp(text, "<|endoftext|>") == 0 ||
            strcmp(text, "<|im_end|>") == 0;
@@ -48,18 +42,11 @@ static bool is_eos_token(const char *text)
 
 /* ─── String helpers ────────────────────────────────────────────────────── */
 
-__attribute__((unused))
-static size_t str_len(const char *s)
-{
-    return s ? strlen(s) : 0;
-}
-
 /* Append src to dst at position *pos, up to out_size - 1 chars. Updates *pos.
  * Returns OC_ERR_OOM if not enough space (still writes what fits). */
 static OcError append_str(char *dst, size_t out_size, size_t *pos,
                            const char *src)
 {
-    if (!dst || out_size == 0 || !src) return OC_ERR_INVALID_ARG;
     size_t src_len = strlen(src);
     size_t avail = out_size - 1 - *pos;
     size_t to_copy = src_len < avail ? src_len : avail;
@@ -117,7 +104,6 @@ OcError oc_decoder_decode_token(OcDecoder *dec, const char *token_text,
         dec->last_was_space = false;
     }
 
-    /* Handle special tokens. */
     if (is_special_token(token_text)) {
         if (is_bos_token(token_text)) {
             if (dec->config.skip_special_tokens) {
@@ -160,9 +146,7 @@ OcError oc_decoder_decode_token(OcDecoder *dec, const char *token_text,
         text_to_write = token_text + 1;
     }
 
-    /* Add space prefix logic. */
     if (starts_with_space) {
-        /* If we should add a space and last wasn't a space, add one. */
         if (!dec->last_was_space && dec->config.add_space_prefix) {
             if (pos < out_size - 1) {
                 out[pos++] = ' ';
@@ -209,7 +193,6 @@ OcError oc_decoder_decode_tokens(OcDecoder *dec, const char **token_texts,
     for (size_t i = 0; i < n; i++) {
         char buf[4096];
         buf[0] = '\0';
-        /* Decode this token into a temp buffer. */
         /* Save state to restore after decoding this token. */
         size_t saved_n = dec->n_decoded;
         bool saved_space = dec->last_was_space;
@@ -218,18 +201,16 @@ OcError oc_decoder_decode_tokens(OcDecoder *dec, const char **token_texts,
                                              sizeof(buf));
         if (e != OC_OK) return e;
 
-        /* Restore n_decoded (we'll count at the end) and use the
-         * produced text. */
+        /* Restore the saved state; it is recomputed from the produced
+         * text below. */
         dec->n_decoded = saved_n;
         dec->last_was_space = saved_space;
 
-        /* Now apply the token's effect manually using the produced text. */
         if (strlen(buf) > 0) {
             e = append_str(out, out_size, &pos, buf);
             if (e != OC_OK) return e;
         }
 
-        /* Update state based on the produced text. */
         dec->n_decoded++;
         size_t blen = strlen(buf);
         if (blen > 0 && buf[blen - 1] == ' ') {

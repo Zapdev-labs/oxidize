@@ -430,7 +430,6 @@ OcError oc_middleware_init(OcMiddleware *mw, uint32_t enabled,
         free(mw->auth.api_key);
         return OC_ERR_INTERNAL;
     }
-    mw->rate_limiter.global_bucket.last_refill = 0;
 
     /* Audit */
     if (pthread_mutex_init(&mw->audit.lock, NULL) != 0) {

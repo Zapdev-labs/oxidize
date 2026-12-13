@@ -6,18 +6,12 @@
  * Bit-exact parity with the Rust scalar reference is a hard invariant
  * (VAL-QUANT-001..015).
  *
- * Scope (quant-standard-types feature):
- *   F32, F16, BF16, Q4_0, Q4_1, Q5_0, Q5_1, Q8_0,
- *   Q2_K, Q3_K_S/M/L, Q4_K_S/M, Q5_K_S/M, Q6_K,
- *   I8, I16, I32, I64, F64.
+ * Types: F32, F16, BF16, Q4_0, Q4_1, Q5_0, Q5_1, Q8_0, Q2_K, Q3_K_S/M/L,
+ * Q4_K_S/M, Q5_K_S/M, Q6_K, I8, I16, I32, I64, F64, plus the AL family, the
+ * IQ family, and NVFP4. The IQ1/IQ2/IQ3 types are dequant-only.
  *
- * SIMD dispatch (scalar/AVX2/AVX-512/NEON) is layered on by the
- * `quant-simd-dispatch` feature; this file is the scalar reference and the
- * only path used by the standard-types tests.
- *
- * AL-family / IQ-family / NVFP4 packings are added by the
- * `quant-al-iq-nvfp4` feature; their enum slots exist but their dispatch
- * arms return OC_ERR_QUANT here.
+ * oc_quant_dequant_row tries the SIMD kernels behind oc_simd_try_dequant
+ * (core/simd.c) first and falls back to the scalar reference here.
  */
 #include "oxidize/quant.h"
 #include "oxidize/iq2_vq.h"
@@ -834,7 +828,7 @@ static OcError dequant_al5_xs(const uint8_t *src, size_t src_len,
     return OC_OK;
 }
 
-/* IQ1_S dequant: 20-byte block, 256 values. Port of
+/* IQ1_S dequant: 50-byte block, 256 values. Port of
  * quant_iq_series.rs::dequantize_iq1_s_scalar. Layout:
  *   d[0..2] (f16), qs[2..34] (32 u8), qh[34..50] (8 u16 LE).
  * Each 32-value sub-block has scale `d * (2*((qh>>12)&7)+1)` and a ±0.125
@@ -1017,7 +1011,7 @@ float oc_quant_dot_iq1_xxxs_q8_k(const uint8_t *row, size_t blocks,
     return sum;
 }
 
-/* IQ1_M dequant: 20-byte block, 256 values. Port of
+/* IQ1_M dequant: 56-byte block, 256 values. Port of
  * quant_iq_series.rs::dequantize_iq1_m_scalar. Layout:
  *   qs[0..32] (32 u8), qh[32..48] (16 u8), scales[48..56] (8 u8). The d
  * scale is reconstructed from 4 u16 values packed across `scales`:
@@ -1077,10 +1071,8 @@ static OcError dequant_iq1_m(const uint8_t *src, size_t src_len,
         size_t out_ptr = 0;
         for (size_t ib = 0; ib < OC_QK_K / 32; ib++) {
             /* The two 3-bit sub-scales sit at bit offsets 6*(ib%2) and
-             * 6*(ib%2)+3 of the *16-bit* scale word sc[ib/2]. Reading an
-             * 8-bit scales[ib/2] instead made the +3 field of odd `ib`
-             * shift past the end (always 0) and left scales[4] and
-             * scales[6] unread entirely. */
+             * 6*(ib%2)+3 of the *16-bit* scale word sc[ib/2], not the
+             * byte scales[ib/2]. */
             uint16_t sc_ib = sc[ib / 2];
             uint32_t dl1_bits = (sc_ib >> (6u * (ib % 2u))) & 0x7u;
             uint32_t dl2_bits = (sc_ib >> (6u * (ib % 2u) + 3u)) & 0x7u;
@@ -1113,9 +1105,9 @@ static OcError dequant_iq1_m(const uint8_t *src, size_t src_len,
     return OC_OK;
 }
 
-/* IQ2_XXS dequant: 18-byte block, 256 values. Port of
+/* IQ2_XXS dequant: 66-byte block, 256 values. Port of
  * quant_iq_series.rs::dequantize_iq2_xxs_scalar. Layout:
- *   d[0..2] (f16), qs[2..18] (16 bytes = 4 ib32 × 4 bytes). Each ib32 has
+ *   d[0..2] (f16), qs[2..66] (64 bytes = 8 ib32 × 8 bytes). Each ib32 has
  *   8 bytes: aux0 (4 bytes, 4 grid indices) + aux1 (4 bytes, 4 7-bit sign
  *   selectors + 4-bit scale). */
 static OcError dequant_iq2_xxs(const uint8_t *src, size_t src_len,
@@ -1136,8 +1128,7 @@ static OcError dequant_iq2_xxs(const uint8_t *src, size_t src_len,
             /* Each 32-element group consumes 8 bytes: 4 grid indices then a
              * 32-bit word holding four 7-bit sign indices plus the 4-bit
              * scale. llama.cpp advances `q2` by 4 uint16 (= 8 bytes) per
-             * group — striding 4 bytes here re-read overlapping windows and
-             * left qs[36..63] of every block unused. */
+             * group. */
             const uint8_t *g = &qs[8 * ib32];
             uint32_t aux0 = (uint32_t)g[0]
                           | ((uint32_t)g[1] << 8)
@@ -1273,7 +1264,7 @@ static OcError dequant_iq2_s(const uint8_t *src, size_t src_len,
 /* IQ3_XXS dequant: 98-byte block, 256 values. Port of
  * quant_iq_series.rs::dequantize_iq3_xxs_scalar. Layout:
  *   d[0..2] (f16), qs[2..66] (64 bytes = QK_K/4), scales_and_signs[66..98]
- *   (32 bytes = 3 * (QK_K/8) — actually 8 ib32 × 4 bytes = 32 bytes).
+ *   (32 bytes = 8 ib32 × 4 bytes).
  *   Each ib32 reads 8 qs bytes (4 grid pairs × 2 bytes) and 4 bytes of
  *   scales/signs (aux32). */
 static OcError dequant_iq3_xxs(const uint8_t *src, size_t src_len,
@@ -1722,7 +1713,6 @@ static OcError pack_q5_0(const float *src, size_t value_count,
         float d = (max_abs == 0.0f) ? 0.0f : (max_abs / 16.0f);
         f16_le_write(&out_block[0], d);
         out_block[2] = out_block[3] = out_block[4] = out_block[5] = 0u;
-        out_block[6 + 0] = 0u; /* qs is fully overwritten below */
         for (size_t j = 0; j < OC_QK5_0 / 2; j++) {
             uint32_t q0 = (d == 0.0f) ? 16u
                         : (uint32_t)fminf(fmaxf((float)((int32_t)roundf(in_block[j] / d) + 16), 0.0f), 31.0f);
@@ -2288,7 +2278,7 @@ static OcError pack_q5_k(const float *src, size_t value_count,
 }
 
 /* Q6_K pack: 6-bit quantization with per-sub-block scale (signed).
- * Block layout (210 bytes): 128 bytes ql, 32 bytes qh, 16 bytes scales, 2 bytes f16 d. */
+ * Block layout (210 bytes): 128 bytes ql, 64 bytes qh, 16 bytes scales, 2 bytes f16 d. */
 static OcError pack_q6_k(const float *src, size_t value_count,
                          uint8_t *dst, size_t dst_len)
 {
@@ -2335,8 +2325,7 @@ static OcError pack_q6_k(const float *src, size_t value_count,
         uint8_t *qh = &out_block[128];
         memset(ql, 0, 128);
         /* qh is 64 bytes (two 32-byte groups), not 32: the loop below ORs
-         * into qh[group * 32 + l], so clearing only the first group left
-         * the second reading uninitialized memory. */
+         * into qh[group * 32 + l], so both groups must start cleared. */
         memset(qh, 0, 64);
 
         for (size_t group = 0; group < 2; group++) {

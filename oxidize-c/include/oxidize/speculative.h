@@ -111,9 +111,11 @@ double oc_speculative_estimated_speedup(const OcSpeculativeStats *stats);
 
 /* ─── Draft model loader convenience ──────────────────────────────────── */
 
-/* Load a GGUF file as a draft model for speculative decoding.
- * The caller owns the returned OcLlamaModel and must free it.
- * Returns OC_ERR_MODEL if the GGUF is not a valid draft model. */
+/* Load a GGUF file as a draft model for speculative decoding, with a
+ * session initialized on it by oc_llama_session_init(). The caller owns
+ * both: oc_llama_session_free() + free() the session, then oc_llama_free()
+ * + free() the model. On failure returns the error from oc_llama_load() or
+ * oc_llama_session_init(). */
 OcError oc_speculative_load_draft(const char *path,
                                     OcLlamaModel **out_model,
                                     OcLlamaSession **out_sess);

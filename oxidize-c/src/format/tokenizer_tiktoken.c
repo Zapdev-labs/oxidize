@@ -69,8 +69,7 @@ static uint64_t tikt_fnv1a_bytes(const uint8_t *data, size_t len)
  * (data, len) pairs owned by the map (malloc'd). Grows when load factor
  * > 0.7. Tombstone-free. */
 typedef struct {
-    uint8_t *keys_data;   /* concatenated key bytes (all keys packed)        */
-    size_t  *keys_off;     /* offset into keys_data for key i (cap+1 sentinels) */
+    size_t  *keys_off;     /* offset into byte_buf for key i                  */
     size_t  *keys_len;     /* byte length of key i                            */
     uint32_t *values;      /* id for key i                                    */
     bool    *occupied;     /* slot is live                                    */
@@ -89,7 +88,6 @@ static OcByteMap *tikt_bytemap_new(size_t initial_cap)
     while (cap < initial_cap) cap <<= 1;
     OcByteMap *m = (OcByteMap *)calloc(1, sizeof(OcByteMap));
     if (!m) return NULL;
-    m->keys_data = NULL;  /* unused; we store per-slot key pointers */
     m->keys_off = (size_t *)calloc(cap, sizeof(size_t));
     m->keys_len = (size_t *)calloc(cap, sizeof(size_t));
     m->values   = (uint32_t *)calloc(cap, sizeof(uint32_t));
@@ -184,7 +182,6 @@ static OcError tikt_bytemap_put(OcByteMap *m, const uint8_t *key, size_t key_len
 
     uint64_t hash = tikt_fnv1a_bytes(key, key_len) & (m->cap - 1);
     while (m->occupied[hash]) {
-        /* Compare existing key. */
         if (m->keys_len[hash] == key_len &&
             memcmp(m->byte_buf + m->keys_off[hash], key, key_len) == 0) {
             /* Replace value. The old offset's bytes are now orphaned in
@@ -383,6 +380,7 @@ OcError oc_tiktoken_new(const OcByteSlice *vocab_tokens, size_t n_vocab,
     t->id_to_token_len = oc_arena_alloc(arena, n_vocab * sizeof(size_t), sizeof(void *));
     if (!t->vocab || !t->merge_ranks || !t->merged_ids
         || !t->id_to_token_data || !t->id_to_token_len) {
+        oc_tiktoken_free(t);
         return OC_ERR_OOM;
     }
 
@@ -395,12 +393,12 @@ OcError oc_tiktoken_new(const OcByteSlice *vocab_tokens, size_t n_vocab,
         const uint8_t *data = vocab_tokens[id].data;
         size_t len = vocab_tokens[id].len;
         uint8_t *copy = oc_arena_alloc(arena, len ? len : 1, 1);
-        if (!copy) return OC_ERR_OOM;
+        if (!copy) { oc_tiktoken_free(t); return OC_ERR_OOM; }
         if (len) memcpy(copy, data, len);
         t->id_to_token_data[id] = copy;
         t->id_to_token_len[id] = len;
         OcError e = tikt_bytemap_put(t->vocab, copy, len, (uint32_t)id);
-        if (e != OC_OK) return e;
+        if (e != OC_OK) { oc_tiktoken_free(t); return e; }
         if (len == 1) {
             t->single_byte_id[data[0]] = (uint32_t)id;
         }
@@ -419,15 +417,17 @@ OcError oc_tiktoken_new(const OcByteSlice *vocab_tokens, size_t n_vocab,
         /* Build the merged token: left + right. */
         size_t merged_len = llen + rlen;
         uint8_t *merged = (uint8_t *)malloc(merged_len ? merged_len : 1);
-        if (!merged) return OC_ERR_OOM;
+        if (!merged) { oc_tiktoken_free(t); return OC_ERR_OOM; }
         if (llen) memcpy(merged, ldata, llen);
         if (rlen) memcpy(merged + llen, rdata, rlen);
         bool found = tikt_bytemap_get(t->vocab, merged, merged_len, &merged_id);
         free(merged);
         if (!found) continue;
 
-        tikt_u64map_put(t->merge_ranks, tikt_pair_key(left_id, right_id), (uint32_t)rank);
-        tikt_u64map_put(t->merged_ids, tikt_pair_key(left_id, right_id), merged_id);
+        OcError e = tikt_u64map_put(t->merge_ranks, tikt_pair_key(left_id, right_id), (uint32_t)rank);
+        if (e == OC_OK)
+            e = tikt_u64map_put(t->merged_ids, tikt_pair_key(left_id, right_id), merged_id);
+        if (e != OC_OK) { oc_tiktoken_free(t); return e; }
     }
 
     *out = t;
@@ -452,6 +452,8 @@ OcError oc_tiktoken_with_unknown_token(OcTiktokenTokenizer *t, OcArena *arena,
         uint8_t **new_data = oc_arena_alloc(arena, (id + 1) * sizeof(uint8_t *), sizeof(void *));
         size_t   *new_len = oc_arena_alloc(arena, (id + 1) * sizeof(size_t), sizeof(void *));
         if (!new_data || !new_len) return OC_ERR_OOM;
+        OcError e = tikt_bytemap_put(t->vocab, copy, token_len, id);
+        if (e != OC_OK) return e;
         for (size_t i = 0; i < t->vocab_size; ++i) {
             new_data[i] = t->id_to_token_data[i];
             new_len[i] = t->id_to_token_len[i];
@@ -461,7 +463,6 @@ OcError oc_tiktoken_with_unknown_token(OcTiktokenTokenizer *t, OcArena *arena,
         t->id_to_token_data = new_data;
         t->id_to_token_len = new_len;
         t->vocab_size = id + 1;
-        tikt_bytemap_put(t->vocab, copy, token_len, id);
     }
     t->has_unknown = true;
     t->unknown_id = id;
@@ -531,7 +532,7 @@ OcError oc_tiktoken_encode(const OcTiktokenTokenizer *t, const char *text,
     size_t text_len = strlen(text);
     if (text_len == 0) return OC_OK;
 
-    /* Step 1: build the initial id sequence — one id per input byte. */
+    /* Build the initial id sequence — one id per input byte. */
     size_t cap = text_len;
     uint32_t *seq = (uint32_t *)malloc(cap * sizeof(uint32_t));
     if (!seq) return OC_ERR_OOM;
@@ -552,7 +553,7 @@ OcError oc_tiktoken_encode(const OcTiktokenTokenizer *t, const char *text,
         seq[n++] = id;
     }
 
-    /* Step 2: BPE merge loop. */
+    /* BPE merge loop. */
     while (n >= 2) {
         uint32_t left, right, merged_id;
         if (!tikt_find_best_merge(t, seq, n, &left, &right, &merged_id)) {
@@ -776,10 +777,16 @@ OcError oc_tiktoken_load_from_gguf(const OcGgufFile *gguf, OcArena *arena,
         free(merged);
         if (!found) continue;
 
-        tikt_u64map_put(t->merge_ranks,
-                       tikt_pair_key(left_id, right_id), (uint32_t)rank);
-        tikt_u64map_put(t->merged_ids,
-                       tikt_pair_key(left_id, right_id), merged_id);
+        e = tikt_u64map_put(t->merge_ranks,
+                            tikt_pair_key(left_id, right_id), (uint32_t)rank);
+        if (e == OC_OK)
+            e = tikt_u64map_put(t->merged_ids,
+                                tikt_pair_key(left_id, right_id), merged_id);
+        if (e != OC_OK) {
+            oc_vector_free(&tokens); oc_vector_free(&merges);
+            oc_tiktoken_free(t);
+            return e;
+        }
     }
 
     oc_vector_free(&tokens);

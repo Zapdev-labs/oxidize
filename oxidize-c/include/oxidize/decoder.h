@@ -61,7 +61,7 @@ OcError oc_decoder_reset(OcDecoder *dec);
 /* Get the number of tokens decoded since init/reset. */
 size_t oc_decoder_n_decoded(const OcDecoder *dec);
 
-/* Free the decoder (no-op for now, but provided for future-proofing). */
+/* Zero the decoder. It owns no heap memory. Safe on NULL. */
 void oc_decoder_free(OcDecoder *dec);
 
 #ifdef __cplusplus

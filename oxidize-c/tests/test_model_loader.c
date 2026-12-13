@@ -128,6 +128,32 @@ Test(mloader, arch_roundtrip)
     }
 }
 
+Test(mloader, vocab_size_is_token_array_length)
+{
+    const char *path = "/tmp/oxidize-c-model-loader-vocab.gguf";
+    unlink(path);
+    OcGgufWriter writer;
+    cr_assert_eq(oc_gguf_writer_init(path, "llama", &writer), OC_OK);
+    const char *const tokens[] = {"<s>", "</s>", "a"};
+    cr_assert_eq(oc_gguf_writer_add_array_string(
+                     &writer, "tokenizer.ggml.tokens", tokens, 3), OC_OK);
+    const uint64_t dims[] = {2};
+    const float data[] = {1.0f, 2.0f};
+    cr_assert_eq(oc_gguf_writer_add_tensor(&writer, "w", 1, dims, 0, data,
+                                           sizeof(data)), OC_OK);
+    cr_assert_eq(oc_gguf_writer_finalize(&writer), OC_OK);
+    oc_gguf_writer_free(&writer);
+
+    OcModelLoader loader;
+    cr_assert_eq(oc_model_loader_init(&loader, path), OC_OK);
+    cr_assert_eq(oc_model_loader_load(&loader), OC_OK);
+    unlink(path);
+    cr_assert_eq(loader.metadata.vocab_size, 3,
+                 "vocab_size must be the token count, got %u",
+                 loader.metadata.vocab_size);
+    oc_model_loader_free(&loader);
+}
+
 Test(mloader, reports_exact_tensor_byte_sizes)
 {
     unlink(MODEL_LOADER_FIXTURE);

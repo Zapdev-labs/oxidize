@@ -81,6 +81,8 @@ OcError oc_flash_attention_multi_head(const float *q,
                                       float *temp)
 {
     if (!q || !k_cache || !v_cache || !out) return OC_ERR_INVALID_ARG;
+    if (n_heads_kv == 0 || (n_heads % n_heads_kv) != 0)
+        return OC_ERR_INVALID_ARG;
     size_t group_size = n_heads / n_heads_kv;
     size_t kv_row_floats = n_heads_kv * head_dim;
 
@@ -93,12 +95,8 @@ OcError oc_flash_attention_multi_head(const float *q,
         const float *k_h = k_cache + kv_head * head_dim;
         const float *v_h = v_cache + kv_head * head_dim;
 
-        /* We need to compute attention with the correct stride.
-         * k_cache layout: [seq_len, n_heads_kv, head_dim]
-         * So k_cache[t * kv_row_floats + kv_head * head_dim + i] = K[t][kv_head][i]
-         *
-         * For the flash attention call, we need a strided view; the shared
-         * helper handles the per-position stride. */
+        /* k_cache layout: [seq_len, n_heads_kv, head_dim]
+         * So k_cache[t * kv_row_floats + kv_head * head_dim + i] = K[t][kv_head][i] */
         flash_online_softmax(q_h, k_h, v_h, 0, seq_len, head_dim,
                              kv_row_floats, out_h);
     }

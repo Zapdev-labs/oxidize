@@ -152,7 +152,6 @@ OcError oc_gemm_weight(const OcWeightStorage *ws,
     if (!ws || !inputs || !outputs) return OC_ERR_INVALID_ARG;
     if (rows == 0 || cols == 0 || batch == 0) return OC_ERR_INVALID_ARG;
 
-    /* For batch=1, use GEMV. */
     if (batch == 1)
         return oc_gemv_weight(ws, rows, cols, inputs, outputs);
 
@@ -260,24 +259,23 @@ OcError oc_moe_ffn_forward(const OcWeightStorage *gate_inp,
     if (n_per_tok > n_slots) n_per_tok = n_slots;
     bool sigmoid_gating = cfg->expert_gating_sigmoid;
 
-    /* Zero output. */
     memset(ffn_out, 0, h * sizeof(float));
 
-    /* 1. Router logits: [n_slots] */
+    /* Router logits: [n_slots] */
     memset(router_logits, 0, n_slots * sizeof(float));
     OcError e = oc_gemv_weight(gate_inp, n_slots, h, normed, router_logits);
     if (e != OC_OK) return e;
 
-    /* 2. Gating: softmax (Mixtral) or sigmoid + bias (LFM2MoE). */
+    /* Gating: softmax (Mixtral) or sigmoid + bias (LFM2MoE). */
     if (sigmoid_gating) {
         for (size_t i = 0; i < n_slots; i++)
             router_logits[i] = 1.0f / (1.0f + expf(-router_logits[i]));
         for (size_t i = 0; i < n_slots; i++) {
             float bias = exp_probs_b ? exp_probs_b[i] : 0.0f;
             expert_scores[i].idx = i;
-            /* Historically the bias was folded into the weight here. It still
-             * is for sigmoid gating, which is what LFM2MoE expects; only the
-             * softmax path below separates selection from weight. */
+            /* Sigmoid gating folds the bias into the weight, which is what
+             * LFM2MoE expects; only the softmax path below separates
+             * selection from weight. */
             expert_scores[i].weight = router_logits[i] + bias;
             expert_scores[i].select = expert_scores[i].weight;
         }
@@ -305,7 +303,7 @@ OcError oc_moe_ffn_forward(const OcWeightStorage *gate_inp,
         }
     }
 
-    /* 2b. DeepSeek group-limited routing (skip if n_group <= 1). */
+    /* DeepSeek group-limited routing (skip if n_group <= 1). */
     if (cfg->expert_group_count > 1 &&
         cfg->expert_group_used_count > 0 &&
         cfg->expert_group_used_count < cfg->expert_group_count &&
@@ -325,7 +323,6 @@ OcError oc_moe_ffn_forward(const OcWeightStorage *gate_inp,
                 group_max[g] = expert_scores[i].select;
         }
         /* Find top n_group_used groups. */
-        /* Simple: mark groups as selected or not. */
         bool *group_selected = calloc(n_group, sizeof(bool));
         if (!group_selected) { free(group_max); return OC_ERR_OOM; }
         for (size_t sel = 0; sel < n_group_used; sel++) {
@@ -349,10 +346,10 @@ OcError oc_moe_ffn_forward(const OcWeightStorage *gate_inp,
         free(group_selected);
     }
 
-    /* 3. Sort experts by score (descending). */
+    /* Sort experts by score (descending). */
     qsort(expert_scores, n_slots, sizeof(OcExpertScore), compare_expert_scores);
 
-    /* 4. Renormalize weights over top-k.
+    /* Renormalize weights over top-k.
      *
      * LongCat does NOT renormalize: the softmax already spans all 896 slots
      * and the routed mass is meant to be less than 1 when zero experts win,
@@ -364,10 +361,9 @@ OcError oc_moe_ffn_forward(const OcWeightStorage *gate_inp,
         for (size_t k = 0; k < n_per_tok; k++)
             weight_sum += expert_scores[k].weight;
     }
-    /* Apply expert_weights_scale. */
     float scale = cfg->expert_weights_scale;
 
-    /* 5. Run top-k experts and accumulate. */
+    /* Run top-k experts and accumulate. */
     for (size_t k = 0; k < n_per_tok; k++) {
         size_t expert_idx = expert_scores[k].idx;
         float weight = expert_scores[k].weight;

@@ -231,7 +231,6 @@ OcError oc_batch_step(OcBatchEngine *engine,
     if (!engine || !out || !n_out) return OC_ERR_INVALID_ARG;
     if (max_out == 0) return OC_ERR_INVALID_ARG;
 
-    /* Admit pending requests. */
     admit_pending(engine);
 
     *n_out = 0;

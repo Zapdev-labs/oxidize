@@ -2,6 +2,7 @@
 #include <criterion/criterion.h>
 #include "oxidize/tensor_ops.h"
 #include <math.h>
+#include <stdlib.h>
 #include <string.h>
 
 Test(tensor, add)
@@ -78,6 +79,47 @@ Test(tensor, softmax)
     /* Largest input → largest output. */
     cr_assert(out[2] > out[1]);
     cr_assert(out[1] > out[0]);
+}
+
+Test(tensor, softmax_online_matches_reference)
+{
+    /* Rising, wobbling inputs move the running max many times, so every
+     * rescale path is exercised. Reference is a double-precision softmax. */
+    enum { N = 64 };
+    float a[N], out[N];
+    for (size_t i = 0; i < N; i++)
+        a[i] = 0.25f * (float)i + 3.0f * sinf((float)i);
+    double max = a[0];
+    for (size_t i = 1; i < N; i++)
+        if (a[i] > max) max = a[i];
+    double sum = 0.0;
+    for (size_t i = 0; i < N; i++) sum += exp((double)a[i] - max);
+
+    oc_tensor_softmax_online_f32(a, out, N);
+    for (size_t i = 0; i < N; i++) {
+        float ref = (float)(exp((double)a[i] - max) / sum);
+        cr_assert_float_eq(out[i], ref, 1e-5f, "out[%zu]=%g ref=%g",
+                           i, out[i], ref);
+    }
+}
+
+Test(tensor, softmax_online_linear_time, .timeout = 10.0)
+{
+    /* 1M elements: linear work is a few ms, quadratic work is ~5e11
+     * multiply-adds and cannot finish inside the timeout. */
+    size_t n = (size_t)1 << 20;
+    float *a = malloc(n * sizeof(*a));
+    float *out = malloc(n * sizeof(*out));
+    cr_assert_not_null(a);
+    cr_assert_not_null(out);
+    for (size_t i = 0; i < n; i++) a[i] = (float)(i & 1023u) / 256.0f;
+
+    oc_tensor_softmax_online_f32(a, out, n);
+    double sum = 0.0;
+    for (size_t i = 0; i < n; i++) sum += out[i];
+    cr_assert_float_eq(sum, 1.0, 1e-3, "sum=%g", sum);
+    free(a);
+    free(out);
 }
 
 Test(tensor, softmax_temp)

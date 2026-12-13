@@ -63,7 +63,6 @@ OcError oc_weight_storage_mmap(OcWeightStorage *ws,
                                 const uint8_t *mmap_base,
                                 size_t offset, size_t size);
 
-/* Check if storage is empty. */
 bool oc_weight_storage_is_empty(const OcWeightStorage *ws);
 
 /* Compute output dimension given input dimension.

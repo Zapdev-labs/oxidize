@@ -40,8 +40,8 @@ uint32_t oc_sample_mirostat_v1(const float *logits, size_t vocab_size,
                                 float *mu, float tau, float eta,
                                 uint32_t *state);
 
-/* Mirostat v2: directly estimates surprise and adjusts.
- * Simpler than v1, uses top-p instead of top-k. */
+/* Mirostat v2: keeps tokens whose surprise -log(p) is at most *mu (always
+ * at least the top token), samples among them, and updates *mu. */
 uint32_t oc_sample_mirostat_v2(const float *logits, size_t vocab_size,
                                 float *mu, float tau, float eta,
                                 uint32_t *state);
@@ -101,7 +101,6 @@ typedef struct OcBeamSearchState {
     size_t  n_finished;     /* count of finished beams                      */
 } OcBeamSearchState;
 
-/* Initialize beam search state. */
 OcError oc_beam_search_init(OcBeamSearchState *st, size_t beam_width,
                              size_t max_length, float length_penalty,
                              uint32_t eos_token, uint32_t first_token);
@@ -117,7 +116,6 @@ bool oc_beam_search_done(const OcBeamSearchState *st);
 /* Get the best (highest log_prob) beam. */
 const OcBeam *oc_beam_search_best(const OcBeamSearchState *st);
 
-/* Free beam search state. */
 void oc_beam_search_free(OcBeamSearchState *st);
 
 /* ─── Contrastive search ────────────────────────────────────────────────── */
@@ -166,7 +164,6 @@ typedef struct OcSamplerChain {
 /* Initialize an empty sampler chain. */
 void oc_sampler_chain_init(OcSamplerChain *chain);
 
-/* Add a step to the chain. */
 OcError oc_sampler_chain_add(OcSamplerChain *chain,
                               OcSamplerStepType type,
                               float param1, float param2);
@@ -178,7 +175,6 @@ uint32_t oc_sampler_chain_sample(OcSamplerChain *chain,
                                   size_t n_recent,
                                   float *mirostat_mu);
 
-/* Free the chain. */
 void oc_sampler_chain_free(OcSamplerChain *chain);
 
 #ifdef __cplusplus

@@ -74,7 +74,8 @@ OcError oc_gossip_config_init(OcGossipConfig *cfg);
 OcError oc_gossip_init(const OcGossipConfig *config, uint64_t self_id,
                        OcGossipState **out);
 
-/* Free all owned storage and reset state. Safe on NULL / already-freed. */
+/* Free all owned storage and the object itself. Safe on NULL; the pointer
+ * is invalid afterwards, so do not free it twice. */
 void oc_gossip_free(OcGossipState *state);
 
 /* ─── Peer management ───────────────────────────────────────────────── */

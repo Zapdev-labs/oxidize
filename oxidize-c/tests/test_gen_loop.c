@@ -9,6 +9,57 @@
 #include <string.h>
 #include <math.h>
 
+static void fill_tiny_layer(OcLayerWeights *layer_out)
+{
+    OcLayerWeights layer;
+    oc_layer_weights_init(&layer);
+
+    layer.attn_norm = malloc(4 * sizeof(float));
+    for (size_t i = 0; i < 4; i++) layer.attn_norm[i] = 1.0f;
+    layer.n_attn_norm = 4;
+
+    float *q_w = malloc(16 * sizeof(float));
+    memset(q_w, 0, 16 * sizeof(float));
+    for (size_t i = 0; i < 4; i++) q_w[i * 4 + i] = 1.0f;
+    oc_weight_storage_f32(&layer.attn_q, q_w, 16);
+
+    float *k_w = malloc(16 * sizeof(float));
+    memset(k_w, 0, 16 * sizeof(float));
+    for (size_t i = 0; i < 4; i++) k_w[i * 4 + i] = 1.0f;
+    oc_weight_storage_f32(&layer.attn_k, k_w, 16);
+
+    float *v_w = malloc(16 * sizeof(float));
+    memset(v_w, 0, 16 * sizeof(float));
+    for (size_t i = 0; i < 4; i++) v_w[i * 4 + i] = 1.0f;
+    oc_weight_storage_f32(&layer.attn_v, v_w, 16);
+
+    float *ao_w = malloc(16 * sizeof(float));
+    memset(ao_w, 0, 16 * sizeof(float));
+    for (size_t i = 0; i < 4; i++) ao_w[i * 4 + i] = 1.0f;
+    oc_weight_storage_f32(&layer.attn_output, ao_w, 16);
+
+    layer.ffn_norm = malloc(4 * sizeof(float));
+    for (size_t i = 0; i < 4; i++) layer.ffn_norm[i] = 1.0f;
+    layer.n_ffn_norm = 4;
+
+    float *fg_w = malloc(32 * sizeof(float));
+    memset(fg_w, 0, 32 * sizeof(float));
+    for (size_t i = 0; i < 4; i++) fg_w[i * 4 + i] = 1.0f;
+    oc_weight_storage_f32(&layer.ffn_gate, fg_w, 32);
+
+    float *fu_w = malloc(32 * sizeof(float));
+    memset(fu_w, 0, 32 * sizeof(float));
+    for (size_t i = 0; i < 4; i++) fu_w[i * 4 + i] = 1.0f;
+    oc_weight_storage_f32(&layer.ffn_up, fu_w, 32);
+
+    float *fd_w = malloc(32 * sizeof(float));
+    memset(fd_w, 0, 32 * sizeof(float));
+    for (size_t i = 0; i < 4; i++) fd_w[i * 8 + i] = 1.0f;
+    oc_weight_storage_f32(&layer.ffn_down, fd_w, 32);
+
+    *layer_out = layer;
+}
+
 /* Reuse the tiny model setup from test_inf_forward.c. */
 static void setup_tiny_model(OcInferenceModel *m)
 {
@@ -53,51 +104,7 @@ static void setup_tiny_model(OcInferenceModel *m)
     /* Create 2 layers (same as test_inf_forward.c). */
     for (size_t li = 0; li < 2; li++) {
         OcLayerWeights layer;
-        oc_layer_weights_init(&layer);
-
-        layer.attn_norm = malloc(4 * sizeof(float));
-        for (size_t i = 0; i < 4; i++) layer.attn_norm[i] = 1.0f;
-        layer.n_attn_norm = 4;
-
-        float *q_w = malloc(16 * sizeof(float));
-        memset(q_w, 0, 16 * sizeof(float));
-        for (size_t i = 0; i < 4; i++) q_w[i * 4 + i] = 1.0f;
-        oc_weight_storage_f32(&layer.attn_q, q_w, 16);
-
-        float *k_w = malloc(16 * sizeof(float));
-        memset(k_w, 0, 16 * sizeof(float));
-        for (size_t i = 0; i < 4; i++) k_w[i * 4 + i] = 1.0f;
-        oc_weight_storage_f32(&layer.attn_k, k_w, 16);
-
-        float *v_w = malloc(16 * sizeof(float));
-        memset(v_w, 0, 16 * sizeof(float));
-        for (size_t i = 0; i < 4; i++) v_w[i * 4 + i] = 1.0f;
-        oc_weight_storage_f32(&layer.attn_v, v_w, 16);
-
-        float *ao_w = malloc(16 * sizeof(float));
-        memset(ao_w, 0, 16 * sizeof(float));
-        for (size_t i = 0; i < 4; i++) ao_w[i * 4 + i] = 1.0f;
-        oc_weight_storage_f32(&layer.attn_output, ao_w, 16);
-
-        layer.ffn_norm = malloc(4 * sizeof(float));
-        for (size_t i = 0; i < 4; i++) layer.ffn_norm[i] = 1.0f;
-        layer.n_ffn_norm = 4;
-
-        float *fg_w = malloc(32 * sizeof(float));
-        memset(fg_w, 0, 32 * sizeof(float));
-        for (size_t i = 0; i < 4; i++) fg_w[i * 4 + i] = 1.0f;
-        oc_weight_storage_f32(&layer.ffn_gate, fg_w, 32);
-
-        float *fu_w = malloc(32 * sizeof(float));
-        memset(fu_w, 0, 32 * sizeof(float));
-        for (size_t i = 0; i < 4; i++) fu_w[i * 4 + i] = 1.0f;
-        oc_weight_storage_f32(&layer.ffn_up, fu_w, 32);
-
-        float *fd_w = malloc(32 * sizeof(float));
-        memset(fd_w, 0, 32 * sizeof(float));
-        for (size_t i = 0; i < 4; i++) fd_w[i * 8 + i] = 1.0f;
-        oc_weight_storage_f32(&layer.ffn_down, fd_w, 32);
-
+        fill_tiny_layer(&layer);
         oc_inf_model_add_layer(m, &layer);
     }
 
@@ -110,6 +117,26 @@ static int token_cb(uint32_t token, const char *piece, void *user)
     (void)token; (void)piece; (void)user;
     s_callback_count++;
     return 0;
+}
+
+/* Attach a usable MTP block to the tiny model: eh_proj sums the embedding
+ * and hidden halves, followed by one tiny attention + FFN layer. */
+static void attach_tiny_mtp(OcInferenceModel *m)
+{
+    OcMtpWeights *mtp = malloc(sizeof(*mtp));
+    oc_mtp_weights_init(mtp);
+    float *eh = calloc(32, sizeof(float));
+    for (size_t i = 0; i < 4; i++) {
+        eh[i * 8 + i] = 1.0f;
+        eh[i * 8 + 4 + i] = 1.0f;
+    }
+    oc_weight_storage_f32(&mtp->eh_proj, eh, 32);
+    mtp->enorm = malloc(4 * sizeof(float));
+    mtp->hnorm = malloc(4 * sizeof(float));
+    for (size_t i = 0; i < 4; i++) mtp->enorm[i] = mtp->hnorm[i] = 1.0f;
+    fill_tiny_layer(&mtp->layer);
+    oc_inf_model_set_mtp(m, mtp);
+    cr_assert(oc_inf_model_has_mtp(m), "fixture must take the MTP path");
 }
 
 Test(gen_loop, basic_run)
@@ -211,6 +238,144 @@ Test(gen_loop, mtp_fallback)
 
     oc_gen_result_free(&result);
     oc_inf_model_free(&m);
+}
+
+/* A failed prefill must be returned before any token is sampled from the
+ * missing logits. Removing the final norm makes the output head fail. */
+Test(gen_loop, mtp_prefill_head_error_is_returned)
+{
+    OcInferenceModel m;
+    setup_tiny_model(&m);
+    attach_tiny_mtp(&m);
+    free(m.norm_weight);
+    m.norm_weight = NULL;
+
+    OcGenConfig cfg;
+    oc_gen_config_init(&cfg);
+    cfg.max_tokens = 4;
+    cfg.temperature = 0.0f;
+    cfg.stop_on_eos = false;
+
+    OcGenResult result;
+    oc_gen_result_init(&result, 256);
+
+    uint32_t prompt[] = {1, 2};
+    s_callback_count = 0;
+    OcError e = oc_gen_run_mtp(&m, prompt, 2, &cfg, 4, &result, token_cb, NULL);
+    cr_assert_eq(e, OC_ERR_MODEL, "expected the head error, got %d", e);
+    cr_assert_eq(result.n_tokens, 0);
+    cr_assert_eq(s_callback_count, 0);
+
+    oc_gen_result_free(&result);
+    oc_inf_model_free(&m);
+}
+
+/* Same for the empty-prompt branch, whose forward pass fails when the
+ * context has no room for position 0. */
+Test(gen_loop, mtp_empty_prompt_forward_error_is_returned)
+{
+    OcInferenceModel m;
+    setup_tiny_model(&m);
+    attach_tiny_mtp(&m);
+    m.config.context_size = 0;
+
+    OcGenConfig cfg;
+    oc_gen_config_init(&cfg);
+    cfg.max_tokens = 4;
+    cfg.temperature = 0.0f;
+    cfg.stop_on_eos = false;
+
+    OcGenResult result;
+    oc_gen_result_init(&result, 256);
+
+    s_callback_count = 0;
+    OcError e = oc_gen_run_mtp(&m, NULL, 0, &cfg, 4, &result, token_cb, NULL);
+    cr_assert_eq(e, OC_ERR_INVALID_ARG, "expected the forward error, got %d", e);
+    cr_assert_eq(result.n_tokens, 0);
+    cr_assert_eq(s_callback_count, 0);
+
+    oc_gen_result_free(&result);
+    oc_inf_model_free(&m);
+}
+
+/* Speculative decoding must be lossless: draft tokens decide only what is
+ * accepted, so greedy MTP output equals target-only greedy output. */
+Test(gen_loop, mtp_greedy_matches_target_only)
+{
+    OcGenConfig cfg;
+    oc_gen_config_init(&cfg);
+    cfg.max_tokens = 6;
+    cfg.temperature = 0.0f;
+    cfg.stop_on_eos = false;
+    uint32_t prompt[] = {3, 7};
+
+    OcInferenceModel target;
+    setup_tiny_model(&target);
+    OcGenResult expected;
+    oc_gen_result_init(&expected, 256);
+    cr_assert_eq(oc_gen_run(&target, prompt, 2, &cfg, &expected, NULL, NULL),
+                 OC_OK);
+
+    OcInferenceModel mtp;
+    setup_tiny_model(&mtp);
+    attach_tiny_mtp(&mtp);
+    OcGenResult got;
+    oc_gen_result_init(&got, 256);
+    cr_assert_eq(oc_gen_run_mtp(&mtp, prompt, 2, &cfg, 3, &got, NULL, NULL),
+                 OC_OK);
+
+    cr_assert_eq(got.n_tokens, expected.n_tokens);
+    for (size_t i = 0; i < expected.n_tokens; i++)
+        cr_assert_eq(got.tokens[i], expected.tokens[i],
+                     "token %zu: mtp %u, target %u", i, got.tokens[i],
+                     expected.tokens[i]);
+
+    oc_gen_result_free(&got);
+    oc_gen_result_free(&expected);
+    oc_inf_model_free(&mtp);
+    oc_inf_model_free(&target);
+}
+
+/* All-zero logits make greedy pick token 0 (EOS) first. MTP generation must
+ * stop there, as oc_gen_run does. */
+Test(gen_loop, mtp_stops_on_eos_first_token)
+{
+    OcGenConfig cfg;
+    oc_gen_config_init(&cfg);
+    cfg.max_tokens = 6;
+    cfg.temperature = 0.0f;
+    cfg.stop_on_eos = true;
+    uint32_t prompt[] = {3, 7};
+
+    OcInferenceModel target;
+    setup_tiny_model(&target);
+    memset(target.output_weight.f32_data, 0, 64 * sizeof(float));
+    OcGenResult expected;
+    oc_gen_result_init(&expected, 256);
+    cr_assert_eq(oc_gen_run(&target, prompt, 2, &cfg, &expected, NULL, NULL),
+                 OC_OK);
+    cr_assert(expected.stopped_on_eos);
+    cr_assert_eq(expected.n_tokens, 1u);
+
+    OcInferenceModel mtp;
+    setup_tiny_model(&mtp);
+    memset(mtp.output_weight.f32_data, 0, 64 * sizeof(float));
+    attach_tiny_mtp(&mtp);
+    OcGenResult got;
+    oc_gen_result_init(&got, 256);
+    s_callback_count = 0;
+    cr_assert_eq(oc_gen_run_mtp(&mtp, prompt, 2, &cfg, 3, &got, token_cb, NULL),
+                 OC_OK);
+    cr_assert(got.stopped_on_eos);
+    cr_assert_eq(got.n_tokens, 1u, "generated %zu tokens past EOS",
+                 got.n_tokens - 1);
+    cr_assert_eq(got.tokens[0], 0u);
+    cr_assert_eq(s_callback_count, 1);
+
+    oc_gen_result_free(&got);
+    oc_gen_result_free(&expected);
+    oc_inf_model_free(&mtp);
+    oc_inf_model_free(&target);
 }
 
 Test(gen_loop, null_safety)

@@ -26,13 +26,7 @@ OcError oc_bytes_from_data(OcBytes *b, const uint8_t *data, size_t size, bool co
     if (size > 0 && !data) return OC_ERR_INVALID_ARG;
 
     if (copy) {
-        if (size == 0) {
-            b->data     = NULL;
-            b->size     = 0;
-            b->capacity = 0;
-            b->owned    = false;
-            return OC_OK;
-        }
+        if (size == 0) return OC_OK;
         uint8_t *buf = (uint8_t *)malloc(size);
         if (!buf) return OC_ERR_OOM;
         memcpy(buf, data, size);

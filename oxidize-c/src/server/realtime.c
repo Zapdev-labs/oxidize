@@ -29,15 +29,11 @@ static const char *find_field_value(const char *json, size_t len,
     int pn = snprintf(pattern, sizeof(pattern), "\"%s\"", key);
     if (pn < 0 || (size_t)pn >= sizeof(pattern)) return NULL;
     const char *end = json + len;
-    const char *p = json;
-    while (p < end) {
-        const char *hit = memmem(p, (size_t)(end - p), pattern, (size_t)pn);
-        if (hit == NULL) return NULL;
-        const char *c = hit + pn;
-        while (c < end && (*c == ' ' || *c == '\t' || *c == ':')) c++;
-        return c;
-    }
-    return NULL;
+    const char *hit = memmem(json, len, pattern, (size_t)pn);
+    if (hit == NULL) return NULL;
+    const char *c = hit + pn;
+    while (c < end && (*c == ' ' || *c == '\t' || *c == ':')) c++;
+    return c;
 }
 
 /* Extract a quoted string field value into `out` (NUL-terminated). Returns
@@ -146,6 +142,17 @@ OcError oc_realtime_session_init(OcRealtimeSession *sess,
                                  OcLlamaModel *model,
                                  OcTokenizer *tokenizer)
 {
+    OcKvCacheType kv = model != NULL
+        ? oc_llama_select_kv_type(model->cfg.n_ctx, NULL) : OC_KV_F32;
+    return oc_realtime_session_init_kv(sess, ws, model, tokenizer, kv);
+}
+
+OcError oc_realtime_session_init_kv(OcRealtimeSession *sess,
+                                    OcWsSession *ws,
+                                    OcLlamaModel *model,
+                                    OcTokenizer *tokenizer,
+                                    OcKvCacheType kv_type)
+{
     if (sess == NULL || ws == NULL) return OC_ERR_INVALID_ARG;
     memset(sess, 0, sizeof(*sess));
     sess->ws = ws;
@@ -155,7 +162,7 @@ OcError oc_realtime_session_init(OcRealtimeSession *sess,
     strncpy(sess->cfg.voice, "alloy", sizeof(sess->cfg.voice) - 1);
     sess->cfg.max_response_tokens = 512u;
     if (model != NULL) {
-        OcError e = oc_llama_session_init(model, &sess->llama_sess);
+        OcError e = oc_llama_session_init_kv(model, &sess->llama_sess, kv_type);
         if (e != OC_OK) return e;
         sess->has_llama_sess = true;
     }
@@ -322,10 +329,13 @@ OcError oc_realtime_process_message(OcRealtimeSession *sess,
                                    "{\"message\":\"missing delta\"}");
             return OC_ERR_FORMAT;
         }
-        return generate_text_response(sess, delta);
+        if (sess->inference_lock != NULL) pthread_mutex_lock(sess->inference_lock);
+        OcError e = generate_text_response(sess, delta);
+        if (sess->inference_lock != NULL) pthread_mutex_unlock(sess->inference_lock);
+        return e;
     }
     case OC_RT_MSG_SESSION_UPDATE: {
-        /* Find the "session" object and apply known fields. */
+        /* Apply known session fields. */
         double temp;
         if (extract_json_double(json, len, "temperature", &temp)) {
             sess->cfg.temperature = (float)temp;

@@ -13,7 +13,7 @@
  *   - Scheduler: FCFS queue with prefill chunking, decode, prefix cache hits,
  *     COW on shared decode blocks, and preemption.
  *   - Paged attention kernel: gathers KV from physical blocks via the block
- *     table, computes online softmax attention per head.
+ *     table, computes softmax attention per head.
  */
 #ifndef OXIDIZE_PAGED_ATTENTION_H
 #define OXIDIZE_PAGED_ATTENTION_H
@@ -190,15 +190,18 @@ void    oc_scheduler_invalidate_prefix_cache(OcScheduler *sched);
 /* ─── Paged attention kernel ──────────────────────────────────────────────
  *
  * Computes attention for a single query position, gathering KV cache entries
- * from physical blocks via the block table. Online softmax (numerically
- * stable, single pass).
+ * from physical blocks via the block table. Numerically stable two-pass
+ * softmax.
  *
  *   kv_cache    : flat array containing a complete K region followed by a
  *                 complete V region; each region is
- *                 [num_blocks][block_size][num_kv_heads][head_dim] of f32,
- *                 so allocate 2 * num_blocks * block_size * num_kv_heads *
+ *                 [n_pool_blocks][block_size][num_kv_heads][head_dim] of f32,
+ *                 so allocate 2 * n_pool_blocks * block_size * num_kv_heads *
  *                 head_dim floats
  *   block_table : maps logical → physical blocks
+ *   n_blocks    : number of entries in block_table
+ *   n_pool_blocks : physical blocks in each kv_cache region (the pool's
+ *                 num_blocks)
  *   q           : query vector [head_dim]
  *   n_kv_heads  : number of KV heads (for GQA, q_head maps to kv_head = q_head / group_size)
  *   kv_head     : which KV head to attend to
@@ -210,6 +213,7 @@ void oc_paged_attention_head(
     const float *kv_cache,
     const OcBlockId *block_table, /* logical → physical                       */
     size_t n_blocks,
+    size_t n_pool_blocks,
     const float *q,               /* [head_dim]                              */
     uint32_t kv_head,
     uint32_t n_kv_heads,

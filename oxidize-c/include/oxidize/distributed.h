@@ -8,9 +8,8 @@
  *   - Tensor parallelism:   split weight matrices across nodes; all-reduce
  *     after each matmul to produce the full output.
  *
- * Communication is TCP-based, reusing the socket helpers from mesh.h when
- * available. Single-node operation (n_nodes == 1) requires no network I/O
- * and all communication functions become no-ops.
+ * Communication is TCP-based. Single-node operation (n_nodes == 1) requires
+ * no network I/O and all communication functions become no-ops.
  *
  * Design goals:
  *   - Zero-overhead single-node fast path (no sockets, no threads).

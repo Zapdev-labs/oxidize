@@ -23,9 +23,7 @@
 
 /* ─── Supported architectures table ───────────────────────────────────
  *
- * Mirrors the 17 architectures recognized in oc_model_arch_from_str()
- * (arch.c). These are the canonical names returned by oc_model_arch_name()
- * for each recognized OcModelArchitecture variant (excluding UNKNOWN).
+ * Architecture names recognized by oc_model_arch_from_str() (arch.c).
  */
 static const char *const OC_LOADER_ARCHS[] = {
     "llama", "mistral", "mixtral", "deepseek", "qwen", "gemma",
@@ -42,7 +40,6 @@ static const char *const OC_LOADER_ARCHS[] = {
 
 static void copy_str(char *dst, size_t cap, const char *src)
 {
-    if (!dst || cap == 0 || !src) return;
     size_t n = strlen(src);
     if (n >= cap) n = cap - 1;
     memcpy(dst, src, n);
@@ -51,7 +48,6 @@ static void copy_str(char *dst, size_t cap, const char *src)
 
 static void set_error(OcLoaderResult *result, const char *msg)
 {
-    if (!result || !msg) return;
     copy_str(result->error_msg, sizeof(result->error_msg), msg);
     result->loaded = false;
 }
@@ -65,10 +61,7 @@ static void zero_result(OcLoaderResult *result)
 
 OcError oc_loader_init(void)
 {
-    /* In the dependency-free C11 port, loader state is process-wide and
-     * requires no heap allocation. This is a no-op placeholder matching
-     * the Rust loader's lazy initialization. Future registry extensions
-     * would register per-arch loaders here. */
+    /* Loader state is process-wide and needs no allocation. */
     return OC_OK;
 }
 
@@ -79,7 +72,6 @@ OcError oc_loader_load(const char *path, OcLoaderResult *result)
     if (!path || !result) return OC_ERR_INVALID_ARG;
     zero_result(result);
 
-    /* Use the existing OcModelLoader to parse the GGUF. */
     OcModelLoader ml;
     OcError e = oc_model_loader_init(&ml, path);
     if (e != OC_OK) {
@@ -94,7 +86,6 @@ OcError oc_loader_load(const char *path, OcLoaderResult *result)
         return e;
     }
 
-    /* Populate the result from the loaded metadata. */
     copy_str(result->arch_name, sizeof(result->arch_name), ml.metadata.arch);
     result->n_tensors = (uint32_t)ml.n_tensors;
     result->n_layers = ml.metadata.n_layers;
@@ -111,7 +102,6 @@ OcError oc_loader_load_with_arch(const char *path, const char *arch,
     if (!path || !arch || !result) return OC_ERR_INVALID_ARG;
     zero_result(result);
 
-    /* Validate the requested architecture. */
     if (!oc_loader_is_supported(arch)) {
         set_error(result, "unsupported architecture");
         return OC_ERR_MODEL;

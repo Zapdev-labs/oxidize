@@ -54,7 +54,7 @@ static size_t round_up_pow2(size_t n)
         r <<= 1;
         if (r == 0) return n;  /* overflow guard */
     }
-    return r ? r : 1;
+    return r;
 }
 
 OcHashtable *oc_hashtable_new(size_t initial_cap)
@@ -161,13 +161,7 @@ OcError oc_hashtable_put(OcHashtable *ht, const char *key, void *value,
 
     uint64_t hash = oc_fnv1a_hash(key);
     OcHtSlot *s = find_slot(ht, key, hash, true);
-    if (!s) {
-        /* Table full of tombstones (shouldn't happen due to grow). Force a grow. */
-        e = grow_if_needed(ht);
-        if (e != OC_OK) return e;
-        s = find_slot(ht, key, hash, true);
-        if (!s) return OC_ERR_INTERNAL;
-    }
+    if (!s) return OC_ERR_INTERNAL;
 
     if (s->key == NULL || s->key == HT_TOMBSTONE) {
         /* New insertion. */

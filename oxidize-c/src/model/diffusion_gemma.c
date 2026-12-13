@@ -83,7 +83,6 @@ OcError oc_diff_gemma_forward(OcDiffGemmaModel *model, uint32_t token, float sig
     if (tok_idx >= vocab) tok_idx = vocab - 1;
     float eps = 1e-6f;
 
-    /* Embed token, scale by sigma (noise level conditioning). */
     float *hidden = malloc(h * sizeof(float));
     if (!hidden) return OC_ERR_OOM;
 
@@ -109,7 +108,7 @@ OcError oc_diff_gemma_forward(OcDiffGemmaModel *model, uint32_t token, float sig
         for (size_t i = 0; i < h; i++)
             normed[i] = hidden[i] * rms * a_norm[i];
 
-        /* QKV projections (single-head for simplicity). */
+        /* QKV projections (single head). */
         float *q = calloc(h, sizeof(float));
         float *k = calloc(h, sizeof(float));
         float *v = calloc(h, sizeof(float));
@@ -131,9 +130,6 @@ OcError oc_diff_gemma_forward(OcDiffGemmaModel *model, uint32_t token, float sig
         /* Self-attention: single-token, so just use V directly (no KV cache). */
         float *attn_out = calloc(h, sizeof(float));
         if (!attn_out) { free(hidden); free(normed); free(q); free(k); free(v); return OC_ERR_OOM; }
-        /* Scale Q by 1/sqrt(h) and compute attention over single position. */
-        float scale = 1.0f / sqrtf((float)h);
-        (void)scale; /* single-token attention: score * v = v */
         /* Softmax over single position = 1.0, so attn_out = v. */
         memcpy(attn_out, v, h * sizeof(float));
 
@@ -146,7 +142,6 @@ OcError oc_diff_gemma_forward(OcDiffGemmaModel *model, uint32_t token, float sig
             for (size_t c = 0; c < h; c++) dot += wo[r * h + c] * attn_out[c];
             attn_resid[r] = dot;
         }
-        /* Residual. */
         for (size_t i = 0; i < h; i++) hidden[i] += attn_resid[i];
 
         /* FFN RMSNorm. */
@@ -174,7 +169,7 @@ OcError oc_diff_gemma_forward(OcDiffGemmaModel *model, uint32_t token, float sig
         }
         /* SiLU(gate) * up. */
         float *act = calloc(h, sizeof(float));
-        if (!act) { /* cleanup */ free(hidden); free(normed); free(q); free(k); free(v); free(attn_out); free(attn_resid); free(gate_out); free(up_out); return OC_ERR_OOM; }
+        if (!act) { free(hidden); free(normed); free(q); free(k); free(v); free(attn_out); free(attn_resid); free(gate_out); free(up_out); return OC_ERR_OOM; }
         for (size_t i = 0; i < h; i++) {
             float silu = gate_out[i] / (1.0f + expf(-gate_out[i]));
             act[i] = silu * up_out[i];
@@ -188,7 +183,6 @@ OcError oc_diff_gemma_forward(OcDiffGemmaModel *model, uint32_t token, float sig
             for (size_t c = 0; c < h; c++) dot += w_down[r * h + c] * act[c];
             mlp_out[r] = dot;
         }
-        /* Residual. */
         for (size_t i = 0; i < h; i++) hidden[i] += mlp_out[i];
 
         free(normed); free(q); free(k); free(v); free(attn_out); free(attn_resid);
@@ -270,14 +264,12 @@ OcError oc_diff_gemma_denoise(OcDiffGemmaModel *model, float *tokens, size_t n,
     if (!model || !tokens) return OC_ERR_INVALID_ARG;
     if (!model->initialized) return OC_ERR_MODEL;
 
-    /* Euler denoising step: tokens = tokens + (sigma_to - sigma_from) * velocity.
-     * In a real diffusion model, velocity comes from the model forward pass.
-     * Here we implement the Euler step structure. */
+    /* Denoising (sigma_to < sigma_from) replaces each token with the
+     * model's argmax prediction at sigma_from. */
     float delta = sigma_to - sigma_from;
 
     if (delta == 0.0f || n == 0) return OC_OK;
 
-    /* Compute velocity = forward(tokens, sigma_from) - tokens (simplified). */
     float *logits = malloc(model->config.vocab_size * sizeof(float));
     if (!logits) return OC_ERR_OOM;
 
@@ -295,9 +287,7 @@ OcError oc_diff_gemma_denoise(OcDiffGemmaModel *model, float *tokens, size_t n,
         /* Find the argmax (one-hot in logits). */
         for (size_t j = 0; j < model->config.vocab_size; j++) {
             if (logits[j] > 0.5f) {
-                /* Euler step: blend old and new token. */
                 if (delta < 0.0f) {
-                    /* Denoising: move toward new token. */
                     tokens[i] = (float)j;
                 }
                 break;

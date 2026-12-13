@@ -122,7 +122,6 @@ OcError oc_kv_page_alloc(OcKvPageManager *mgr, uint64_t seq_id,
             free(p->layer_v);
             p->layer_k = NULL;
             p->layer_v = NULL;
-            /* Push back onto the free list. */
             mgr->free_list[mgr->n_free] = idx;
             mgr->n_free++;
             return OC_ERR_OOM;
@@ -150,7 +149,6 @@ OcError oc_kv_page_free(OcKvPageManager *mgr, uint32_t page_id)
     if (p->ref_count == 0) {
         p->seq_id = 0;
         p->start_pos = 0;
-        /* Return to the free list. */
         mgr->free_list[mgr->n_free] = page_id;
         mgr->n_free++;
         mgr->stats.eviction_count++;
@@ -231,9 +229,7 @@ OcError oc_kv_page_get_seq_pages(OcKvPageManager *mgr, uint64_t seq_id,
     size_t count = 0;
     for (uint32_t i = 0; i < mgr->n_total && count < max; i++) {
         if (mgr->pages[i].ref_count > 0 && mgr->pages[i].seq_id == seq_id) {
-            if (out_page_ids) {
-                out_page_ids[count] = i;
-            }
+            out_page_ids[count] = i;
             count++;
         }
     }

@@ -82,7 +82,6 @@ OcError oc_attn_sink_evict_oldest(OcAttentionSink *sink);
 /* Reset the sink (clear window but keep sinks). */
 OcError oc_attn_sink_reset_window(OcAttentionSink *sink);
 
-/* Free resources. */
 void oc_attn_sink_free(OcAttentionSink *sink);
 
 /* Initialize config with defaults. */

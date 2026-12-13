@@ -181,3 +181,33 @@ Test(diff, state_free)
     cr_assert_eq(oc_diff_state_free(&state), OC_OK);
     cr_assert_eq(state.latent_dim, 0);
 }
+
+Test(diff, set_timesteps_single_step_starts_at_max_noise)
+{
+    OcDiffScheduler one, two;
+    cr_assert_eq(oc_diff_scheduler_init(&one, NULL), OC_OK);
+    cr_assert_eq(oc_diff_scheduler_init(&two, NULL), OC_OK);
+    cr_assert_eq(oc_diff_scheduler_set_timesteps(&one, 1), OC_OK);
+    cr_assert_eq(oc_diff_scheduler_set_timesteps(&two, 2), OC_OK);
+    /* Every schedule starts at the noisiest training timestep; a one-step
+     * schedule is that first step alone. */
+    float s1 = oc_diff_scheduler_get_sigma(&one, 0);
+    float s2 = oc_diff_scheduler_get_sigma(&two, 0);
+    cr_assert(isfinite(s1), "sigma %f", s1);
+    cr_assert_float_eq(s1, s2, 1e-3f, "1-step sigma %f vs 2-step first %f",
+                       s1, s2);
+    oc_diff_scheduler_free(&one);
+    oc_diff_scheduler_free(&two);
+}
+
+Test(diff, scheduler_init_rejects_zero_train_timesteps)
+{
+    OcDiffConfig cfg;
+    oc_diff_config_init(&cfg);
+    cfg.num_train_timesteps = 0;
+    OcDiffScheduler sched;
+    cr_assert_eq(oc_diff_scheduler_init(&sched, &cfg), OC_ERR_INVALID_ARG);
+    /* No training timesteps means no schedule to index into. */
+    cr_assert_neq(oc_diff_scheduler_set_timesteps(&sched, 1), OC_OK);
+    oc_diff_scheduler_free(&sched);
+}

@@ -34,7 +34,6 @@ static void slot_free(OcBatchSlot *slot)
 
 static OcBatchSlot *slot_new(const OcBatchRequest *req, uint64_t tick)
 {
-    if (!req) return NULL;
     OcBatchSlot *s = malloc(sizeof(*s));
     if (!s) return NULL;
     memset(s, 0, sizeof(*s));
@@ -197,7 +196,6 @@ OcError oc_batch_scheduler_next_batch(OcBatchScheduler *s,
             candidate_idx[j] = key;
         }
     }
-    /* Emit up to max_slots. */
     for (size_t i = 0; i < n_candidates && count < max_slots; i++) {
         out_slots[count++] = s->slots[candidate_idx[i]];
     }
@@ -220,7 +218,6 @@ OcError oc_batch_scheduler_update_token(OcBatchScheduler *s,
         slot->state = OC_BATCH_SLOT_RUNNING;
         slot->start_tick = s->tick;
     }
-    /* Grow tokens buffer if needed. */
     if (slot->n_generated >= slot->tokens_cap) {
         size_t new_cap = slot->tokens_cap * 2;
         if (new_cap > OC_BATCH_MAX_TOKENS_PER_REQUEST) {
@@ -239,7 +236,7 @@ OcError oc_batch_scheduler_update_token(OcBatchScheduler *s,
     slot->tokens[slot->n_generated++] = token;
     slot->n_processed++;
     s->total_tokens_generated++;
-    s->tick++;  /* advance scheduler tick on each token generation */
+    s->tick++;
     /* Auto-complete when max_tokens reached. */
     if (slot->max_tokens > 0 && slot->n_generated >= slot->max_tokens) {
         slot->state = OC_BATCH_SLOT_COMPLETED;

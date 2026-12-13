@@ -50,7 +50,6 @@ typedef struct OcPrefixCache {
     size_t n_misses;
 } OcPrefixCache;
 
-/* Initialize the prefix cache. */
 void oc_prefix_cache_init(OcPrefixCache *c, size_t max_tokens);
 
 /* Look up a cached prefix by token hash. Returns the cached entry if found
@@ -68,7 +67,6 @@ OcError oc_prefix_cache_store(OcPrefixCache *c, uint64_t hash,
 /* Evict entries that haven't been used since `threshold`. */
 size_t oc_prefix_cache_evict(OcPrefixCache *c, uint64_t threshold);
 
-/* Clear all entries. */
 void oc_prefix_cache_clear(OcPrefixCache *c);
 
 /* Get cache statistics. */

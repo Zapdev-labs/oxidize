@@ -260,3 +260,38 @@ Test(shard, assign_capacity)
     cr_assert_neq(oc_shard_assign(mgr, "w2", 10, 10), OC_OK);
     oc_shard_free(mgr);
 }
+
+Test(shard, assign_rejects_shard_count_that_wraps_capacity_check)
+{
+    OcShardConfig cfg;
+    oc_shard_config_init(&cfg);
+    cfg.n_shards = 4;
+    OcShardManager *mgr = NULL;
+    cr_assert_eq(oc_shard_init(&cfg, &mgr), OC_OK);
+    cr_assert_eq(oc_shard_assign(mgr, "w", 16, 16), OC_OK);
+    /* 4 stored + (UINT32_MAX - 1) wraps to 2 in uint32 arithmetic. */
+    mgr->config.n_shards = UINT32_MAX - 1;
+    cr_assert_eq(oc_shard_assign(mgr, "w2", 16, 16), OC_ERR_OOM);
+    cr_assert_eq(oc_shard_n_shards(mgr), 4);
+    oc_shard_free(mgr);
+}
+
+/* *out_count is the total number of matches, as in the count-only call
+ * above, even when out_array has room for fewer; only `max` are copied. */
+Test(shard, get_all_reports_total_beyond_max)
+{
+    OcShardConfig cfg;
+    oc_shard_config_init(&cfg);
+    cfg.n_shards = 3;
+    OcShardManager *mgr = NULL;
+    oc_shard_init(&cfg, &mgr);
+    oc_shard_assign(mgr, "a", 30, 30);
+    OcShardInfo arr[2];
+    memset(arr, 0, sizeof(arr));
+    uint32_t count = 0;
+    cr_assert_eq(oc_shard_get_all_assignments(mgr, "a", arr, 1, &count), OC_OK);
+    cr_assert_eq(count, 3);
+    cr_assert_str_eq(arr[0].tensor_name, "a");
+    cr_assert_eq(arr[1].tensor_name[0], '\0', "wrote past max");
+    oc_shard_free(mgr);
+}

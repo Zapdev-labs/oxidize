@@ -91,7 +91,6 @@ OcError oc_node_disconnect(OcNode *node, uint64_t peer_id)
     int32_t idx = node_find_connection(node, peer_id);
     if (idx < 0) return OC_OK;
 
-    /* Shift down. */
     for (uint32_t i = (uint32_t)idx; i + 1 < node->n_connections; i++) {
         node->connections[i] = node->connections[i + 1];
     }

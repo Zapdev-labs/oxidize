@@ -15,21 +15,14 @@
  *
  * Bit-exactness invariants (VAL-OXK-NEON-001..006), matching the contract in
  * oxk.h — the scalar reference in oxk.c is the ground truth:
- *   - Q4_0, Q4_1, Q8_0, Q4_K, Q5_K: every multiply-accumulate that the
+ *   - Q4_0, Q4_1, Q8_0, Q4_K, Q5_K, Q6_K: every multiply-accumulate that the
  *     scalar path performs in *integer* arithmetic is performed in integer
  *     arithmetic here too (int8 → int16 widening multiply, pairwise
  *     accumulate into int32). Integer addition is associative, so lane
- *     reordering cannot change the result. The per-block / per-sub-group
- *     f32 expressions (`dw * dq * (float)isum`, `dw*dq*sc*sum - dw*dmin*dq*m*bs`)
- *     are then evaluated in scalar C in exactly the source order used by the
- *     scalar reference. => bit-exact.
- *   - Q6_K: NOT bit-exact. The scalar reference accumulates one f32 term per
- *     *element* (`sum += dw*dq*sc*(float)(q*q8)`), which cannot be vectorized
- *     without regrouping. The NEON kernel accumulates each 16-element
- *     scale-group in int32 and performs one f32 multiply-add per group
- *     (64 f32 adds per super-block instead of 1024). This is strictly *more*
- *     accurate than the scalar path but differs in the last ulp; parity tests
- *     use a relative tolerance for Q6_K only.
+ *     reordering cannot change the result. The per-block f32 expressions
+ *     (`dw * dq * (float)isum`, `dw*dq*(float)pos - dmin*dq*(float)min_acc`,
+ *     `dw*dq*(float)(pos - 32*minc)`) are then evaluated in scalar C in
+ *     exactly the source order used by the scalar reference. => bit-exact.
  *   - f16 → f32 uses the shared scalar `oc_oxk_f16_le_to_f32` bit-twiddle
  *     (once per block; not a hot path), so it is trivially identical.
  *

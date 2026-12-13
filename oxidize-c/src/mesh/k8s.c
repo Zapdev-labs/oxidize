@@ -36,7 +36,6 @@
 
 static void copy_str(char *dst, size_t cap, const char *src)
 {
-    if (!dst || cap == 0 || !src) return;
     size_t n = strlen(src);
     if (n >= cap) n = cap - 1;
     memcpy(dst, src, n);
@@ -58,7 +57,6 @@ OcError oc_k8s_init(OcK8sCluster *cluster, const char *namespace,
 OcError oc_k8s_detect(OcK8sCluster *cluster)
 {
     if (!cluster) return OC_ERR_INVALID_ARG;
-    /* Check for KUBERNETES_SERVICE_HOST env var. */
     const char *host = getenv("KUBERNETES_SERVICE_HOST");
     cluster->available = (host && *host != '\0');
     return OC_OK;

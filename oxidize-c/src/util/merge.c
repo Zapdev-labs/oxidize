@@ -22,7 +22,6 @@
 static float *dequant_tensor(const OcGgufMmappedFile *mf,
                              const OcGgufTensorInfo *ti)
 {
-    if (!ti) return NULL;
     size_t n = 1;
     for (uint32_t d = 0; d < ti->n_dims; d++) n *= ti->dims[d];
     float *out = malloc(n * sizeof(float));
@@ -160,7 +159,6 @@ OcError oc_merge_linear(const OcMergeInput *inputs, size_t n_inputs,
     if (!inputs || n_inputs < 2 || !output_path)
         return OC_ERR_INVALID_ARG;
 
-    /* Open all input files. */
     OcGgufMmappedFile *mfs = calloc(n_inputs, sizeof(OcGgufMmappedFile));
     if (!mfs) return OC_ERR_OOM;
 
@@ -176,13 +174,11 @@ OcError oc_merge_linear(const OcMergeInput *inputs, size_t n_inputs,
     /* Use first file as template for metadata + tensor table. */
     const OcGgufFile *tmpl = &mfs[0].unified;
 
-    /* Compute total weight. */
     double total_weight = 0.0;
     for (size_t i = 0; i < n_inputs; i++)
         total_weight += (double)inputs[i].weight;
     if (total_weight <= 0.0) total_weight = 1.0;
 
-    /* Open output. */
     OcGgufWriter w;
     OcError we = open_writer_copy_meta(tmpl, output_path, &w);
     if (we != OC_OK) {
@@ -191,13 +187,11 @@ OcError oc_merge_linear(const OcMergeInput *inputs, size_t n_inputs,
         return we;
     }
 
-    /* Merge each tensor. */
     for (uint64_t t = 0; t < tmpl->tensor_count && we == OC_OK; t++) {
         const OcGgufTensorInfo *ti = &tmpl->tensors[t];
         size_t n = 1;
         for (uint32_t d = 0; d < ti->n_dims; d++) n *= ti->dims[d];
 
-        /* Dequantize all inputs for this tensor. */
         float **bufs = calloc(n_inputs, sizeof(float *));
         bool ok = bufs != NULL;
         for (size_t i = 0; ok && i < n_inputs; i++) {
@@ -265,7 +259,6 @@ OcError oc_merge_slerp(const char *path_a, const char *path_b,
     e = open_writer_copy_meta(fa, output_path, &w);
     if (e != OC_OK) { oc_gguf_map_free(&mfa); oc_gguf_map_free(&mfb); return e; }
 
-    /* Merge each tensor via SLERP. */
     for (uint64_t ti_idx = 0; ti_idx < fa->tensor_count && e == OC_OK; ti_idx++) {
         const OcGgufTensorInfo *ta = &fa->tensors[ti_idx];
         const OcGgufTensorInfo *tb = oc_gguf_map_tensor_get(&mfb, ta->name);
@@ -273,36 +266,39 @@ OcError oc_merge_slerp(const char *path_a, const char *path_b,
 
         size_t n = 1;
         for (uint32_t d = 0; d < ta->n_dims; d++) n *= ta->dims[d];
+        size_t nb = 1;
+        for (uint32_t d = 0; d < tb->n_dims; d++) nb *= tb->dims[d];
+        if (nb != n) { e = OC_ERR_FORMAT; break; }
 
         float *va = dequant_tensor(&mfa, ta);
         float *vb = dequant_tensor(&mfb, tb);
         if (!va || !vb) { free(va); free(vb); e = OC_ERR_FORMAT; break; }
 
-        /* SLERP: result = va + vb * sin(t * theta) / sin(theta) - va * sin((1-t) * theta) / sin(theta)
-         * Simplified: for small angles, use linear interpolation as fallback. */
+        /* SLERP over each tensor as one vector, as oxidize-merge's
+         * slerp_f32 does (a per-element angle is only ever 0 or π). Near
+         * θ = 0 or π, sin θ is lost in rounding and the weights blow up, so
+         * blend linearly when |cos θ| > 0.9995 (mergekit's DOT_THRESHOLD)
+         * or either tensor is all zeros. */
         float *merged = malloc(n * sizeof(float));
         if (merged) {
+            double dot = 0.0, norm_a = 0.0, norm_b = 0.0;
             for (size_t j = 0; j < n; j++) {
-                float a = va[j], b = vb[j];
-                float dot = a * b;
-                float norm_a = fabsf(a);
-                float norm_b = fabsf(b);
-                if (norm_a < 1e-10f || norm_b < 1e-10f) {
-                    merged[j] = (1.0f - t) * a + t * b;
-                } else {
-                    float cos_theta = dot / (norm_a * norm_b);
-                    if (cos_theta > 1.0f) cos_theta = 1.0f;
-                    if (cos_theta < -1.0f) cos_theta = -1.0f;
-                    float theta = acosf(cos_theta);
-                    if (theta < 1e-6f) {
-                        merged[j] = (1.0f - t) * a + t * b;
-                    } else {
-                        float sin_theta = sinf(theta);
-                        float w_a = sinf((1.0f - t) * theta) / sin_theta;
-                        float w_b = sinf(t * theta) / sin_theta;
-                        merged[j] = w_a * a + w_b * b;
-                    }
-                }
+                dot    += (double)va[j] * vb[j];
+                norm_a += (double)va[j] * va[j];
+                norm_b += (double)vb[j] * vb[j];
+            }
+            double denom = sqrt(norm_a) * sqrt(norm_b);
+            double cos_theta = denom > 0.0 ? dot / denom : 1.0;
+            if (fabs(cos_theta) > 0.9995) {
+                for (size_t j = 0; j < n; j++)
+                    merged[j] = (1.0f - t) * va[j] + t * vb[j];
+            } else {
+                double theta = acos(cos_theta);
+                double sin_theta = sin(theta);
+                double w_a = sin((1.0 - t) * theta) / sin_theta;
+                double w_b = sin((double)t * theta) / sin_theta;
+                for (size_t j = 0; j < n; j++)
+                    merged[j] = (float)(w_a * va[j] + w_b * vb[j]);
             }
             e = write_merged_tensor(&w, ta, merged, n);
             free(merged);
@@ -368,12 +364,12 @@ OcError oc_merge_ties(const OcMergeInput *inputs, size_t n_inputs,
             bufs[i] = src ? dequant_tensor(&mfs[i], src) : calloc(n, sizeof(float));
         }
 
-        /* Step 1: Trim - compute magnitude threshold and zero out small values. */
+        /* Trim: compute magnitude threshold and zero out small values. */
         if (density < 1.0f) {
             for (size_t i = 0; i < n_inputs; i++) {
                 if (!bufs[i]) continue;
-                /* Simple: zero the bottom (1-density) fraction by magnitude. */
-                /* For efficiency, use mean magnitude as threshold. */
+                /* Approximates dropping the bottom (1-density) fraction with
+                 * a threshold of mean|w| * (1-density). */
                 float sum_abs = 0.0f;
                 for (size_t j = 0; j < n; j++) sum_abs += fabsf(bufs[i][j]);
                 float threshold = sum_abs / (float)n * (1.0f - density);
@@ -383,7 +379,7 @@ OcError oc_merge_ties(const OcMergeInput *inputs, size_t n_inputs,
             }
         }
 
-        /* Step 2+3: Elect sign and combine. */
+        /* Elect sign and combine. */
         float *merged = calloc(n, sizeof(float));
         if (merged) {
             for (size_t j = 0; j < n; j++) {

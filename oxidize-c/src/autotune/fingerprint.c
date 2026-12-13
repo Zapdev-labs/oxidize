@@ -43,7 +43,6 @@ OcError oc_fingerprint_from_file(const char *path, OcModelFingerprint *fp)
         return OC_OK;
     }
 
-    /* Read architecture string. */
     const char *arch = NULL;
     size_t arch_len = 0;
     if (oc_gguf_metadata_get_str(&gguf, "general.architecture", &arch, &arch_len) &&
@@ -56,7 +55,6 @@ OcError oc_fingerprint_from_file(const char *path, OcModelFingerprint *fp)
     char key[128];
     const char *prefix = fp->architecture;
 
-    /* Helper macro for reading metadata. */
     #define FP_GET_U32(name, field) do { \
         snprintf(key, sizeof(key), "%s.%s", prefix, name); \
         uint32_t val; \
@@ -83,7 +81,6 @@ OcError oc_fingerprint_from_file(const char *path, OcModelFingerprint *fp)
     FP_GET_U32("expert_used_count", n_expert_used);
     FP_GET_F32("rope_freq_base", rope_theta);
 
-    /* Read rope scaling. */
     snprintf(key, sizeof(key), "%s.%s", prefix, "rope_scaling.type");
     const char *rs_type = NULL;
     size_t rs_len = 0;

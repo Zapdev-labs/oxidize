@@ -16,9 +16,8 @@
  * These are dequantized representations of the IQ2_XXS / IQ3_XXS / IQ4_NL
  * codebooks. The raw codebooks encode quantized nibbles; here we expand
  * them to float vectors for nearest-neighbor search and dequantization.
- * For compactness and clarity, the 2-bit and 4-bit grids are generated
- * procedurally; the 3-bit grid uses a small static table mirroring the
- * Rust IQ3XXS_GRID values (dequantized to 4-element float vectors).
+ * The 2-bit and 3-bit grids are generated procedurally; the 4-bit grid is a
+ * static 16-entry table.
  */
 
 /* IQ4_NL: 16 single-element entries, non-linear scale.
@@ -31,18 +30,15 @@ static const float IQ4_NL_VALUES[16] = {
 };
 
 /* IQ2_XXS grid: 256 entries × 8 dims. Each byte nibble takes one of three
- * values: 0x08, 0x19, 0x2b (dequantized as -0.5, 0.0, 0.5 by convention).
- * We generate all combinations procedurally rather than hard-coding 256×8
- * floats. The three dequant levels: */
+ * values: 0x08, 0x19, 0x2b (dequantized as -0.5, 0.0, 0.5 by convention). */
 #define IQ2_LEVELS   3
 static const float IQ2_DEQUANT[3] = { -0.5f, 0.0f, 0.5f };
 
 /* The byte values used in the IQ2_XXS grid (each nibble is one of these). */
 static const uint8_t IQ2_BYTES[3] = { 0x08, 0x19, 0x2b };
 
-/* IQ3_XXS grid: 256 entries × 4 dims. Each nibble takes one of 16 values
- * (0x04, 0x0c, 0x14, 0x1c, 0x24, 0x2c, 0x34, 0x3e). Dequantized to a
- * uniform-ish scale. We generate procedurally using the nibble value. */
+/* IQ3_XXS grid: 256 entries × 4 dims. Each nibble takes one of 8 values
+ * (0x04, 0x0c, 0x14, 0x1c, 0x24, 0x2c, 0x34, 0x3e). */
 #define IQ3_NIBBLES 8
 static const uint8_t IQ3_NIBBLE_BYTES[IQ3_NIBBLES] = {
     0x04, 0x0c, 0x14, 0x1c, 0x24, 0x2c, 0x34, 0x3e,
@@ -52,10 +48,8 @@ static const uint8_t IQ3_NIBBLE_BYTES[IQ3_NIBBLES] = {
  * linear scale from -1.0 to 1.0. */
 static float iq3_nibble_dequant(uint8_t nibble)
 {
-    /* Find index in the nibble table, then map to [-1, 1]. */
     for (int i = 0; i < IQ3_NIBBLES; i++) {
         if (IQ3_NIBBLE_BYTES[i] == nibble) {
-            /* Map index 0..7 to -1.0..1.0 (8 steps of 2/7). */
             return -1.0f + (2.0f * (float)i) / 7.0f;
         }
     }
@@ -70,13 +64,10 @@ static float iq3_nibble_dequant(uint8_t nibble)
  * patterns by treating each grid entry as a base-3 number (truncated). */
 static void generate_iq2_grid(float *data)
 {
-    /* Each of 256 entries corresponds to an 8-nibble pattern.
-     * We map index 0..255 to a base-3 encoding of 8 nibbles. */
     for (size_t entry = 0; entry < 256; entry++) {
         float *row = data + entry * 8;
         size_t code = entry;
         for (size_t dim = 0; dim < 8; dim++) {
-            /* Each nibble value: 0, 1, or 2 (mod 3 cycling). */
             size_t level = code % 3;
             code /= 3;
             row[dim] = IQ2_DEQUANT[level];
@@ -130,7 +121,6 @@ OcError oc_iq_grid_init(OcIqGrid *grid, OcIqGridType type)
     switch (type) {
     case OC_IQ_GRID_2BIT:
         generate_iq2_grid(grid->data);
-        /* Build lookup table from IQ2 byte values. */
         grid->lookup_size = 3;
         grid->lookup_table = malloc(3);
         if (!grid->lookup_table) { free(grid->data); grid->data = NULL; return OC_ERR_OOM; }

@@ -5,10 +5,9 @@
  *   2. OX_LOG_LEVEL env var at first use (cached), OR
  *   3. OC_LOG_INFO default.
  *
- * Output goes to stderr with a level prefix and a trailing newline if the
- * message doesn't already end with one.
+ * Output goes to stderr with a level prefix and a trailing newline.
  */
-#define _POSIX_C_SOURCE 200809L  /* for strcasecmp */
+#define _POSIX_C_SOURCE 200809L  /* for flockfile */
 
 #include "oxidize/log.h"
 
@@ -38,7 +37,6 @@ static OcLogLevel parse_env_level(void)
     /* Accept either numeric (0..3) or symbolic names. */
     if (env[0] >= '0' && env[0] <= '9' && env[1] == '\0') {
         int v = env[0] - '0';
-        if (v < 0) v = 0;
         if (v > (int)OC_LOG_ERROR) v = (int)OC_LOG_ERROR;
         return (OcLogLevel)v;
     }
@@ -83,7 +81,6 @@ static const char *level_str(OcLogLevel l)
 OcLogLevel oc_log_level_from_str(const char *s)
 {
     if (!s) return OC_LOG_INFO;
-    /* Case-insensitive compare */
     if (ci_eq(s, "DEBUG")) return OC_LOG_DEBUG;
     if (ci_eq(s, "INFO"))  return OC_LOG_INFO;
     if (ci_eq(s, "WARN") || ci_eq(s, "WARNING")) return OC_LOG_WARN;
@@ -112,7 +109,6 @@ void oc_log(OcLogLevel level, const char *fmt, ...)
     vfprintf(stderr, fmt, ap);
     va_end(ap);
 
-    /* Ensure a trailing newline. */
     fputc('\n', stderr);
     funlockfile(stderr);
 }

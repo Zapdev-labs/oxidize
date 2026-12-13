@@ -191,7 +191,7 @@ typedef struct OcCudaContext {
      * whole token step is a fixed kernel sequence — submittable without any
      * host synchronization, and capturable into a CUDA graph. Allocated at
      * init when the model shape qualifies (dense llama-family, all weights
-     * packed); fast_ok=false otherwise and the CLI keeps the old path. */
+     * packed); fast_ok=false otherwise and the CLI uses oc_cuda_forward. */
     bool      fast_ok;
     void     *fast_stream;       /* one non-blocking stream for all fast work */
     void     *d_fast_state;      /* opaque 16-byte device state struct        */
@@ -224,7 +224,7 @@ typedef struct OcCudaContext {
 
 /* Initialize the CUDA context: allocate device memory and upload weights from
  * the loaded OcLlamaModel, keeping them packed where a device kernel exists.
- * Returns OC_ERR_UNSUPPORTED if CUDA is not available (compiled without
+ * Returns OC_ERR_BACKEND if CUDA is not available (compiled without
  * OC_CUDA or no GPU). */
 OcError oc_cuda_init(OcCudaContext *ctx, const OcLlamaModel *model);
 

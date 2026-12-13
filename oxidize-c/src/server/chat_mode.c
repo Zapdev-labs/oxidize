@@ -197,9 +197,8 @@ OcError oc_chat_process_input(OcLlamaModel *model, OcTokenizer *tok,
     /* Append assistant response to history. */
     char *a_role = strdup("assistant");
     char *a_content = strdup(response);
-    if (a_role && a_content) {
-        oc_chat_history_append(h, a_role, a_content);
-    } else {
+    if (!a_role || !a_content ||
+        oc_chat_history_append(h, a_role, a_content) != OC_OK) {
         free(a_role); free(a_content);
     }
 
@@ -224,8 +223,10 @@ OcError oc_chat_run(OcLlamaModel *model, OcTokenizer *tok,
     if (system_prompt) {
         char *role = strdup("system");
         char *content = strdup(system_prompt);
-        if (role && content) oc_chat_history_append(&h, role, content);
-        else { free(role); free(content); }
+        if (!role || !content ||
+            oc_chat_history_append(&h, role, content) != OC_OK) {
+            free(role); free(content);
+        }
     }
 
     printf("oxidize-c chat (template=%d). Type /quit to exit.\n", (int)tmpl);

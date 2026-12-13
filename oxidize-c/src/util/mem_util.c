@@ -23,7 +23,7 @@ OcError oc_mem_usage_get(OcMemUsage *out)
     memset(out, 0, sizeof(*out));
 
 #if defined(__linux__)
-    /* Parse /proc/self/status for RSS, VmSize, VmPeak. */
+    /* Parse /proc/self/status for VmRSS, VmSize, VmHWM. */
     FILE *f = fopen("/proc/self/status", "r");
     if (f) {
         char line[256];

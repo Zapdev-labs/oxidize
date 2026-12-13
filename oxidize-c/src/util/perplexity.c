@@ -24,7 +24,6 @@ OcError oc_perplexity_evaluate(OcLlamaModel *model, OcTokenizer *tok,
     if (!model || !tok || !text || !out) return OC_ERR_INVALID_ARG;
     memset(out, 0, sizeof(*out));
 
-    /* Tokenize the text. */
     uint32_t *ids = NULL;
     size_t n_ids = 0;
     OcSpecialTokenPolicy pol = tok->has_add_bos_token && tok->add_bos_token
@@ -33,10 +32,8 @@ OcError oc_perplexity_evaluate(OcLlamaModel *model, OcTokenizer *tok,
     if (e != OC_OK) return e;
     if (n_ids < 2) { free(ids); return OC_ERR_INVALID_ARG; }
 
-    /* Limit tokens if requested. */
     if (max_tokens > 0 && max_tokens < n_ids) n_ids = max_tokens;
 
-    /* Initialize session. */
     OcLlamaSession sess;
     e = oc_llama_session_init(model, &sess);
     if (e != OC_OK) { free(ids); return e; }

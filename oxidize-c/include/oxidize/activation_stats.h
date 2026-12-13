@@ -50,7 +50,6 @@ OcError oc_activation_stats_get_l2_norms(const OcActivationStats *stats,
                                          size_t layer_idx,
                                          float *out_norms, size_t dim);
 
-/* Free the stats collector. */
 void oc_activation_stats_free(OcActivationStats *stats);
 
 /* Get a summary string of the stats (for debugging). */

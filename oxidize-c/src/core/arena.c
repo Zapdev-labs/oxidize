@@ -39,10 +39,6 @@ struct OcArena {
     size_t        next_chunk_cap; /* size of the next chunk to allocate  */
 };
 
-/* Return the aligned data base of a chunk. We store the chunk so that the
- * data starts at `(chunk_addr + sizeof(chunk) + OC_ARENA_ALIGN_MAX)` rounded
- * down to OC_ARENA_ALIGN_MAX. A simpler approach: we store an aligned pointer
- * right after the header. */
 static uint8_t *chunk_data(OcArenaChunk *c)
 {
     /* Place data immediately after the header, aligned up to the max alignment
@@ -136,7 +132,6 @@ void *oc_arena_alloc(OcArena *a, size_t n, size_t align)
     OcArenaChunk *nc = chunk_new(want);
     if (!nc) return NULL;
 
-    /* Append. */
     if (a->tail) a->tail->next = nc;
     else         a->head = nc;
     a->tail = nc;
@@ -148,7 +143,6 @@ void *oc_arena_alloc(OcArena *a, size_t n, size_t align)
             a->next_chunk_cap = OC_ARENA_MAX_CHUNK;
     }
 
-    /* Bump in the new chunk. */
     size_t aligned_off = align_up(nc->off, align);
     void *p = chunk_data(nc) + aligned_off;
     nc->off = aligned_off + n;

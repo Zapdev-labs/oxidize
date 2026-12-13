@@ -1,5 +1,6 @@
 /* test_audio.c — audio multimodal module tests. */
 #include <criterion/criterion.h>
+#include <float.h>
 #include <math.h>
 #include <stdio.h>
 #include <string.h>
@@ -345,10 +346,16 @@ Test(audio, encode_no_weights_fallback)
     cr_assert_eq(e, OC_OK);
     cr_assert_eq(out_len, (size_t)n_frames * 256);
 
-    /* Fallback: each hidden value is the mean of mel bins for that frame. */
-    /* Frame 0: mel[0..79], mean = 0.01 * (0+1+...+79) / 80 */
-    float expected_mean = 0.01f * (0.0f + 79.0f) / 2.0f;
-    cr_assert_float_eq(out[0], expected_mean, 0.05f);
+    /* Fallback: each hidden value is the mean of that frame's mel bins.
+     * mel is [n_mels x n_frames], so frame t is column t. */
+    for (uint32_t t = 0; t < n_frames; t++) {
+        float expected_mean = 0.0f;
+        for (uint32_t m = 0; m < n_mels; m++)
+            expected_mean += mel[(size_t)m * n_frames + t];
+        expected_mean /= (float)n_mels;
+        cr_assert_float_eq(out[(size_t)t * 256], expected_mean, 1e-4f,
+                           "frame %u", t);
+    }
 
     free(mel);
     free(out);
@@ -389,6 +396,33 @@ Test(audio, encode_mismatched_mel_bins)
     oc_audio_free(&enc);
 }
 
+Test(audio, encode_projection_reads_mel_column_per_frame)
+{
+    OcAudioConfig cfg = OC_AUDIO_CONFIG_DEFAULT;
+    cfg.n_mel_bins = 2;
+    OcAudioEncoder enc;
+    cr_assert_eq(oc_audio_init(&enc, &cfg, 1, 0), OC_OK);
+    const float proj[2] = {0.0f, 1.0f}; /* selects mel bin 1 */
+    enc.proj_weight = proj;
+
+    /* [n_mels=2 x n_frames=3], row-major: bin 0 row, then bin 1 row. */
+    float mel[6] = {1.0f, 2.0f, 3.0f, 10.0f, 20.0f, 30.0f};
+    OcAudioFeatures feats = {
+        .mel_spectrogram = mel,
+        .n_mel_bins = 2,
+        .n_frames = 3,
+        .duration_seconds = 0.0f,
+    };
+    float out[3] = {0};
+    size_t out_len = 0;
+    cr_assert_eq(oc_audio_encode(&enc, &feats, out, &out_len), OC_OK);
+    cr_assert_eq(out_len, 3u);
+    cr_assert_float_eq(out[0], 10.0f, 1e-6f);
+    cr_assert_float_eq(out[1], 20.0f, 1e-6f);
+    cr_assert_float_eq(out[2], 30.0f, 1e-6f);
+    oc_audio_free(&enc);
+}
+
 /* ─── Prompt formatting ────────────────────────────────────────────────── */
 
 Test(audio, format_prompt_basic)
@@ -418,6 +452,20 @@ Test(audio, format_prompt_null_text)
     cr_assert(prompt != NULL);
     cr_assert(strstr(prompt, "<audio>") != NULL);
     cr_assert(strstr(prompt, "</audio>") != NULL);
+    free(prompt);
+}
+
+Test(audio, format_prompt_large_values)
+{
+    float emb[2] = {1e30f, -FLT_MAX};
+    char a[64], b[64], expected[256];
+    snprintf(a, sizeof(a), "%.6f", emb[0]);
+    snprintf(b, sizeof(b), "%.6f", emb[1]);
+    snprintf(expected, sizeof(expected), "<audio>%s, %s</audio>tail", a, b);
+
+    char *prompt = NULL;
+    cr_assert_eq(oc_audio_format_prompt(emb, 2, "tail", &prompt), OC_OK);
+    cr_assert_str_eq(prompt, expected);
     free(prompt);
 }
 

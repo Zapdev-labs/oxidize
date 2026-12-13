@@ -247,7 +247,7 @@ static float *src_vector(Src *s, const char *name, size_t n)
     if (!t) die("missing %s", name);
     /* The header can under-report elements; never read past data_length. */
     size_t esz = !strcmp(t->dtype, "F32") ? 4 : 2;
-    if (!strcmp(t->dtype, "F32") && !strcmp(t->dtype, "F16") &&
+    if (strcmp(t->dtype, "F32") && strcmp(t->dtype, "F16") &&
         strcmp(t->dtype, "BF16"))
         esz = 0;
     if (esz == 0 || n > t->data_length / esz)
@@ -456,7 +456,7 @@ int main(int argc, char **argv)
                 size_t n;
             } vecs[] = {
                 {"A_log", 48}, {"dt_bias", 48},
-                {"in_proj_a.weight", SINNER * 0 + 48u * D},
+                {"in_proj_a.weight", 48u * D},
                 {"in_proj_b.weight", 48u * D},
                 {"norm.weight", 128},
             };
@@ -532,7 +532,6 @@ int main(int argc, char **argv)
 
             /* indexer: skipped entirely — the dump config zeroes the
              * compress ratio so both engines run dense attention */
-            (void)0;
         }
     }
 
@@ -576,9 +575,11 @@ static void write_file(const char *path, const char *buf, size_t len)
     fclose(f);
 }
 
-/* Replace the integer value of `"field": N` in place. */
-static void rewrite_int_field(char *cfg, const char *field, unsigned value)
+/* Replace the integer value of `"field": N`, growing *cfgp when the new
+ * number has more digits than the old one. */
+static void rewrite_int_field(char **cfgp, const char *field, unsigned value)
 {
+    char *cfg = *cfgp;
     char pat[64];
     snprintf(pat, sizeof(pat), "\"%s\"", field);
     char *p = strstr(cfg, pat);
@@ -590,9 +591,17 @@ static void rewrite_int_field(char *cfg, const char *field, unsigned value)
     char *e = p;
     while (*e >= '0' && *e <= '9') e++;
     if (e == p) return;             /* not an integer field: leave it */
-    const size_t tail = strlen(e);
-    memmove(p + strlen(num), e, tail + 1);
-    memcpy(p, num, strlen(num));
+    const size_t nlen = strlen(num), olen = (size_t)(e - p);
+    if (nlen > olen) {
+        const size_t off = (size_t)(p - cfg);
+        char *grown = realloc(cfg, strlen(cfg) + (nlen - olen) + 1);
+        if (!grown) die("oom");
+        *cfgp = cfg = grown;
+        p = cfg + off;
+        e = p + olen;
+    }
+    memmove(p + nlen, e, strlen(e) + 1);
+    memcpy(p, num, nlen);
 }
 
 /* Truncate a JSON string array ("field": ["a","b",...]) to `keep`
@@ -649,11 +658,11 @@ static void emit_config_and_tokenizer(const char *src_dir,
     char *cfg = read_file(cfg_path, &len);
     if (!cfg) die("cannot read %s", cfg_path);
 
-    rewrite_int_field(cfg, "num_experts", NEXP);
-    rewrite_int_field(cfg, "num_local_experts", NEXP);
-    rewrite_int_field(cfg, "n_routed_experts", NEXP);
-    rewrite_int_field(cfg, "moe_num_experts", NEXP);
-    rewrite_int_field(cfg, "num_hidden_layers", NLAYERS);
+    rewrite_int_field(&cfg, "num_experts", NEXP);
+    rewrite_int_field(&cfg, "num_local_experts", NEXP);
+    rewrite_int_field(&cfg, "n_routed_experts", NEXP);
+    rewrite_int_field(&cfg, "moe_num_experts", NEXP);
+    rewrite_int_field(&cfg, "num_hidden_layers", NLAYERS);
     /* The dump carries no indexer tensors: zero the indexer compression
      * fields so consumers run exact dense attention. */
     static const char *const idx_fields[] = {
@@ -661,9 +670,9 @@ static void emit_config_and_tokenizer(const char *src_dir,
         "indexer_n_heads", "indexer_head_dim", "qsa_indexer_top_k",
     };
     for (size_t i = 0; i < sizeof(idx_fields) / sizeof(idx_fields[0]); i++)
-        rewrite_int_field(cfg, idx_fields[i], 0);
+        rewrite_int_field(&cfg, idx_fields[i], 0);
     /* The dump also drops every mtp.* tensor; advertise no draft head. */
-    rewrite_int_field(cfg, "mtp_num_hidden_layers", 0);
+    rewrite_int_field(&cfg, "mtp_num_hidden_layers", 0);
     truncate_str_array(cfg, "layer_types", NLAYERS);
     truncate_str_array(cfg, "layers_block_type", NLAYERS);
 

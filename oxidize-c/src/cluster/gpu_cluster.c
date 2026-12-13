@@ -294,11 +294,6 @@ OcError oc_gpu_cluster_device_plugin_yaml(OcGpuFamily family, char *out, size_t 
 static void ascii_lower_copy(char *dst, size_t cap, const char *src)
 {
     size_t i = 0;
-    if (cap == 0) return;
-    if (src == NULL) {
-        dst[0] = '\0';
-        return;
-    }
     for (; src[i] != '\0' && i + 1 < cap; i++) {
         char c = src[i];
         if (c >= 'A' && c <= 'Z') c = (char)(c - 'A' + 'a');
