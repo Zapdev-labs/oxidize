@@ -63,6 +63,7 @@ typedef enum {
     OC_CLI_CMD_EAGLE4_EXPORT   = 20, /* Export a trained draft to GGUF     */
     OC_CLI_CMD_INKLING_CONVERT = 21, /* Inkling-2 safetensors -> GGUF      */
     OC_CLI_CMD_INKLING         = 22, /* Inkling-2 generate / bench (DSpark)*/
+    OC_CLI_CMD_ERGO            = 23, /* Ergo generate from an EXL3 dir     */
 } OcCliCommand;
 
 /* ─── Output format ────────────────────────────────────────────────────── */
@@ -191,6 +192,11 @@ typedef struct OcCliContext {
     const char        *lm_type;
     const char        *draft_type;
     float              effort;
+    /* Ergo: --patch, --expert-cache-gb, --io-threads, --preload. */
+    const char        *ergo_patch;
+    float              ergo_cache_gb;   /* < 0 = from the memory limit       */
+    uint32_t           ergo_io_threads; /* 0 = default                       */
+    bool               ergo_preload;
 } OcCliContext;
 
 /* Default cap on the KV context when --ctx is not given.
@@ -306,6 +312,10 @@ OcError oc_cli_run_eagle4_train(OcCliContext *ctx);
 OcError oc_cli_run_eagle4_export(OcCliContext *ctx);
 OcError oc_cli_run_inkling_convert(OcCliContext *ctx);
 OcError oc_cli_run_inkling(OcCliContext *ctx);
+
+/* Greedy generation from an Ergo EXL3 checkpoint directory. The prompt is
+ * token ids (Ergo's SentencePiece tokenizer is not loaded here). */
+OcError oc_cli_run_ergo(OcCliContext *ctx);
 
 #ifdef __cplusplus
 }
