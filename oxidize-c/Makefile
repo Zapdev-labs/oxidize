@@ -9,6 +9,8 @@
 #   make clean         — remove build artifacts
 #   make avx512        — AVX-512 build (for .121 Cascade Lake)
 #   make cuda          — CUDA backend build (OC_CUDA, for Modal L40S)
+#   make apex          — CPU GLM5-Next (oxidize-apex glm --help)
+#   make apex-cuda     — CUDA GLM5-Next (oxidize-apex-cuda, APEX_ARCH=86)
 #   make vulkan        — Vulkan compute build (OC_VULKAN, needs glslc + libvulkan)
 #
 # C standard: C11 (-std=c11). No GNU extensions unless gated behind #ifdef.
@@ -310,6 +312,28 @@ cuda: $(CUDA_LIB_OBJS) $(CUDA_OBJS) $(BIN_OBJS)
 %.cuo: %.cu
 	nvcc $(NVCC_FLAGS) -c -o $@ $<
 
+# GLM5-Next / Apex Flash. Keep accelerator-specific objects separate from
+# the standard CLI. The CPU target can inspect both formats without CUDA.
+APEX_DIR := src/backends/apex
+APEX_SRC := $(APEX_DIR)/glm.c $(APEX_DIR)/model.c $(APEX_DIR)/hf.c
+APEX_HEADERS := $(wildcard $(APEX_DIR)/*.h)
+APEX_FLAGS := $(CPPFLAGS) $(CFLAGS) -O3 -DOC_APEX -fopenmp
+APEX_ARCH ?= 86
+
+.PHONY: apex apex-cuda
+apex: oxidize-apex
+apex-cuda: oxidize-apex-cuda
+
+oxidize-apex: $(BIN_SRCS) $(APEX_SRC) $(APEX_HEADERS) liboxidize-c.a
+	$(CC) $(APEX_FLAGS) -o $@ $(BIN_SRCS) $(APEX_SRC) liboxidize-c.a $(LDFLAGS)
+
+$(APEX_DIR)/accelerator.cuo: $(APEX_DIR)/accelerator.cu $(APEX_HEADERS) src/compute/quant_tables.h
+	nvcc -O3 -std=c++17 -arch=sm_$(APEX_ARCH) -Xcompiler -fopenmp,-Wall,-Wextra,-Werror -c $< -o $@
+
+oxidize-apex-cuda: $(BIN_SRCS) $(APEX_SRC) $(APEX_HEADERS) liboxidize-c.a $(APEX_DIR)/accelerator.cuo
+	$(CC) $(APEX_FLAGS) -DOC_APEX_CUDA -no-pie -o $@ $(BIN_SRCS) $(APEX_SRC) \
+		liboxidize-c.a $(APEX_DIR)/accelerator.cuo $(LDFLAGS) -L$(CUDA_HOME)/lib64 -lcudart -lstdc++
+
 # Vulkan build (OC_VULKAN). Compute shaders are compiled by glslc into SPIR-V
 # word arrays (*.spv.h) that the C sources include. VULKAN_INCLUDE names a
 # header prefix when the Vulkan headers are not installed system-wide, e.g.
@@ -340,6 +364,7 @@ oc-vkbench: scripts/oc_vkbench.c $(VK_LIB_OBJS) | $(VK_SPV)
 -include $(VK_LIB_OBJS:.o=.d) oc-vkbench.d
 
 clean:
+	$(RM) oxidize-apex oxidize-apex-cuda $(APEX_DIR)/accelerator.cuo
 	rm -f $(LIB_OBJS) $(BIN_OBJS) $(ALL_SAN_OBJS) \
 	      $(TEST_SRCS:.c=.o) $(TEST_SRCS:.c=.d) \
 	      $(CUDA_OBJS) \

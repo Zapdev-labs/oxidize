@@ -19,3 +19,6 @@ llama-tokenize-ref
 *.swp
 *~
 .DS_Store
+
+/oxidize-apex
+/oxidize-apex-cuda

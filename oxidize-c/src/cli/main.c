@@ -39,6 +39,9 @@
 #include "oxidize/tokenizer.h"
 
 #include "args.h"
+#ifdef OC_APEX
+#include "../backends/apex/glm.h"
+#endif
 
 #include <stdbool.h>
 #include <stdint.h>
@@ -791,6 +794,10 @@ static void print_metadata_value(const OcGgufMetadataValue *value)
 int main(int argc, char **argv)
 {
     oc_log_init_from_env();
+#ifdef OC_APEX
+    if (argc > 1 && strcmp(argv[1], "glm") == 0)
+        return oc_glm_main(argc - 1, argv + 1);
+#endif
 
     /* Subcommand form (`oxidize-c quantize --input ... --output ...`) takes
      * precedence. Falls through to the flag-only form when argv[1] is not a
