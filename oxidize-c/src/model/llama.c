@@ -14,7 +14,6 @@
  * mirror Rust's `x.iter().map(|v| v*v).sum::<f32>()`.
  */
 #include "oxidize/llama.h"
-#include "oxidize/qwen4_vk.h"
 #include "qwen35_delta_internal.h"
 #include "oxidize/exl3_overlay.h"
 #include "oxidize/exl3.h"
@@ -36,6 +35,7 @@
 #include "oxidize/parallel.h"
 #include "oxidize/prerouter.h"
 #include "oxidize/quant.h"
+#include "oxidize/qwen4_vk.h"
 #include "oxidize/sampling.h"
 #include "oxidize/util/mmap.h"
 

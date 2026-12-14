@@ -45,12 +45,13 @@ OcError oc_q4_vk_attach(OcLlamaSession *s)
     }
     /* The shader stages at most 2048 activation values, one 32-value slice
      * per lane, and assumes whole 256-value superblocks. */
-    if (m->output.cols == 0 || m->output.cols > 2048 ||
+    if (m->output.rows == 0 || m->output.rows > 65535u * 4u ||
+        m->output.cols == 0 || m->output.cols > 2048 ||
         m->output.cols % 256u != 0 ||
         m->output.row_bytes != (size_t)(m->output.cols / 256u) * 210u) {
         oc_log(OC_LOG_INFO,
-               "qwen4-vk: unsupported output head shape (cols %zu, row %zu)",
-               m->output.cols, m->output.row_bytes);
+               "qwen4-vk: unsupported output head shape (%zu x %zu, row %zu)",
+               m->output.rows, m->output.cols, m->output.row_bytes);
         return OC_ERR_BACKEND;
     }
 
