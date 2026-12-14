@@ -24,6 +24,37 @@
 #include "oxidize/glm_arch.h"
 #include "oxidize/model.h"
 
+Test(glm_arch, hunyuan_mla_first_token_uses_only_compressed_cache)
+{
+    float weights[16] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1};
+    float norm[4] = {1, 1, 1, 1};
+    OcWeightView w = { .data = (const uint8_t *)weights, .qtype = OC_QUANT_F32,
+                       .rows = 4, .cols = 4, .row_bytes = 4 * sizeof(float) };
+    OcLlamaLayer layer = { .attn_norm = norm, .ffn_norm = norm, .attn_output = w,
+                           .mla_q_a = w, .mla_q_b = w, .mla_kv_a_mqa = w,
+                           .mla_k_b = w, .mla_v_b = w, .ffn_gate = w, .ffn_up = w, .ffn_down = w };
+    layer.mla_k_b.rows = 2;
+    layer.mla_k_b.cols = layer.mla_v_b.cols = 2;
+    layer.mla_k_b.row_bytes = layer.mla_v_b.row_bytes = 2 * sizeof(float);
+    OcLlamaModel model = { .cfg = { .n_ctx = 1, .n_layer = 1, .n_head = 1, .n_head_kv = 1,
+        .n_embd = 4, .n_ff = 4, .vocab_size = 4, .head_dim = 4, .rope_theta = 10000,
+        .rms_norm_eps = 1e-5f, .mla_q_lora_dim = 4, .mla_kv_lora_dim = 2,
+        .mla_q_rope_dim = 2, .mla_kv_nope_head_dim = 2, .mla_v_head_dim = 4 },
+        .tok_embeddings = w, .layers = &layer, .final_norm = norm, .output = w };
+    float x[4], normalized[4], k[4], v[4], attn[4], gate[4], up[4], cache[4] = {0};
+    float cq[4], q[4], ckv[4], logits[4];
+    OcLlamaSession s = { .model = &model, .x = x, .normed = normalized, .k = k, .v = v,
+                         .attn_out = attn, .ffn_gate = gate, .ffn_up = up, .kv_k = cache,
+                         .mla_c_q = cq, .mla_q_full = q, .mla_kv_compressed = ckv };
+    cr_assert_eq(oc_arch_forward_hunyuan(&s, 0, logits), OC_ERR_INVALID_ARG);
+    model.cfg.uses_mla = true;
+    cr_assert_eq(oc_arch_forward_glm(&s, 0, logits), OC_ERR_INVALID_ARG);
+    cr_assert_eq(oc_arch_forward_hunyuan(&s, 0, logits), OC_OK);
+    cr_assert_eq(s.pos, 1);
+    cr_assert_gt(cache[0], 0.0f);
+    cr_assert_gt(logits[0], logits[1]);
+}
+
 /* ─── Version detection ────────────────────────────────────────────────── */
 
 Test(glm_arch, version_from_str_glm)
