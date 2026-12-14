@@ -9,7 +9,7 @@ else
 LDFLAGS_OB = -lopenblas -lm -lpthread
 endif
 
-.PHONY: all bench corpus clean train-bin train eval backtest news market-corpus picks tokens smoke weather
+.PHONY: all bench corpus clean train-bin train test-train eval backtest news market-corpus picks tokens smoke weather
 
 all: bin/gen_corpus bin/gemm_bench bin/bpe bin/oxidize-training
 
@@ -32,6 +32,12 @@ bin/bpe: tools/bpe.c | bin
 
 bin/oxidize-training: src/train_gpt.c | bin
 	$(CC) $(CFLAGS) -o $@ $< $(LDFLAGS_OB)
+
+bin/test-train: tests/test_train.c | bin
+	$(CC) $(CFLAGS) -std=c11 -o $@ $<
+
+test-train: bin/oxidize-training bin/test-train
+	OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 ./bin/test-train ./bin/oxidize-training
 
 bench: bin/gemm_bench
 	OMP_NUM_THREADS=8 ./bin/gemm_bench 256 1024 384 8

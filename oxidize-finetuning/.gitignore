@@ -1,0 +1,13 @@
+/bin/
+/data/
+/out/
+/runs/
+/config.local.mk
+*.jsonl
+*.jsonl.*
+*.parquet
+*.bin
+*.ckpt
+*.safetensors
+*.gguf
+*.log

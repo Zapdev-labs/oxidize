@@ -13,15 +13,53 @@ static bool hex4(Parser *p, unsigned *out) {
         if(c>='0'&&c<='9') d=c-'0'; else if(c>='a'&&c<='f') d=c-'a'+10; else if(c>='A'&&c<='F') d=c-'A'+10; else return false; v=v*16+d; }
     *out=v; return true;
 }
+/* A quote terminates the string iff an even number of backslashes
+ * immediately precede it. The raw length bounds the decoded length. */
+static const char *string_end(const Parser *p) {
+    const char *q = p->p;
+    for (;;) {
+        const char *start = q;
+        q = memchr(q, '"', (size_t)(p->end - q));
+        if (!q) return NULL;
+        const char *slash = q;
+        while (slash > p->p && slash[-1] == '\\') slash--;
+        if ((q - slash) % 2 == 0) return q;
+        q++;
+        /* For adjacent escaped quotes a byte scan beats repeated memchr. */
+        if (q - start < 8) {
+            while (q < p->end && *q != '"') {
+                if (*q == '\\' && ++q == p->end) return NULL;
+                q++;
+            }
+            return q == p->end ? NULL : q;
+        }
+    }
+}
+
 static char *string(Parser *p) {
-    if(p->p==p->end || *p->p++!='"') return NULL;
-    const char *start=p->p, *q=start; bool escaped=false;
-    while(q<p->end) { char c=*q++; if(!escaped&&c=='"') break; if(!escaped&&c=='\\') escaped=true; else escaped=false; }
-    if(q==start || q[-1]!='"') return NULL;
-    char *s=alloc(p,(size_t)(q-start)+1); if(!s) return NULL; size_t n=0;
-    while(p->p<p->end) {
+    if (p->p == p->end || *p->p++ != '"') return NULL;
+    const char *q = string_end(p);
+    if (!q) return NULL;
+    char *s = oc_arena_alloc(p->arena, (size_t)(q - p->p) + 1, 1);
+    if (!s) { p->error = OC_ERR_OOM; return NULL; }
+    size_t n = 0;
+    while (p->p < q) {
+        /* Copy plain ASCII eight bytes at a time. Subtracting 0x20 flags
+         * control bytes, and subtracting 1 after XOR flags backslashes.
+         * A borrow may flag another lane, but only after an actual hit.
+         * memcpy keeps unaligned loads and stores defined on all targets. */
+        while (q - p->p >= 8) {
+            uint64_t w;
+            memcpy(&w, p->p, sizeof(w));
+            uint64_t flags = w | (w - UINT64_C(0x2020202020202020)) |
+                ((w ^ UINT64_C(0x5c5c5c5c5c5c5c5c)) - UINT64_C(0x0101010101010101));
+            if (flags & UINT64_C(0x8080808080808080)) break;
+            memcpy(s + n, &w, sizeof(w));
+            p->p += sizeof(w);
+            n += sizeof(w);
+        }
+        if (p->p == q) break;
         unsigned c=(unsigned char)*p->p++;
-        if(c=='"') { s[n]=0; return s; }
         if(c<32) return NULL;
         if(c=='\\') {
             if(p->p==p->end) return NULL;
@@ -47,13 +85,21 @@ static char *string(Parser *p) {
         }
         s[n++]=(char)c;
     }
-    return NULL;
+    p->p++;
+    s[n] = 0;
+    return s;
 }
 /* OC_OK when keys are unique; OC_ERR_FORMAT on a duplicate; OC_ERR_OOM when
  * the scratch table cannot be allocated. The probe bound stops a crafted
  * document full of FNV-1a-colliding keys from stalling the parse: once a
  * single key needs more than MAX_PROBE steps the input is rejected. */
 static OcError unique(OcJson *v) {
+    if (v->count <= 4) {
+        for (OcJson *c = v->child; c; c = c->next)
+            for (OcJson *other = c->next; other; other = other->next)
+                if (!strcmp(c->key, other->key)) return OC_ERR_FORMAT;
+        return OC_OK;
+    }
     size_t cap=8; while(cap<v->count*2) cap*=2;
     const char **keys=calloc(cap,sizeof(*keys)); if(!keys) return OC_ERR_OOM;
     OcError err=OC_OK;

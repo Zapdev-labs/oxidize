@@ -52,6 +52,7 @@
 #include <ctype.h>
 #include <dirent.h>
 #include <errno.h>
+#include <inttypes.h>
 #include <math.h>
 #include <stdbool.h>
 #include <stdint.h>
@@ -462,7 +463,7 @@ void oc_cli_command_help(void)
 "  convert          Convert SafeTensors checkpoint to GGUF\n"
 "  merge            Merge multiple GGUF checkpoints\n"
 "  prune            Prune model weights (Wanda / magnitude)\n"
-"  finetune         Fine-tune a model with LoRA / SFT\n"
+"  finetune         Audit or normalize JSONL datasets\n"
 "  list             List available models in the cache\n"
 "  download         Download a model from HuggingFace Hub\n"
 "  tokenize         Tokenize text and print token IDs\n"
@@ -668,17 +669,16 @@ void oc_cli_command_help_for(OcCliCommand cmd)
                "  --sparsity F         Fraction to prune [0,1) (default 0.5)\n");
         break;
     case OC_CLI_CMD_FINETUNE:
-        printf("fine-tune with LoRA / SFT\n\n"
-               "USAGE: oxidize-c finetune --model <base.gguf> --dataset data.jsonl \\\n"
-               "       --output-dir ./adapters --strategy sft\n\n"
+        printf("audit or normalize JSONL datasets\n\n"
+               "USAGE: oxidize-c finetune --dataset data.jsonl --strategy audit [--json]\n\n"
                "OPTIONS:\n"
-               "  --strategy S         sft|self-train|dpo|ppo|distill (default: sft)\n"
+               "  --strategy audit     Check every row, fail on any rejection or empty file\n"
+               "  --strategy distill   Write accepted rows to distill.jsonl\n"
+               "  --threads N          Audit workers (default: physical cores)\n"
+               "  --json               Machine-readable report\n"
                "  --dataset PATH       JSONL training data\n"
-               "  --output-dir PATH    Output directory for adapters\n"
-               "  --lora-rank N        LoRA rank (default 8)\n"
-               "  --lora-alpha N      LoRA alpha (default 16)\n"
-               "  --epochs N           Training epochs (default 3)\n"
-               "  --lr F               Learning rate (default 1e-4)\n");
+               "  --output-dir PATH    Directory for distill output\n"
+               "  sft (default), self-train, dpo and ppo are not implemented.\n");
         break;
     case OC_CLI_CMD_LIST:
         printf("list available models in cache\n\n"
@@ -1133,6 +1133,41 @@ OcError oc_cli_run_prune(OcCliContext *ctx)
 
 /* ─── finetune ─────────────────────────────────────────────────────────── */
 
+static OcError run_ft_audit(const OcCliContext *ctx)
+{
+    OcFtAudit report;
+    OcError err = oc_finetune_audit_dataset(ctx->dataset_path, &report);
+    if (err != OC_OK) {
+        cli_error("dataset audit failed (%s)", oc_error_msg(err));
+        return err;
+    }
+    uint64_t rejected = report.rows - report.counts[OC_FT_ACCEPTED];
+    bool ok = report.rows && !rejected;
+    bool json = ctx->output_format == OC_CLI_OUTPUT_JSON;
+    if (json)
+        printf("{\"ok\":%s,\"bytes\":%" PRIu64 ",\"rows\":%" PRIu64
+               ",\"rejected\":%" PRIu64 ",\"redaction_markers\":%" PRIu64
+               ",\"possible_credentials\":%" PRIu64 ",\"outcomes\":{",
+               ok ? "true" : "false", report.bytes, report.rows, rejected,
+               report.redaction_markers, report.possible_credentials);
+    else
+        printf("audit %s  rows=%" PRIu64 " rejected=%" PRIu64
+               " redaction_markers=%" PRIu64 " possible_credentials=%" PRIu64 "\n",
+               ok ? "passed" : "failed", report.rows, rejected,
+               report.redaction_markers, report.possible_credentials);
+    for (int i = 0; i < OC_FT_OUTCOMES; i++) {
+        if (json)
+            printf("%s\"%s\":{\"count\":%" PRIu64 ",\"first_line\":%" PRIu64 "}",
+                   i ? "," : "", oc_ft_outcome_name(i), report.counts[i], report.first_line[i]);
+        else if (report.counts[i])
+            printf("  %s=%" PRIu64 " first_line=%" PRIu64 "\n",
+                   oc_ft_outcome_name(i), report.counts[i], report.first_line[i]);
+    }
+    if (json) puts("}}");
+    if (fflush(stdout) || ferror(stdout)) return OC_ERR_IO;
+    return ok ? OC_OK : OC_ERR_FORMAT;
+}
+
 OcError oc_cli_run_finetune(OcCliContext *ctx)
 {
     if (!ctx->dataset_path) {
@@ -1142,6 +1177,7 @@ OcError oc_cli_run_finetune(OcCliContext *ctx)
 
     OcFtStrategy strategy = OC_FT_SFT;
     if (ctx->ft_strategy) {
+        if (ieq(ctx->ft_strategy, "audit")) return run_ft_audit(ctx);
         if (ieq(ctx->ft_strategy, "sft"))                  strategy = OC_FT_SFT;
         else if (ieq(ctx->ft_strategy, "self-train"))      strategy = OC_FT_SELF_TRAIN;
         else if (ieq(ctx->ft_strategy, "dpo"))              strategy = OC_FT_DPO;
@@ -1149,7 +1185,7 @@ OcError oc_cli_run_finetune(OcCliContext *ctx)
         else if (ieq(ctx->ft_strategy, "distill"))         strategy = OC_FT_DISTILL;
         else {
             cli_error("unknown finetune strategy: %s "
-                      "(expected sft|self-train|dpo|ppo|distill)", ctx->ft_strategy);
+                      "(expected audit|distill|sft|self-train|dpo|ppo)", ctx->ft_strategy);
             return OC_ERR_INVALID_ARG;
         }
     }

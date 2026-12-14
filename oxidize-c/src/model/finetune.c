@@ -5,10 +5,13 @@
 #include "oxidize/finetune.h"
 
 #include "oxidize/chat.h"
+#include "oxidize/json.h"
 #include "oxidize/log.h"
+#include "oxidize/parallel.h"
 #include "oxidize/sampling.h"
 
 #include <errno.h>
+#include <math.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -88,12 +91,25 @@ OcError oc_finetune_run(const OcFtConfig *cfg)
     return OC_ERR_MODEL; /* training is not implemented in the C port */
 }
 
-OcError oc_lora_save(const OcLoraModel *lm, const char *path)
+/* An unused slot has all dimensions zero. Every other slot must contain
+ * both matrices and fit their byte counts in size_t. */
+static bool ft_lora_shape(const OcLoraAdapter *ad)
 {
-    if (!lm || !path) return OC_ERR_INVALID_ARG;
-    FILE *f = fopen(path, "wb");
-    if (!f) return OC_ERR_IO;
+    if (!isfinite(ad->alpha)) return false;
+    if (!ad->rank) return !ad->rows && !ad->cols;
+    size_t limit = SIZE_MAX / sizeof(float) / ad->rank;
+    return ad->rows && ad->cols && ad->rows <= limit && ad->cols <= limit;
+}
 
+static bool ft_lora_finite(const float *x, size_t n)
+{
+    for (size_t i = 0; i < n; i++)
+        if (!isfinite(x[i])) return false;
+    return true;
+}
+
+static OcError ft_lora_write(FILE *f, const OcLoraModel *lm)
+{
     /* Write header: magic + n_layers + active flag. Every write is
      * checked so a failed/short save is reported, not silently kept. */
     bool ok = true;
@@ -111,52 +127,94 @@ OcError oc_lora_save(const OcLoraModel *lm, const char *path)
         lm->ssm_alpha_adapters, lm->ssm_beta_adapters
     };
     const size_t n_arrays = sizeof(arrays) / sizeof(arrays[0]);
+    bool populated = false;
     for (size_t a = 0; ok && a < n_arrays; a++) {
+        if (!arrays[a]) return OC_ERR_INVALID_ARG;
         for (size_t l = 0; ok && l < lm->n_layers; l++) {
             const OcLoraAdapter *ad = &arrays[a][l];
+            if (!ft_lora_shape(ad) || (ad->a != NULL) != (ad->rank != 0) ||
+                (ad->b != NULL) != (ad->rank != 0)) return OC_ERR_INVALID_ARG;
             ok = ok && fwrite(&ad->rank, sizeof(uint32_t), 1, f) == 1;
             ok = ok && fwrite(&ad->rows, sizeof(uint32_t), 1, f) == 1;
             ok = ok && fwrite(&ad->cols, sizeof(uint32_t), 1, f) == 1;
             ok = ok && fwrite(&ad->alpha, sizeof(float), 1, f) == 1;
-            if (ok && ad->a && ad->rank > 0) {
+            if (ok && ad->rank > 0) {
                 size_t n = (size_t)ad->rank * ad->cols;
                 size_t m = (size_t)ad->rows * ad->rank;
+                if (!ft_lora_finite(ad->a, n) || !ft_lora_finite(ad->b, m))
+                    return OC_ERR_INVALID_ARG;
+                populated = true;
                 ok = fwrite(ad->a, sizeof(float), n, f) == n
                   && fwrite(ad->b, sizeof(float), m, f) == m;
             }
         }
     }
 
-    if (fclose(f) != 0) ok = false;
-    if (!ok) {
-        remove(path); /* do not leave a partial checkpoint behind */
-        return OC_ERR_IO;
-    }
+    if (!ok) return OC_ERR_IO;
+    if (lm->active && !populated) return OC_ERR_INVALID_ARG;
     return OC_OK;
 }
 
-OcError oc_lora_load(const char *path, OcLoraModel *lm)
+OcError oc_lora_save(const OcLoraModel *lm, const char *path)
 {
-    if (!path || !lm) return OC_ERR_INVALID_ARG;
-    FILE *f = fopen(path, "rb");
-    if (!f) return OC_ERR_IO;
+    if (!lm || !path || !*path || !lm->n_layers || lm->n_layers > 100000)
+        return OC_ERR_INVALID_ARG;
+    struct stat st;
+    if (lstat(path, &st) == 0 && !S_ISREG(st.st_mode)) return OC_ERR_IO;
+    /* Keep the previous checkpoint intact on every error, including a
+     * delayed disk-full error when stdio flushes the final block. */
+    size_t len = strlen(path);
+    char *tmp = malloc(len + sizeof(".tmp.XXXXXX"));
+    if (!tmp) return OC_ERR_OOM;
+    memcpy(tmp, path, len);
+    memcpy(tmp + len, ".tmp.XXXXXX", sizeof(".tmp.XXXXXX"));
+    int fd = mkstemp(tmp); /* same directory, private permissions */
+    if (fd < 0) { free(tmp); return OC_ERR_IO; }
+    FILE *f = fdopen(fd, "wb");
+    OcError e = OC_ERR_IO;
+    if (f) {
+        e = ft_lora_write(f, lm);
+        if (e == OC_OK && (fflush(f) || ferror(f) || fsync(fd))) e = OC_ERR_IO;
+        if (fclose(f) != 0 && e == OC_OK) e = OC_ERR_IO;
+        if (e == OC_OK && rename(tmp, path) != 0) e = OC_ERR_IO;
+    } else {
+        close(fd);
+    }
+    if (e != OC_OK) unlink(tmp);
+    free(tmp);
+    return e;
+}
 
+static OcError ft_lora_read(FILE *f, OcLoraModel *lm)
+{
     uint32_t magic = 0;
     if (fread(&magic, 4, 1, f) != 1 ||
         (magic != 0x4C4F5241 && magic != 0x4C4F5232)) {
-        fclose(f);
         return OC_ERR_FORMAT;
     }
     size_t n_kinds = (magic == 0x4C4F5232) ? 15 : 7;
     size_t n_layers = 0;
     if (fread(&n_layers, sizeof(size_t), 1, f) != 1 ||
-        n_layers == 0 || n_layers > 100000) { fclose(f); return OC_ERR_FORMAT; }
-    bool active = false;
-    if (fread(&active, sizeof(bool), 1, f) != 1) { fclose(f); return OC_ERR_FORMAT; }
+        n_layers == 0 || n_layers > 100000) return OC_ERR_FORMAT;
+    /* Never load untrusted bytes directly into _Bool. */
+    unsigned char active[sizeof(bool)];
+    const bool yes = true, no = false;
+    if (fread(active, sizeof(active), 1, f) != 1 ||
+        (memcmp(active, &yes, sizeof(yes)) && memcmp(active, &no, sizeof(no))))
+        return OC_ERR_FORMAT;
+
+    /* Reserve the complete fixed overhead before trusting any matrix
+     * shape. A truncated header must never trigger a giant allocation. */
+    struct stat st;
+    if (fstat(fileno(f), &st) != 0 || !S_ISREG(st.st_mode)) return OC_ERR_IO;
+    const size_t fixed = sizeof(magic) + sizeof(n_layers) + sizeof(active)
+        + n_kinds * n_layers * (3 * sizeof(uint32_t) + sizeof(float));
+    if (st.st_size < 0 || (uintmax_t)st.st_size < fixed) return OC_ERR_FORMAT;
+    uintmax_t remaining = (uintmax_t)st.st_size - fixed;
 
     OcError e = oc_lora_model_init(lm, n_layers);
-    if (e != OC_OK) { fclose(f); return e; }
-    lm->active = active;
+    if (e != OC_OK) return e;
+    lm->active = !memcmp(active, &yes, sizeof(yes));
 
     OcLoraAdapter *arrays[] = {
         lm->q_adapters, lm->k_adapters, lm->v_adapters, lm->o_adapters,
@@ -168,42 +226,55 @@ OcError oc_lora_load(const char *path, OcLoraModel *lm)
     for (size_t a = 0; a < n_kinds; a++) {
         for (size_t l = 0; l < n_layers; l++) {
             OcLoraAdapter *ad = &arrays[a][l];
-            if (fread(&ad->rank, sizeof(uint32_t), 1, f) != 1) goto fail;
-            if (fread(&ad->rows, sizeof(uint32_t), 1, f) != 1) goto fail;
-            if (fread(&ad->cols, sizeof(uint32_t), 1, f) != 1) goto fail;
-            if (fread(&ad->alpha, sizeof(float), 1, f) != 1) goto fail;
-            if (ad->rank > 0 && ad->rows > 0 && ad->cols > 0) {
-                /* Overflow-check the shape arithmetic before allocating:
-                 * a corrupt adapter must not make fread write past an
-                 * undersized buffer. */
-                uint64_t n64 = (uint64_t)ad->rank * ad->cols;
-                uint64_t m64 = (uint64_t)ad->rows * ad->rank;
-                if (n64 > SIZE_MAX / sizeof(float) ||
-                    m64 > SIZE_MAX / sizeof(float)) goto fail;
-                size_t n = (size_t)n64;
-                ad->a = malloc(n * sizeof(float));
-                size_t m = (size_t)m64;
-                ad->b = malloc(m * sizeof(float));
-                if (!ad->a || !ad->b) goto fail;
-                if (fread(ad->a, sizeof(float), n, f) != n) goto fail;
-                if (fread(ad->b, sizeof(float), m, f) != m) goto fail;
-            }
+            if (fread(&ad->rank, sizeof(uint32_t), 1, f) != 1 ||
+                fread(&ad->rows, sizeof(uint32_t), 1, f) != 1 ||
+                fread(&ad->cols, sizeof(uint32_t), 1, f) != 1 ||
+                fread(&ad->alpha, sizeof(float), 1, f) != 1 ||
+                !ft_lora_shape(ad)) return OC_ERR_FORMAT;
+            if (!ad->rank) continue;
+            size_t n = (size_t)ad->rank * ad->cols;
+            size_t m = (size_t)ad->rank * ad->rows;
+            if (n + m > remaining / sizeof(float)) return OC_ERR_FORMAT;
+            remaining -= (n + m) * (uintmax_t)sizeof(float);
+            ad->a = malloc(n * sizeof(float));
+            ad->b = malloc(m * sizeof(float));
+            if (!ad->a || !ad->b) return OC_ERR_OOM;
+            if (fread(ad->a, sizeof(float), n, f) != n ||
+                fread(ad->b, sizeof(float), m, f) != m ||
+                !ft_lora_finite(ad->a, n) || !ft_lora_finite(ad->b, m))
+                return OC_ERR_FORMAT;
+            if (ad->rank > lm->max_rank) lm->max_rank = ad->rank;
         }
     }
 
-    fclose(f);
+    if (remaining || (lm->active && !lm->max_rank) || fgetc(f) != EOF)
+        return OC_ERR_FORMAT;
     return OC_OK;
-fail:
-    fclose(f);
-    oc_lora_model_free(lm);
-    return OC_ERR_FORMAT;
+}
+
+OcError oc_lora_load(const char *path, OcLoraModel *lm)
+{
+    if (!path || !lm) return OC_ERR_INVALID_ARG;
+    FILE *f = fopen(path, "rb");
+    if (!f) return OC_ERR_IO;
+    OcLoraModel tmp = {0};
+    OcError e = ft_lora_read(f, &tmp);
+    if (ferror(f)) e = OC_ERR_IO;
+    if (fclose(f) != 0) e = OC_ERR_IO;
+    if (e == OC_OK) *lm = tmp;
+    else oc_lora_model_free(&tmp);
+    return e;
 }
 
 /* Write `s` to `f` with JSON string escaping. */
 static void fput_json_escaped(FILE *f, const char *s)
 {
+    const char *start = s;
     for (; *s; s++) {
         unsigned char c = (unsigned char)*s;
+        if (c >= 0x20 && c != '"' && c != '\\') continue;
+        if (s != start) fwrite(start, 1, (size_t)(s - start), f);
+        start = s + 1;
         switch (c) {
         case '"':  fputs("\\\"", f); break;
         case '\\': fputs("\\\\", f); break;
@@ -211,10 +282,10 @@ static void fput_json_escaped(FILE *f, const char *s)
         case '\r': fputs("\\r", f);  break;
         case '\t': fputs("\\t", f);  break;
         default:
-            if (c < 0x20) fprintf(f, "\\u%04x", c);
-            else fputc(c, f);
+            fprintf(f, "\\u%04x", c);
         }
     }
+    if (s != start) fwrite(start, 1, (size_t)(s - start), f);
 }
 
 OcError oc_finetune_generate_synthetic(OcLlamaModel *model, OcTokenizer *tok,
@@ -328,297 +399,8 @@ OcError oc_finetune_format_sft(const char *system, const char *user,
     return OC_OK;
 }
 
-/* ─── Minimal JSON reader for the mold step ────────────────────────────── */
-
-/* Longest decoded field kept; longer rows are counted as oversize. */
 #define FT_FIELD_MAX ((size_t)1 << 20)
-#define FT_JSON_DEPTH 64
-
-typedef struct {
-    char  *p;
-    size_t n, cap;
-    int    oversize;
-} FtStr;
-
-static int ft_str_putc(FtStr *b, char c)
-{
-    if (b->n + 1 >= FT_FIELD_MAX) { b->oversize = 1; return 1; }
-    if (b->n + 2 > b->cap) {
-        size_t nc = b->cap ? b->cap * 2 : 64;
-        char *np = realloc(b->p, nc);
-        if (!np) return 0;
-        b->p = np;
-        b->cap = nc;
-    }
-    b->p[b->n++] = c;
-    b->p[b->n] = '\0';
-    return 1;
-}
-
-static int ft_str_put_utf8(FtStr *b, uint32_t cp)
-{
-    if (cp < 0x80) return ft_str_putc(b, (char)cp);
-    if (cp < 0x800)
-        return ft_str_putc(b, (char)(0xC0 | (cp >> 6))) &&
-               ft_str_putc(b, (char)(0x80 | (cp & 0x3F)));
-    if (cp < 0x10000)
-        return ft_str_putc(b, (char)(0xE0 | (cp >> 12))) &&
-               ft_str_putc(b, (char)(0x80 | ((cp >> 6) & 0x3F))) &&
-               ft_str_putc(b, (char)(0x80 | (cp & 0x3F)));
-    return ft_str_putc(b, (char)(0xF0 | (cp >> 18))) &&
-           ft_str_putc(b, (char)(0x80 | ((cp >> 12) & 0x3F))) &&
-           ft_str_putc(b, (char)(0x80 | ((cp >> 6) & 0x3F))) &&
-           ft_str_putc(b, (char)(0x80 | (cp & 0x3F)));
-}
-
-static void ft_str_free(FtStr *b) { free(b->p); memset(b, 0, sizeof(*b)); }
-
-static void ft_ws(const char **pp)
-{
-    const char *p = *pp;
-    while (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r') p++;
-    *pp = p;
-}
-
-static int ft_hex4(const char *p, uint32_t *out)
-{
-    uint32_t v = 0;
-    for (int i = 0; i < 4; i++) {
-        char c = p[i];
-        v <<= 4;
-        if (c >= '0' && c <= '9') v |= (uint32_t)(c - '0');
-        else if (c >= 'a' && c <= 'f') v |= (uint32_t)(c - 'a' + 10);
-        else if (c >= 'A' && c <= 'F') v |= (uint32_t)(c - 'A' + 10);
-        else return 0;
-    }
-    *out = v;
-    return 1;
-}
-
-/* Decode a JSON string at *pp (which points at the opening quote) into
- * `out` (may be NULL to skip). Handles every escape, including \uXXXX and
- * surrogate pairs (to UTF-8); lone surrogates become U+FFFD. Returns 1 on
- * success, 0 on malformed input or OOM. */
-static int ft_json_string(const char **pp, FtStr *out)
-{
-    const char *p = *pp;
-    if (*p != '"') return 0;
-    p++;
-    FtStr sink = {0};
-    FtStr *b = out ? out : &sink;
-    int ok = 1;
-    while (ok && *p && *p != '"') {
-        unsigned char c = (unsigned char)*p++;
-        if (c != '\\') {
-            ok = out ? ft_str_putc(b, (char)c) : 1;
-            continue;
-        }
-        char e = *p++;
-        uint32_t cp = 0;
-        switch (e) {
-        case '"':  cp = '"';  break;
-        case '\\': cp = '\\'; break;
-        case '/':  cp = '/';  break;
-        case 'b':  cp = '\b'; break;
-        case 'f':  cp = '\f'; break;
-        case 'n':  cp = '\n'; break;
-        case 'r':  cp = '\r'; break;
-        case 't':  cp = '\t'; break;
-        case 'u':
-            if (!ft_hex4(p, &cp)) { ok = 0; break; }
-            p += 4;
-            if (cp >= 0xD800 && cp <= 0xDBFF) {
-                uint32_t lo = 0;
-                if (p[0] == '\\' && p[1] == 'u' && ft_hex4(p + 2, &lo) &&
-                    lo >= 0xDC00 && lo <= 0xDFFF) {
-                    cp = 0x10000 + ((cp - 0xD800) << 10) + (lo - 0xDC00);
-                    p += 6;
-                } else {
-                    cp = 0xFFFD;
-                }
-            } else if (cp >= 0xDC00 && cp <= 0xDFFF) {
-                cp = 0xFFFD;
-            }
-            break;
-        default:
-            ok = 0;
-        }
-        if (ok && out) ok = ft_str_put_utf8(b, cp);
-    }
-    if (ok && *p != '"') ok = 0;
-    if (ok) {
-        p++;
-        if (out && !out->p) ok = ft_str_putc(out, '\0') && (out->n = 0, 1);
-    }
-    *pp = p;
-    return ok;
-}
-
-/* Skip any JSON value. Returns 1 on success. */
-static int ft_json_skip(const char **pp, int depth)
-{
-    if (depth > FT_JSON_DEPTH) return 0;
-    const char *p = *pp;
-    ft_ws(&p);
-    if (*p == '"') {
-        int ok = ft_json_string(&p, NULL);
-        *pp = p;
-        return ok;
-    }
-    if (*p == '{' || *p == '[') {
-        const char close = *p == '{' ? '}' : ']';
-        const int obj = *p == '{';
-        p++;
-        ft_ws(&p);
-        if (*p == close) { *pp = p + 1; return 1; }
-        for (;;) {
-            if (obj) {
-                ft_ws(&p);
-                if (!ft_json_string(&p, NULL)) return 0;
-                ft_ws(&p);
-                if (*p++ != ':') return 0;
-            }
-            if (!ft_json_skip(&p, depth + 1)) return 0;
-            ft_ws(&p);
-            if (*p == ',') { p++; continue; }
-            if (*p == close) { *pp = p + 1; return 1; }
-            return 0;
-        }
-    }
-    /* number / true / false / null */
-    const char *s0 = p;
-    while (*p && *p != ',' && *p != '}' && *p != ']' &&
-           *p != ' ' && *p != '\t' && *p != '\n' && *p != '\r')
-        p++;
-    *pp = p;
-    return p > s0;
-}
-
-typedef struct {
-    FtStr role, content;
-} FtMsg;
-
-typedef struct {
-    FtStr  system, user, assistant, instruction, input, output, source;
-    FtMsg *msgs;
-    size_t n_msgs, cap_msgs;
-    int    has_messages;
-} FtRow;
-
-static void ft_row_free(FtRow *r)
-{
-    ft_str_free(&r->system); ft_str_free(&r->user);
-    ft_str_free(&r->assistant); ft_str_free(&r->instruction);
-    ft_str_free(&r->input); ft_str_free(&r->output); ft_str_free(&r->source);
-    for (size_t i = 0; i < r->n_msgs; i++) {
-        ft_str_free(&r->msgs[i].role);
-        ft_str_free(&r->msgs[i].content);
-    }
-    free(r->msgs);
-    memset(r, 0, sizeof(*r));
-}
-
-static int ft_row_oversize(const FtRow *r)
-{
-    int o = r->system.oversize | r->user.oversize | r->assistant.oversize |
-            r->instruction.oversize | r->input.oversize | r->output.oversize |
-            r->source.oversize;
-    for (size_t i = 0; i < r->n_msgs; i++)
-        o |= r->msgs[i].role.oversize | r->msgs[i].content.oversize;
-    return o;
-}
-
-/* Parse one message object {"role":..,"content":..}. */
-static int ft_parse_msg(const char **pp, FtRow *r)
-{
-    const char *p = *pp;
-    ft_ws(&p);
-    if (*p != '{') return ft_json_skip(pp, 1);
-    if (r->n_msgs == r->cap_msgs) {
-        size_t nc = r->cap_msgs ? r->cap_msgs * 2 : 8;
-        FtMsg *nm = realloc(r->msgs, nc * sizeof(*nm));
-        if (!nm) return 0;
-        r->msgs = nm;
-        r->cap_msgs = nc;
-    }
-    FtMsg *m = &r->msgs[r->n_msgs++];
-    memset(m, 0, sizeof(*m));
-    p++;
-    ft_ws(&p);
-    if (*p == '}') { *pp = p + 1; return 1; }
-    for (;;) {
-        FtStr key = {0};
-        ft_ws(&p);
-        if (!ft_json_string(&p, &key)) { ft_str_free(&key); return 0; }
-        ft_ws(&p);
-        if (*p++ != ':') { ft_str_free(&key); return 0; }
-        ft_ws(&p);
-        FtStr *dst = NULL;
-        if (key.p && strcmp(key.p, "role") == 0) dst = &m->role;
-        else if (key.p && strcmp(key.p, "content") == 0) dst = &m->content;
-        ft_str_free(&key);
-        int ok = (dst && *p == '"') ? ft_json_string(&p, dst)
-                                    : ft_json_skip(&p, 2);
-        if (!ok) return 0;
-        ft_ws(&p);
-        if (*p == ',') { p++; continue; }
-        if (*p == '}') { *pp = p + 1; return 1; }
-        return 0;
-    }
-}
-
-/* Parse a top-level row object. Returns 1 on success. */
-static int ft_parse_row(const char *line, FtRow *r)
-{
-    const char *p = line;
-    ft_ws(&p);
-    if (*p++ != '{') return 0;
-    ft_ws(&p);
-    if (*p == '}') return 1;
-    for (;;) {
-        FtStr key = {0};
-        ft_ws(&p);
-        if (!ft_json_string(&p, &key)) { ft_str_free(&key); return 0; }
-        ft_ws(&p);
-        if (*p++ != ':') { ft_str_free(&key); return 0; }
-        ft_ws(&p);
-        const char *k = key.p ? key.p : "";
-        FtStr *dst = NULL;
-        int ok;
-        if (strcmp(k, "messages") == 0 && *p == '[') {
-            r->has_messages = 1;
-            p++;
-            ft_ws(&p);
-            ok = 1;
-            if (*p == ']') p++;
-            else for (;;) {
-                if (!ft_parse_msg(&p, r)) { ok = 0; break; }
-                ft_ws(&p);
-                if (*p == ',') { p++; continue; }
-                if (*p == ']') { p++; break; }
-                ok = 0;
-                break;
-            }
-        } else {
-            if (strcmp(k, "system") == 0) dst = &r->system;
-            else if (strcmp(k, "user") == 0) dst = &r->user;
-            else if (strcmp(k, "assistant") == 0) dst = &r->assistant;
-            else if (strcmp(k, "instruction") == 0) dst = &r->instruction;
-            else if (strcmp(k, "input") == 0) dst = &r->input;
-            else if (strcmp(k, "output") == 0) dst = &r->output;
-            else if (strcmp(k, "source") == 0) dst = &r->source;
-            ok = (dst && *p == '"') ? ft_json_string(&p, dst)
-                                    : ft_json_skip(&p, 1);
-        }
-        ft_str_free(&key);
-        if (!ok) return 0;
-        ft_ws(&p);
-        if (*p == ',') { p++; continue; }
-        if (*p == '}') return 1;
-        return 0;
-    }
-}
-
+#define FT_LINE_MAX  ((size_t)16 << 20)
 /* ─── Request filter ────────────────────────────────────────────────────
  * Runs on fully decoded text (JSON escapes already resolved), lowercased
  * with every run of non-alphanumeric bytes folded to one space, so
@@ -678,74 +460,252 @@ static void ft_put_msg(FILE *out, int *first, const char *role, const char *cont
     fputs("\"}", out);
 }
 
-static const char *ft_s(const FtStr *b) { return b->p ? b->p : ""; }
-
-/* Write one row. Returns 1 kept, 0 dropped (missing fields / filtered),
- * -1 on OOM, -2 when the merged user text is oversize. */
-static int ft_emit_row(FILE *out, FtRow *r)
+const char *oc_ft_outcome_name(OcFtOutcome outcome)
 {
-    if (r->has_messages && r->n_msgs > 0) {
-        int has_user = 0, has_asst = 0;
-        for (size_t i = 0; i < r->n_msgs; i++) {
-            const char *role = ft_s(&r->msgs[i].role);
-            const char *content = ft_s(&r->msgs[i].content);
-            if (strcmp(role, "user") == 0 && content[0]) {
-                has_user = 1;
-                if (oc_finetune_request_blocked(content)) return 0;
-            } else if (strcmp(role, "assistant") == 0 && content[0]) {
-                has_asst = 1;
-            }
+    static const char *const names[] = {
+        "accepted", "blank", "invalid_json", "raw_record", "bad_schema",
+        "bad_turns", "oversize", "blocked", "sensitive"
+    };
+    return (unsigned)outcome < OC_FT_OUTCOMES ? names[outcome] : "unknown";
+}
+
+static bool ft_blank(const char *s)
+{
+    return !s || !s[strspn(s, " \r\n\t\f\v")];
+}
+
+/* Narrow heuristics, not a guarantee of secret removal. Never log a match. */
+static bool ft_credential(const char *s)
+{
+    if (strstr(s, "PRIVATE KEY-----")) return true;
+    static const char *const prefixes[] = {"Bearer ", "bearer ", "hf_", "ghp_", "github_pat_", "sk-"};
+    for (size_t i = 0; i < sizeof(prefixes) / sizeof(*prefixes); i++) {
+        const char *p = s;
+        while ((p = strstr(p, prefixes[i]))) {
+            /* Don't treat the end of an identifier such as "task-" as a
+             * token prefix. Inspect the decoded value, never print it. */
+            unsigned char prev = p == s ? 0 : (unsigned char)p[-1];
+            p += strlen(prefixes[i]);
+            if ((prev >= 'a' && prev <= 'z') || (prev >= 'A' && prev <= 'Z') ||
+                (prev >= '0' && prev <= '9') || prev == '_') continue;
+            if (strspn(p, "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_-./+=") >= 24)
+                return true;
         }
-        if (!has_user || !has_asst) return 0;
-        fputs("{\"messages\":[", out);
-        int first = 1;
-        for (size_t i = 0; i < r->n_msgs; i++) {
-            const char *role = ft_s(&r->msgs[i].role);
-            if (strcmp(role, "system") != 0 && strcmp(role, "user") != 0 &&
-                strcmp(role, "assistant") != 0)
-                continue;
-            ft_put_msg(out, &first, role, ft_s(&r->msgs[i].content));
-        }
-        fputs("]", out);
-    } else {
-        /* Flat chat keys first, then Alpaca instruction/input/output. */
-        FtStr user = {0};
-        const char *u = ft_s(&r->user);
-        if (!u[0] && r->instruction.p && r->instruction.p[0]) {
-            for (const char *c = r->instruction.p; *c; c++)
-                if (!ft_str_putc(&user, *c)) { ft_str_free(&user); return -1; }
-            if (r->input.p && r->input.p[0]) {
-                if (!ft_str_putc(&user, '\n')) { ft_str_free(&user); return -1; }
-                for (const char *c = r->input.p; *c; c++)
-                    if (!ft_str_putc(&user, *c)) { ft_str_free(&user); return -1; }
-            }
-            if (user.oversize) { ft_str_free(&user); return -2; }
-            u = ft_s(&user);
-        }
-        const char *a = r->assistant.p && r->assistant.p[0] ? r->assistant.p
-                                                            : ft_s(&r->output);
-        if (!u[0] || !a[0] || oc_finetune_request_blocked(u)) {
-            ft_str_free(&user);
-            return 0;
-        }
-        fputs("{\"messages\":[", out);
-        int first = 1;
-        if (r->system.p && r->system.p[0])
-            ft_put_msg(out, &first, "system", r->system.p);
-        ft_put_msg(out, &first, "user", u);
-        ft_put_msg(out, &first, "assistant", a);
-        fputs("]", out);
-        ft_str_free(&user);
     }
-    if (r->source.p && r->source.p[0]) {
+    return false;
+}
+
+typedef struct {
+    const char *data;
+    size_t len;
+    OcFtOutcome outcome;
+    bool redacted, sensitive;
+    OcError error;
+} FtLine;
+
+static void ft_markers(FtLine *line, const OcJson *v)
+{
+    if (v->type == OC_JSON_STRING) {
+        line->redacted |= strstr(v->string, "REDACTED_SECRET") != NULL;
+        line->sensitive |= ft_credential(v->string);
+    }
+    for (const OcJson *c = v->child; c; c = c->next) ft_markers(line, c);
+}
+
+static const char *ft_string(const OcJson *obj, const char *name)
+{
+    const OcJson *v = oc_json_get(obj, name);
+    return v && v->type == OC_JSON_STRING ? v->string : NULL;
+}
+
+/* The dry run and the writer use this same decision, so there is no fallback
+ * from a malformed conversation to fields from a different schema. */
+static OcFtOutcome ft_validate(FtLine *line, OcArena *arena, FILE *out)
+{
+    if (line->len > FT_LINE_MAX) return OC_FT_OVERSIZE;
+    const char *p = line->data, *end = p + line->len;
+    while (p < end && (*p == ' ' || *p == '\r' || *p == '\t')) p++;
+    if (p == end) return OC_FT_BLANK;
+    OcJson *row = NULL;
+    OcError e = oc_json_parse(p, (size_t)(end - p), arena, &row);
+    if (e != OC_OK) {
+        if (e != OC_ERR_FORMAT) line->error = e;
+        return OC_FT_INVALID_JSON;
+    }
+    if (row->type != OC_JSON_OBJECT) return OC_FT_BAD_SCHEMA;
+    ft_markers(line, row);
+    if (oc_json_get(row, "request_body") || oc_json_get(row, "response_body"))
+        return OC_FT_RAW_RECORD;
+    if (line->sensitive || line->redacted) return OC_FT_SENSITIVE;
+
+    const OcJson *messages = oc_json_get(row, "messages");
+    const char *source = ft_string(row, "source");
+    const char *system = ft_string(row, "system");
+    const char *user = ft_string(row, "user");
+    const char *answer = ft_string(row, "assistant");
+    const char *instruction = ft_string(row, "instruction");
+    const char *input = ft_string(row, "input");
+    const char *output = ft_string(row, "output");
+    const char *prompt = ft_string(row, "prompt");
+    const char *response = ft_string(row, "response");
+    static const char *const fields[] = {
+        "source", "system", "user", "assistant", "instruction", "input", "output", "prompt", "response"
+    };
+    for (size_t i = 0; i < sizeof(fields) / sizeof(*fields); i++) {
+        const OcJson *v = oc_json_get(row, fields[i]);
+        if (v && v->type != OC_JSON_STRING) return OC_FT_BAD_SCHEMA;
+        if (v && strlen(v->string) > FT_FIELD_MAX) return OC_FT_OVERSIZE;
+    }
+    if ((messages != NULL) + (user || answer) + (instruction || input || output) +
+        (prompt || response) != 1 || oc_json_get(row, "tools") || oc_json_get(row, "tool_calls"))
+        return OC_FT_BAD_SCHEMA;
+
+    if (messages) {
+        if (messages->type != OC_JSON_ARRAY || system) return OC_FT_BAD_SCHEMA;
+        bool expect_user = true, has_reply = false;
+        for (const OcJson *m = messages->child; m; m = m->next) {
+            const char *role = ft_string(m, "role"), *text = ft_string(m, "content");
+            if (!role || !text || oc_json_get(m, "tool_calls") || oc_json_get(m, "function_call"))
+                return OC_FT_BAD_SCHEMA;
+            if (strlen(text) > FT_FIELD_MAX) return OC_FT_OVERSIZE;
+            if (ft_blank(text)) return OC_FT_BAD_TURNS;
+            if (m == messages->child && !strcmp(role, "system")) continue;
+            if (strcmp(role, expect_user ? "user" : "assistant")) return OC_FT_BAD_TURNS;
+            if (expect_user && oc_finetune_request_blocked(text)) return OC_FT_BLOCKED;
+            if (!expect_user) has_reply = true;
+            expect_user = !expect_user;
+        }
+        if (!has_reply || !expect_user) return OC_FT_BAD_TURNS;
+    } else {
+        if (instruction) {
+            if (ft_blank(instruction)) return OC_FT_BAD_TURNS;
+            user = instruction;
+            answer = output;
+            if (!ft_blank(input)) {
+                if (strlen(user) + 1 + strlen(input) > FT_FIELD_MAX) return OC_FT_OVERSIZE;
+                user = oc_arena_printf(arena, "%s\n%s", user, input);
+                if (!user) line->error = OC_ERR_OOM;
+            }
+        } else if (prompt) {
+            user = prompt;
+            answer = response;
+        }
+        if (ft_blank(user) || ft_blank(answer)) return OC_FT_BAD_TURNS;
+        if (oc_finetune_request_blocked(user)) return OC_FT_BLOCKED;
+    }
+    if (!out) return OC_FT_ACCEPTED;
+
+    int first = 1;
+    fputs("{\"messages\":[", out);
+    if (messages) {
+        for (const OcJson *m = messages->child; m; m = m->next)
+            ft_put_msg(out, &first, ft_string(m, "role"), ft_string(m, "content"));
+    } else {
+        if (!ft_blank(system)) ft_put_msg(out, &first, "system", system);
+        ft_put_msg(out, &first, "user", user);
+        ft_put_msg(out, &first, "assistant", answer);
+    }
+    fputc(']', out);
+    if (source && *source) {
         fputs(",\"source\":\"", out);
-        fput_json_escaped(out, r->source.p);
+        fput_json_escaped(out, source);
         fputc('"', out);
     }
     fputs("}\n", out);
-    return 1;
+    return OC_FT_ACCEPTED;
 }
 
+typedef struct {
+    OcArena *scratch[OC_PARALLEL_MAX_THREADS];
+    FtLine lines[4096];
+    FILE *out;
+} FtBatch;
+
+static void ft_check_lines(size_t begin, size_t end, size_t tid, void *opaque)
+{
+    FtBatch *batch = opaque;
+    OcArena *a = batch->scratch[tid];
+    if (!a) batch->scratch[tid] = a = oc_arena_new(65536);
+    if (!a) { batch->lines[begin].error = OC_ERR_OOM; return; }
+    for (size_t i = begin; i < end; i++) {
+        oc_arena_reset(a);
+        FtLine *line = &batch->lines[i];
+        line->outcome = ft_validate(line, a, batch->out);
+    }
+}
+
+static OcError ft_batch(FtBatch *b, size_t n, OcFtAudit *r)
+{
+    /* A single writer preserves input order. Audit has no side effects. */
+    if (b->out) ft_check_lines(0, n, 0, b);
+    else oc_parallel_for(n, ft_check_lines, b);
+    for (size_t i = 0; i < n; i++) {
+        const FtLine *line = &b->lines[i];
+        if (line->error) return line->error;
+        r->rows++;
+        if (!r->counts[line->outcome]++) r->first_line[line->outcome] = r->rows;
+        r->redaction_markers += line->redacted;
+        r->possible_credentials += line->sensitive;
+    }
+    return b->out && ferror(b->out) ? OC_ERR_IO : OC_OK;
+}
+
+/* Keep slices into one reusable buffer. An oversized line is counted once,
+ * then drained without allocating in proportion to its size. */
+static OcError ft_scan(FILE *in, FILE *out, OcFtAudit *r)
+{
+    *r = (OcFtAudit){0};
+    FtBatch *b = calloc(1, sizeof(*b));
+    const size_t cap = FT_LINE_MAX + 1;
+    char *buf = malloc(cap);
+    if (!b || !buf) { free(b); free(buf); return OC_ERR_OOM; }
+    b->out = out;
+    OcError e = OC_OK;
+    bool drain = false;
+    size_t used = 0;
+    while (e == OC_OK && !feof(in)) {
+        size_t got = fread(buf + used, 1, cap - used, in);
+        if (ferror(in)) { e = OC_ERR_IO; break; }
+        r->bytes += got;
+        used += got;
+        size_t pos = 0, n = 0;
+        while (pos < used) {
+            char *nl = memchr(buf + pos, '\n', used - pos);
+            if (drain) {
+                pos = nl ? (size_t)(nl - buf) + 1 : used;
+                drain = !nl;
+                continue;
+            }
+            if (!nl && !feof(in) && used - pos < cap) break;
+            size_t len = nl ? (size_t)(nl - buf) - pos : used - pos;
+            b->lines[n++] = (FtLine){.data = buf + pos, .len = len};
+            pos += len + (nl != NULL);
+            drain = !nl && !feof(in);
+            if (n == sizeof(b->lines) / sizeof(*b->lines)) {
+                e = ft_batch(b, n, r);
+                n = 0;
+                if (e != OC_OK) break;
+            }
+        }
+        if (n) e = ft_batch(b, n, r);
+        used -= pos;
+        if (used) memmove(buf, buf + pos, used);
+    }
+    for (size_t i = 0; i < OC_PARALLEL_MAX_THREADS; i++) oc_arena_free(b->scratch[i]);
+    free(b);
+    free(buf);
+    return e;
+}
+
+OcError oc_finetune_audit_dataset(const char *path, OcFtAudit *report)
+{
+    if (!path || !report) return OC_ERR_INVALID_ARG;
+    FILE *in = fopen(path, "rb");
+    if (!in) return OC_ERR_IO;
+    OcError e = ft_scan(in, NULL, report);
+    if (fclose(in) != 0 && e == OC_OK) e = OC_ERR_IO;
+    return e;
+}
 OcError oc_finetune_mold_dataset(const char *input_path, const char *output_path,
                                  uint32_t *kept, uint32_t *dropped)
 {
@@ -773,39 +733,19 @@ OcError oc_finetune_mold_dataset(const char *input_path, const char *output_path
         return OC_ERR_IO;
     }
 
-    OcError err = OC_OK;
-    uint32_t k = 0, d = 0, big = 0;
-    char *line = NULL;
-    size_t cap = 0;
-    while (getline(&line, &cap, in) != -1) {
-        FtRow row;
-        memset(&row, 0, sizeof(row));
-        const int parsed = ft_parse_row(line, &row);
-        int res;
-        if (ft_row_oversize(&row)) res = -2;
-        else if (!parsed) res = 0;
-        else res = ft_emit_row(out, &row);
-        ft_row_free(&row);
-        if (res == 1) k++;
-        else if (res == -2) { big++; d++; }
-        else if (res == -1) { err = OC_ERR_OOM; break; }
-        else d++;
-    }
-    free(line);
-    if (err == OC_OK && ferror(in)) err = OC_ERR_IO;
-    fclose(in);
-    if (fflush(out) != 0 || ferror(out)) {
-        if (err == OC_OK) err = OC_ERR_IO;
-    }
+    OcFtAudit report;
+    OcError err = ft_scan(in, out, &report);
+    if (fclose(in) != 0 && err == OC_OK) err = OC_ERR_IO;
     if (fclose(out) != 0 && err == OC_OK) err = OC_ERR_IO;
+    uint64_t k = report.counts[OC_FT_ACCEPTED], d = report.rows - k;
+    if (err == OC_OK && (k > UINT32_MAX || d > UINT32_MAX)) err = OC_ERR_FORMAT;
+    if (err == OC_OK) {
+        if (kept) *kept = (uint32_t)k;
+        if (dropped) *dropped = (uint32_t)d;
+        if (!k) err = OC_ERR_FORMAT;
+    }
     if (err == OC_OK && rename(tmp, output_path) != 0) err = OC_ERR_IO;
     if (err != OC_OK) unlink(tmp);
     free(tmp);
-    if (err != OC_OK) return err;
-    if (big > 0)
-        oc_log(OC_LOG_WARN, "distill: dropped %u row(s) with a field over %zu bytes",
-               big, FT_FIELD_MAX);
-    if (kept) *kept = k;
-    if (dropped) *dropped = d;
-    return OC_OK;
+    return err;
 }

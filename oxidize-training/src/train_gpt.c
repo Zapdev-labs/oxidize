@@ -1,7 +1,10 @@
 /* From-scratch GPT-2 trainer. C + OpenBLAS SGEMM. Tied embeddings. */
+#define _POSIX_C_SOURCE 200809L
 #include <alloca.h>
 #include <cblas.h>
 #include <errno.h>
+#include <inttypes.h>
+#include <limits.h>
 #include <math.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -10,6 +13,7 @@
 #include <sys/stat.h>
 #include <sys/types.h>
 #include <time.h>
+#include <unistd.h>
 
 #ifdef _OPENMP
 #include <omp.h>
@@ -50,7 +54,7 @@ static double wall_now(void) {
     return (double)ts.tv_sec + (double)ts.tv_nsec * 1e-9;
 }
 
-static void die(const char *m) {
+static _Noreturn void die(const char *m) {
     fprintf(stderr, "%s\n", m);
     exit(1);
 }
@@ -163,6 +167,21 @@ static void gpt_init(GPT *g, Shape s, unsigned seed) {
     rng_state = seed ? seed : 1u;
     float scale = 0.02f;
     for (size_t i = 0; i < g->nparams; i++) g->params[i] = scale * rngn();
+    /* LayerNorm starts as an identity affine transform. */
+    for (int c = 0; c < s.n_embd; c++) {
+        g->params[g->lnfw + c] = 1.0f;
+        g->params[g->lnfb + c] = 0.0f;
+    }
+    for (int l = 0; l < s.n_layer; l++) {
+        for (int c = 0; c < s.n_embd; c++) {
+            g->params[g->ln1w[l] + c] = g->params[g->ln2w[l] + c] = 1.0f;
+            g->params[g->ln1b[l] + c] = g->params[g->ln2b[l] + c] = 0.0f;
+        }
+        memset(g->params + g->qkvb[l], 0, 3 * s.n_embd * sizeof(float));
+        memset(g->params + g->attpb[l], 0, s.n_embd * sizeof(float));
+        memset(g->params + g->fcb[l], 0, 4 * s.n_embd * sizeof(float));
+        memset(g->params + g->fcpb[l], 0, s.n_embd * sizeof(float));
+    }
 }
 
 static float *P(GPT *g, size_t off) { return g->params + off; }
@@ -190,7 +209,7 @@ static void matmul_backward(const float *inp, const float *weight, const float *
                     dweight, K);
     }
     if (dinp) {
-        cblas_sgemm(CblasRowMajor, CblasNoTrans, CblasNoTrans, M, K, N, 1.0f, dout, N, weight, K, 1.0f,
+        cblas_sgemm(CblasRowMajor, CblasNoTrans, CblasNoTrans, M, K, N, 1.0f, dout, N, weight, K, 0.0f,
                     dinp, K);
     }
     if (dbias) {
@@ -265,6 +284,9 @@ static void gelu_forward(float *out, const float *inp, int N) {
 
 static void gelu_backward(float *dinp, const float *inp, const float *dout, int N) {
     const float s = 0.7978845608f;
+#ifdef _OPENMP
+#pragma omp parallel for if (N >= 32768)
+#endif
     for (int i = 0; i < N; i++) {
         float x = inp[i];
         float x3 = x * x * x;
@@ -272,7 +294,7 @@ static void gelu_backward(float *dinp, const float *inp, const float *dout, int 
         float t = tanhf(u);
         float dt = 1.0f - t * t;
         float du = s * (1.0f + 3.0f * 0.044715f * x * x);
-        dinp[i] += dout[i] * (0.5f * (1.0f + t) + 0.5f * x * dt * du);
+        dinp[i] = dout[i] * (0.5f * (1.0f + t) + 0.5f * x * dt * du);
     }
 }
 
@@ -313,7 +335,7 @@ static void encoder_backward(float *dwte, float *dwpe, const float *dout, const 
     }
 }
 
-static void attention_forward(float *out, float *preatt, float *att, const float *inp, int B, int T, int C,
+static void attention_forward(float *out, float *att, const float *inp, int B, int T, int C,
                               int NH) {
     int HS = C / NH;
     float scale = 1.0f / sqrtf((float)HS);
@@ -324,28 +346,22 @@ static void attention_forward(float *out, float *preatt, float *att, const float
         for (int h = 0; h < NH; h++) {
             for (int t = 0; t < T; t++) {
                 const float *q = inp + ((size_t)b * T + t) * 3 * C + h * HS;
-                float *patt = preatt + ((size_t)((b * NH + h) * T + t) * T);
-                float maxv = -1e9f;
-                for (int t2 = 0; t2 < T; t2++) {
-                    if (t2 > t) {
-                        patt[t2] = -1e10f;
-                        continue;
-                    }
+                float *at = att + ((size_t)((b * NH + h) * T + t) * T);
+                float maxv = -INFINITY;
+                for (int t2 = 0; t2 <= t; t2++) {
                     const float *k = inp + ((size_t)b * T + t2) * 3 * C + C + h * HS;
                     float s = 0.0f;
                     for (int i = 0; i < HS; i++) s += q[i] * k[i];
                     s *= scale;
-                    patt[t2] = s;
+                    at[t2] = s;
                     if (s > maxv) maxv = s;
                 }
-                float *at = att + ((size_t)((b * NH + h) * T + t) * T);
                 float sum = 0.0f;
                 for (int t2 = 0; t2 <= t; t2++) {
-                    float e = expf(patt[t2] - maxv);
+                    float e = expf(at[t2] - maxv);
                     at[t2] = e;
                     sum += e;
                 }
-                for (int t2 = t + 1; t2 < T; t2++) at[t2] = 0.0f;
                 float inv = 1.0f / (sum + 1e-20f);
                 for (int t2 = 0; t2 <= t; t2++) at[t2] *= inv;
                 float *o = out + ((size_t)b * T + t) * C + h * HS;
@@ -365,6 +381,9 @@ static void attention_backward(float *dinp, const float *dout, const float *inp,
     int HS = C / NH;
     float scale = 1.0f / sqrtf((float)HS);
     memset(dinp, 0, (size_t)B * T * 3 * C * sizeof(float));
+#ifdef _OPENMP
+#pragma omp parallel for collapse(2) if (T >= 32)
+#endif
     for (int b = 0; b < B; b++) {
         for (int h = 0; h < NH; h++) {
             for (int t = 0; t < T; t++) {
@@ -405,41 +424,50 @@ static void attention_backward(float *dinp, const float *dout, const float *inp,
     }
 }
 
-static float softmax_ce_backward(float *dlogits, const float *logits, const int *targets, int B, int T,
-                                 int V) {
-    float loss = 0.0f;
-    int n = 0;
-    for (int i = 0; i < B * T; i++) {
-        const float *lg = logits + (size_t)i * (size_t)V;
-        float *dg = dlogits + (size_t)i * (size_t)V;
+/* Only the final batch of an epoch can have a padded suffix. Those positions
+ * get zero gradient and do not enter the loss denominator. Validation needs
+ * only log-sum-exp, so it never writes a [batch * seq, vocab] gradient. */
+static float token_loss(float *grad, const float *logits, const int *targets, int rows, int vocab) {
+    int count = rows;
+    while (count && targets[count - 1] == -1) count--;
+    if (!count) die("empty batch");
+    if (grad && count < rows)
+        memset(grad + (size_t)count * vocab, 0, (size_t)(rows - count) * vocab * sizeof(float));
+    const float scale = 1.0f / count;
+    double loss = 0.0;
+#ifdef _OPENMP
+#pragma omp parallel for reduction(+:loss) if ((size_t)count * vocab >= 65536)
+#endif
+    for (int i = 0; i < count; i++) {
+        const float *lg = logits + (size_t)i * vocab;
+        float *dg = grad ? grad + (size_t)i * vocab : NULL;
+        int y = targets[i];
+        if (y < 0 || y >= vocab) die("invalid target id");
         float m = lg[0];
-        for (int v = 1; v < V; v++)
+        for (int v = 1; v < vocab; v++)
             if (lg[v] > m) m = lg[v];
         float sum = 0.0f;
-        for (int v = 0; v < V; v++) {
+        for (int v = 0; v < vocab; v++) {
             float e = expf(lg[v] - m);
-            dg[v] = e;
+            if (dg) dg[v] = e;
             sum += e;
         }
-        float inv = 1.0f / (sum + 1e-20f);
-        int y = targets[i];
-        if (y < 0 || y >= V) y = 0;
-        for (int v = 0; v < V; v++) dg[v] *= inv;
-        loss += -logf(dg[y] + 1e-20f);
-        dg[y] -= 1.0f;
-        n++;
+        loss += (m - lg[y]) + logf(sum);
+        if (dg) {
+            float inv = scale / sum;
+            for (int v = 0; v < vocab; v++) dg[v] *= inv;
+            dg[y] -= scale;
+        }
     }
-    float scale = 1.0f / (float)n;
-    for (int i = 0; i < B * T * V; i++) dlogits[i] *= scale;
-    return loss * scale;
+    if (!isfinite(loss)) die("non-finite cross entropy");
+    return (float)(loss / count);
 }
-
 typedef struct {
     float *emb;
     float *ln1, *ln1_mean, *ln1_rstd;
     float *qkv;
     float *atty;
-    float *preatt, *att;
+    float *att;
     float *attproj;
     float *residual2;
     float *ln2, *ln2_mean, *ln2_rstd;
@@ -453,11 +481,10 @@ typedef struct {
     LayerAct *L;
     float *lnf, *lnf_mean, *lnf_rstd;
     float *logits;
-    float *dencoded;
     float *dlnf;
     float *dcur;
     float *dlogits;
-    LayerAct *dL;
+    LayerAct scratch;
 } Acts;
 
 static Acts acts_alloc(Shape s) {
@@ -466,7 +493,6 @@ static Acts acts_alloc(Shape s) {
     int B = s.batch, T = s.seq, C = s.n_embd, V = s.vocab, NH = s.n_head, L = s.n_layer;
     int BT = B * T;
     a.encoded = falloc((size_t)BT * C);
-    a.dencoded = falloc((size_t)BT * C);
     a.dlnf = falloc((size_t)BT * C);
     a.dcur = falloc((size_t)BT * C);
     a.lnf = falloc((size_t)BT * C);
@@ -475,16 +501,13 @@ static Acts acts_alloc(Shape s) {
     a.logits = falloc((size_t)BT * V);
     a.dlogits = falloc((size_t)BT * V);
     a.L = (LayerAct *)xmalloc((size_t)L * sizeof(LayerAct));
-    a.dL = (LayerAct *)xmalloc((size_t)L * sizeof(LayerAct));
     for (int l = 0; l < L; l++) {
         LayerAct *x = &a.L[l];
-        LayerAct *d = &a.dL[l];
         x->ln1 = falloc((size_t)BT * C);
         x->ln1_mean = falloc((size_t)BT);
         x->ln1_rstd = falloc((size_t)BT);
         x->qkv = falloc((size_t)BT * 3 * C);
         x->atty = falloc((size_t)BT * C);
-        x->preatt = falloc((size_t)B * NH * T * T);
         x->att = falloc((size_t)B * NH * T * T);
         x->attproj = falloc((size_t)BT * C);
         x->residual2 = falloc((size_t)BT * C);
@@ -495,17 +518,13 @@ static Acts acts_alloc(Shape s) {
         x->fcg = falloc((size_t)BT * 4 * C);
         x->fcproj = falloc((size_t)BT * C);
         x->residual3 = falloc((size_t)BT * C);
-        d->ln1 = falloc((size_t)BT * C);
-        d->qkv = falloc((size_t)BT * 3 * C);
-        d->atty = falloc((size_t)BT * C);
-        d->attproj = falloc((size_t)BT * C);
-        d->residual2 = falloc((size_t)BT * C);
-        d->ln2 = falloc((size_t)BT * C);
-        d->fc = falloc((size_t)BT * 4 * C);
-        d->fcg = falloc((size_t)BT * 4 * C);
-        d->fcproj = falloc((size_t)BT * C);
-        d->residual3 = falloc((size_t)BT * C);
     }
+    a.scratch.ln1 = falloc((size_t)BT * C);
+    a.scratch.qkv = falloc((size_t)BT * 3 * C);
+    a.scratch.atty = falloc((size_t)BT * C);
+    a.scratch.ln2 = falloc((size_t)BT * C);
+    a.scratch.fc = falloc((size_t)BT * 4 * C);
+    a.scratch.fcg = falloc((size_t)BT * 4 * C);
     return a;
 }
 
@@ -519,7 +538,7 @@ static float gpt_forward_backward(GPT *g, Acts *a, const int *inputs, const int 
         LayerAct *la = &a->L[l];
         layernorm_forward(la->ln1, la->ln1_mean, la->ln1_rstd, x, P(g, g->ln1w[l]), P(g, g->ln1b[l]), BT, C);
         matmul_forward(la->qkv, la->ln1, P(g, g->qkvw[l]), P(g, g->qkvb[l]), BT, C, 3 * C);
-        attention_forward(la->atty, la->preatt, la->att, la->qkv, B, T, C, NH);
+        attention_forward(la->atty, la->att, la->qkv, B, T, C, NH);
         matmul_forward(la->attproj, la->atty, P(g, g->attpw[l]), P(g, g->attpb[l]), BT, C, C);
         residual(la->residual2, x, la->attproj, BT * C);
         layernorm_forward(la->ln2, la->ln2_mean, la->ln2_rstd, la->residual2, P(g, g->ln2w[l]),
@@ -532,69 +551,53 @@ static float gpt_forward_backward(GPT *g, Acts *a, const int *inputs, const int 
     }
     layernorm_forward(a->lnf, a->lnf_mean, a->lnf_rstd, x, P(g, g->lnfw), P(g, g->lnfb), BT, C);
     matmul_forward(a->logits, a->lnf, P(g, g->wte), NULL, BT, C, V);
-    float loss = softmax_ce_backward(a->dlogits, a->logits, targets, B, T, V);
+    float loss = token_loss(do_bwd ? a->dlogits : NULL, a->logits, targets, BT, V);
     if (!do_bwd) return loss;
 
     memset(g->grads, 0, g->nparams * sizeof(float));
-    memset(a->dencoded, 0, (size_t)BT * C * sizeof(float));
-    float *dlnf = a->dlnf;
-    memset(dlnf, 0, (size_t)BT * C * sizeof(float));
-    matmul_backward(a->lnf, P(g, g->wte), a->dlogits, dlnf, G(g, g->wte), NULL, BT, C, V);
+    matmul_backward(a->lnf, P(g, g->wte), a->dlogits, a->dlnf, G(g, g->wte), NULL, BT, C, V);
+    /* A residual block passes its incoming gradient straight through the
+     * skip path. Add each branch's contribution to that same buffer after
+     * its last read. No per-layer gradient cache or residual copies. */
     float *dcur = a->dcur;
     memset(dcur, 0, (size_t)BT * C * sizeof(float));
-    layernorm_backward(dcur, G(g, g->lnfw), G(g, g->lnfb), dlnf, x, P(g, g->lnfw), a->lnf_mean, a->lnf_rstd,
-                       BT, C);
+    layernorm_backward(dcur, G(g, g->lnfw), G(g, g->lnfb), a->dlnf, x, P(g, g->lnfw),
+                       a->lnf_mean, a->lnf_rstd, BT, C);
+    LayerAct *da = &a->scratch;
     for (int l = L - 1; l >= 0; l--) {
         LayerAct *la = &a->L[l];
-        LayerAct *da = &a->dL[l];
-        memset(da->fcproj, 0, (size_t)BT * C * sizeof(float));
-        memset(da->residual2, 0, (size_t)BT * C * sizeof(float));
-        memset(da->fcg, 0, (size_t)BT * 4 * C * sizeof(float));
-        memset(da->fc, 0, (size_t)BT * 4 * C * sizeof(float));
-        memset(da->ln2, 0, (size_t)BT * C * sizeof(float));
-        memset(da->attproj, 0, (size_t)BT * C * sizeof(float));
-        memset(da->atty, 0, (size_t)BT * C * sizeof(float));
-        memset(da->qkv, 0, (size_t)BT * 3 * C * sizeof(float));
-        memset(da->ln1, 0, (size_t)BT * C * sizeof(float));
-        for (int i = 0; i < BT * C; i++) {
-            da->fcproj[i] = dcur[i];
-            da->residual2[i] = dcur[i];
-        }
-        matmul_backward(la->fcg, P(g, g->fcpw[l]), da->fcproj, da->fcg, G(g, g->fcpw[l]), G(g, g->fcpb[l]), BT,
-                        4 * C, C);
+        matmul_backward(la->fcg, P(g, g->fcpw[l]), dcur, da->fcg, G(g, g->fcpw[l]), G(g, g->fcpb[l]),
+                        BT, 4 * C, C);
         gelu_backward(da->fc, la->fc, da->fcg, BT * 4 * C);
-        matmul_backward(la->ln2, P(g, g->fcw[l]), da->fc, da->ln2, G(g, g->fcw[l]), G(g, g->fcb[l]), BT, C,
-                        4 * C);
-        layernorm_backward(da->residual2, G(g, g->ln2w[l]), G(g, g->ln2b[l]), da->ln2, la->residual2,
+        matmul_backward(la->ln2, P(g, g->fcw[l]), da->fc, da->ln2, G(g, g->fcw[l]), G(g, g->fcb[l]),
+                        BT, C, 4 * C);
+        layernorm_backward(dcur, G(g, g->ln2w[l]), G(g, g->ln2b[l]), da->ln2, la->residual2,
                            P(g, g->ln2w[l]), la->ln2_mean, la->ln2_rstd, BT, C);
-        for (int i = 0; i < BT * C; i++) da->attproj[i] = da->residual2[i];
-        const float *xin = (l == 0) ? a->encoded : a->L[l - 1].residual3;
-        float *dxin = (l == 0) ? a->dencoded : dcur;
-        if (l == 0)
-            memset(a->dencoded, 0, (size_t)BT * C * sizeof(float));
-        else
-            memset(dcur, 0, (size_t)BT * C * sizeof(float));
-        for (int i = 0; i < BT * C; i++) dxin[i] += da->residual2[i];
-        matmul_backward(la->atty, P(g, g->attpw[l]), da->attproj, da->atty, G(g, g->attpw[l]),
+        matmul_backward(la->atty, P(g, g->attpw[l]), dcur, da->atty, G(g, g->attpw[l]),
                         G(g, g->attpb[l]), BT, C, C);
         attention_backward(da->qkv, da->atty, la->qkv, la->att, B, T, C, NH);
-        matmul_backward(la->ln1, P(g, g->qkvw[l]), da->qkv, da->ln1, G(g, g->qkvw[l]), G(g, g->qkvb[l]), BT, C,
-                        3 * C);
-        layernorm_backward(dxin, G(g, g->ln1w[l]), G(g, g->ln1b[l]), da->ln1, xin, P(g, g->ln1w[l]),
+        matmul_backward(la->ln1, P(g, g->qkvw[l]), da->qkv, da->ln1, G(g, g->qkvw[l]), G(g, g->qkvb[l]),
+                        BT, C, 3 * C);
+        const float *xin = (l == 0) ? a->encoded : a->L[l - 1].residual3;
+        layernorm_backward(dcur, G(g, g->ln1w[l]), G(g, g->ln1b[l]), da->ln1, xin, P(g, g->ln1w[l]),
                            la->ln1_mean, la->ln1_rstd, BT, C);
-        if (l == 0) encoder_backward(G(g, g->wte), G(g, g->wpe), a->dencoded, inputs, B, T, C);
     }
+    encoder_backward(G(g, g->wte), G(g, g->wpe), dcur, inputs, B, T, C);
     return loss;
 }
 
 static void adamw(GPT *g, float lr, float wd, int t) {
     const float b1 = 0.9f, b2 = 0.95f, eps = 1e-8f, clip = 1.0f;
-    float n2 = 0.0f;
-    for (size_t i = 0; i < g->nparams; i++) n2 += g->grads[i] * g->grads[i];
-    float nrm = sqrtf(n2);
+    double n2 = 0.0;
+    for (size_t i = 0; i < g->nparams; i++) n2 += (double)g->grads[i] * g->grads[i];
+    if (!isfinite(n2)) die("non-finite gradients");
+    double nrm = sqrt(n2);
     float scale = nrm > clip ? clip / (nrm + 1e-20f) : 1.0f;
     float bc1 = 1.0f - powf(b1, (float)t);
     float bc2 = 1.0f - powf(b2, (float)t);
+#ifdef _OPENMP
+#pragma omp parallel for if (g->nparams >= 65536)
+#endif
     for (size_t i = 0; i < g->nparams; i++) {
         float gti = g->grads[i] * scale;
         g->m[i] = b1 * g->m[i] + (1.0f - b1) * gti;
@@ -613,7 +616,7 @@ static uint16_t *load_tokens(const char *path, uint32_t *n) {
      * header cannot ask for gigabytes. */
     if (fseek(f, 0, SEEK_END) != 0) die("tokens seek");
     long sz = ftell(f);
-    if (sz < 4 || (uint64_t)(sz - 4) < (uint64_t)*n * 2) die("tokens truncated");
+    if (sz < 4 || (uint64_t)(sz - 4) != (uint64_t)*n * 2) die("tokens size mismatch");
     if (fseek(f, 4, SEEK_SET) != 0) die("tokens seek");
     uint16_t *t = (uint16_t *)xmalloc((size_t)*n * 2);
     if (fread(t, 2, *n, f) != *n) die("tokens body");
@@ -720,44 +723,112 @@ static int has(int argc, char **argv, const char *k) {
     return 0;
 }
 
-enum { CKPT_VERSION = 1, CKPT_MAX_DIM = 1 << 20 };
+/* OXTR v2 keeps v1's header and parameters, followed by Adam moments and
+ * fixed-width training state. No pointers, struct padding or transient grads. */
+enum { CKPT_VERSION = 2, CKPT_MAX_DIM = 1 << 20, CKPT_HEADER = 40, CKPT_STATE = 32 };
+typedef struct {
+    uint64_t step, cursor, data_hash;
+    float lr, wd;
+} TrainState;
 
-static void save_ckpt(const char *path, GPT *g) {
-    mkdir_parents(path);
-    FILE *f = fopen(path, "wb");
-    if (!f) die("ckpt write");
-    char mag[4] = {'O', 'X', 'T', 'R'};
-    if (fwrite(mag, 1, 4, f) != 4) die("ckpt magic");
-    uint32_t v = CKPT_VERSION;
-    if (fwrite(&v, 4, 1, f) != 1) die("ckpt version");
-    int32_t sh[6] = {g->s.n_layer, g->s.n_head, g->s.n_embd, g->s.vocab, g->s.seq, g->s.batch};
-    if (fwrite(sh, 4, 6, f) != 6) die("ckpt shape");
-    uint64_t np = g->nparams;
-    if (fwrite(&np, 8, 1, f) != 1) die("ckpt nparams");
-    if (fwrite(g->params, 4, g->nparams, f) != g->nparams) die("ckpt body");
-    if (fclose(f) != 0) die("ckpt close");
+static uint64_t validate_train_shape(Shape s) {
+    if (s.n_layer < 1 || s.n_layer > CKPT_MAX_DIM || s.n_head < 1 ||
+        s.n_embd < 1 || s.n_embd > CKPT_MAX_DIM || s.n_embd % s.n_head ||
+        s.vocab < FIRST_MERGE || s.vocab > 65536 || s.seq < 1 || s.seq > 1024 ||
+        s.batch < 1 || s.batch > CKPT_MAX_DIM)
+        die("bad model shape");
+    /* The existing kernels use int indices and a 1024-element attention scratch. */
+    uint64_t bt = (uint64_t)s.batch * s.seq;
+    uint64_t c = s.n_embd, l = s.n_layer;
+    uint64_t np = c * (s.vocab + s.seq + 2 + l * (12 * c + 13));
+    if (bt * 4 * c > INT_MAX || bt * s.vocab > INT_MAX || bt * s.n_head > INT_MAX ||
+        bt * s.n_head * s.seq > SIZE_MAX / sizeof(float) || np > SIZE_MAX / sizeof(float) ||
+        np > (UINT64_MAX - CKPT_HEADER - CKPT_STATE) / 12)
+        die("model shape exceeds kernel limits");
+    return np;
 }
 
-static void load_ckpt(const char *path, GPT *g) {
+static void check_checkpoint_values(const GPT *g, const TrainState *state) {
+    if (state && (state->step > INT_MAX || !isfinite(state->lr) || state->lr <= 0 ||
+                  !isfinite(state->wd) || state->wd < 0))
+        die("invalid optimizer state");
+    for (size_t i = 0; i < g->nparams; i++)
+        if (!isfinite(g->params[i]) || (state && (!isfinite(g->m[i]) || !isfinite(g->v[i]) || g->v[i] < 0)))
+            die("invalid checkpoint values");
+}
+
+static void save_train_ckpt(const char *path, GPT *g, const TrainState *state) {
+    check_checkpoint_values(g, state);
+    mkdir_parents(path);
+    char tmp[1040];
+    if (snprintf(tmp, sizeof tmp, "%s.tmp.XXXXXX", path) >= (int)sizeof tmp) die("path too long");
+    int fd = mkstemp(tmp);
+    if (fd < 0) die("ckpt create");
+    FILE *f = fdopen(fd, "wb");
+    if (!f) {
+        close(fd);
+        unlink(tmp);
+        die("ckpt open");
+    }
+    uint32_t v = CKPT_VERSION;
+    int32_t sh[6] = {g->s.n_layer, g->s.n_head, g->s.n_embd, g->s.vocab, g->s.seq, g->s.batch};
+    uint64_t np = g->nparams;
+    uint64_t counters[] = {state->step, state->cursor, state->data_hash};
+    float opts[] = {state->lr, state->wd};
+    int ok = fwrite("OXTR", 1, 4, f) == 4 && fwrite(&v, 4, 1, f) == 1 &&
+             fwrite(sh, 4, 6, f) == 6 && fwrite(&np, 8, 1, f) == 1 &&
+             fwrite(g->params, 4, np, f) == np && fwrite(g->m, 4, np, f) == np &&
+             fwrite(g->v, 4, np, f) == np && fwrite(counters, 8, 3, f) == 3 &&
+             fwrite(opts, 4, 2, f) == 2 && fflush(f) == 0 && fsync(fd) == 0;
+    if (fclose(f) != 0 || !ok || rename(tmp, path) != 0) {
+        unlink(tmp);
+        die("ckpt write failed");
+    }
+}
+
+/* A NULL state requests inference only: skip allocating and reading moments. */
+static void load_train_ckpt(const char *path, GPT *g, TrainState *state) {
     FILE *f = fopen(path, "rb");
     if (!f) die("ckpt open");
     char mag[4];
     if (fread(mag, 1, 4, f) != 4 || memcmp(mag, "OXTR", 4) != 0) die("bad magic");
     uint32_t v = 0;
     if (fread(&v, 4, 1, f) != 1) die("ckpt version");
-    if (v != CKPT_VERSION) die("unsupported ckpt version");
+    if (v != 1 && v != CKPT_VERSION) die("unsupported ckpt version");
+    if (state && v == 1) die("v1 checkpoint lacks optimizer state");
     int32_t sh[6];
     if (fread(sh, 4, 6, f) != 6) die("ckpt shape");
-    for (int i = 0; i < 6; i++)
-        if (sh[i] < 1 || sh[i] > CKPT_MAX_DIM) die("bad ckpt shape");
-    if (sh[2] % sh[1]) die("bad ckpt shape");
     Shape s = {sh[0], sh[1], sh[2], sh[3], sh[4], sh[5]};
-    gpt_init(g, s, 1);
+    uint64_t expected = validate_train_shape(s);
     uint64_t np = 0;
     if (fread(&np, 8, 1, f) != 1) die("ckpt nparams");
-    if (np != g->nparams) die("ckpt param mismatch");
-    if (fread(g->params, 4, g->nparams, f) != g->nparams) die("ckpt body");
+    struct stat st;
+    if (np != expected || fstat(fileno(f), &st) || st.st_size < 0 ||
+        (uint64_t)st.st_size != CKPT_HEADER + (v == 1 ? np * 4 : np * 12 + CKPT_STATE))
+        die("ckpt size or parameter mismatch");
+    memset(g, 0, sizeof(*g));
+    g->s = s;
+    g->nparams = gpt_layout(g);
+    if (g->nparams != np) die("ckpt layout mismatch");
+    g->params = falloc(np);
+    if (fread(g->params, 4, np, f) != np) die("ckpt body");
+    if (state) {
+        uint64_t counters[3];
+        float opts[2];
+        g->grads = falloc(np);
+        g->m = falloc(np);
+        g->v = falloc(np);
+        if (fread(g->m, 4, np, f) != np || fread(g->v, 4, np, f) != np ||
+            fread(counters, 8, 3, f) != 3 || fread(opts, 4, 2, f) != 2)
+            die("invalid optimizer state");
+        *state = (TrainState){counters[0], counters[1], counters[2], opts[0], opts[1]};
+    }
+    check_checkpoint_values(g, state);
     fclose(f);
+}
+
+static void load_ckpt(const char *path, GPT *g) {
+    load_train_ckpt(path, g, NULL);
 }
 
 static int sample_token(const float *logits, int V, float temp) {
@@ -1575,73 +1646,226 @@ static void cmd_picks(int argc, char **argv) {
     (void)vocab_sz;
 }
 
+static int train_int(int argc, char **argv, const char *flag, int def) {
+    const char *s = args(argc, argv, flag, NULL);
+    if (!s && !has(argc, argv, flag)) return def;
+    if (!s) die("missing integer argument");
+    char *end;
+    errno = 0;
+    long v = strtol(s, &end, 10);
+    if (errno || end == s || *end || v < 1 || v > INT_MAX) die("invalid positive integer argument");
+    return (int)v;
+}
+
+static float train_float(int argc, char **argv, const char *flag, float def) {
+    const char *s = args(argc, argv, flag, NULL);
+    if (!s && !has(argc, argv, flag)) return def;
+    if (!s) die("missing float argument");
+    char *end;
+    errno = 0;
+    float v = strtof(s, &end);
+    if (errno || end == s || *end || !isfinite(v) || v < 0) die("invalid optimizer argument");
+    return v;
+}
+
+/* Fingerprint token order for accidental resume mismatches. */
+static uint64_t corpus_hash(const uint16_t *ids, uint32_t n) {
+    uint64_t h = UINT64_C(14695981039346656037);
+    for (uint32_t i = 0; i < n; i++) h = (h ^ ids[i]) * UINT64_C(1099511628211);
+    return h;
+}
+
+/* The cursor advances by real next-token pairs, including the last short
+ * batch. Never wrap the start of the next epoch into a partial sequence. */
+static int next_batch(const uint16_t *ids, uint32_t n, uint64_t cursor,
+                      int *inp, int *tgt, int capacity) {
+    uint64_t left = n - 1 - cursor;
+    int count = left < (uint64_t)capacity ? (int)left : capacity;
+    for (int i = 0; i < count; i++) {
+        inp[i] = ids[cursor + i];
+        tgt[i] = ids[cursor + i + 1];
+    }
+    for (int i = count; i < capacity; i++) {
+        inp[i] = 0;
+        tgt[i] = -1;
+    }
+    return count;
+}
+
+static double evaluate(GPT *g, Acts *acts, const uint16_t *ids, uint32_t n,
+                       int *inp, int *tgt, uint64_t step) {
+    double total = 0;
+    uint64_t cursor = 0;
+    while (cursor < n - 1) {
+        int count = next_batch(ids, n, cursor, inp, tgt, g->s.batch * g->s.seq);
+        total += (double)gpt_forward_backward(g, acts, inp, tgt, 0) * count;
+        cursor += count;
+    }
+    fprintf(stderr, "eval step=%" PRIu64 " targets=%" PRIu64 " loss=%.6f\n", step, cursor, total / cursor);
+    return total / cursor;
+}
+
+static int same_file(const char *a, const char *b) {
+    if (!a || !b) return 0;
+    if (!strcmp(a, b)) return 1;
+    struct stat x, y;
+    if (!stat(a, &x) && !stat(b, &y)) return x.st_dev == y.st_dev && x.st_ino == y.st_ino;
+    /* New files may still alias through ./, .., or a symlinked directory. */
+    const char *pa = strrchr(a, '/'), *pb = strrchr(b, '/');
+    if (strcmp(pa ? pa + 1 : a, pb ? pb + 1 : b)) return 0;
+    char *da = pa ? strndup(a, (size_t)(pa - a + 1)) : strdup(".");
+    char *db = pb ? strndup(b, (size_t)(pb - b + 1)) : strdup(".");
+    if (!da || !db) die("cannot compare checkpoint paths");
+    int same = !stat(da, &x) && !stat(db, &y) && x.st_dev == y.st_dev && x.st_ino == y.st_ino;
+    free(da);
+    free(db);
+    return same;
+}
+
+static void check_output(const char *path, const char *train, const char *eval, const char *init) {
+    if (!path || !*path) die("missing checkpoint path");
+    mkdir_parents(path);
+    struct stat st;
+    if (lstat(path, &st) == 0 && !S_ISREG(st.st_mode)) die("checkpoint destination is not a regular file");
+    if (same_file(path, train) || same_file(path, eval) || same_file(path, init))
+        die("checkpoint would overwrite input");
+}
+
 static void cmd_train(int argc, char **argv) {
     const char *tokpath = args(argc, argv, "--tokens", "data/tokens.bin");
     const char *out = args(argc, argv, "--out", "out/model.bin");
-    int steps = argi(argc, argv, "--steps", 2000);
-    int batch = argi(argc, argv, "--batch", 8);
-    int seq = argi(argc, argv, "--seq", 256);
-    int n_layer = argi(argc, argv, "--n-layer", 8);
-    int n_head = argi(argc, argv, "--n-head", 6);
-    int n_embd = argi(argc, argv, "--n-embd", 384);
-    float lr = (float)atof(args(argc, argv, "--lr", "3e-4"));
-    float wd = (float)atof(args(argc, argv, "--wd", "0.01"));
+    const char *evalpath = args(argc, argv, "--eval-tokens", NULL);
+    const char *best = args(argc, argv, "--best-out", NULL);
+    const char *resume = args(argc, argv, "--resume", NULL);
+    const char *init = args(argc, argv, "--init", NULL);
+    int epochs = train_int(argc, argv, "--epochs", 0);
+    int steps = train_int(argc, argv, "--steps", 2000);
+    int eval_every = train_int(argc, argv, "--eval-every", 200);
+    int save_every = train_int(argc, argv, "--save-every", 200);
     int overfit = has(argc, argv, "--overfit");
-    uint32_t ntok = 0;
-    uint16_t *toks = load_tokens(tokpath, &ntok);
-    if (ntok < 2) die("tokens file needs at least 2 tokens");
-    int vmax = 0;
-    for (uint32_t i = 0; i < ntok; i++)
-        if (toks[i] > vmax) vmax = toks[i];
-    int vocab = vmax + 1;
-    if (vocab < 258) vocab = 258;
-    Shape sh = {n_layer, n_head, n_embd, vocab, seq, batch};
-    if (n_embd % n_head) die("n_embd must be divisible by n_head");
+    if (epochs && (has(argc, argv, "--steps") || overfit)) die("choose --epochs or --steps/--overfit");
+    if (resume && init) die("choose --resume or --init");
+    if ((has(argc, argv, "--resume") && !resume) || (has(argc, argv, "--init") && !init) ||
+        (has(argc, argv, "--eval-tokens") && !evalpath)) die("missing training path");
+    if (has(argc, argv, "--eval-every") && !evalpath) die("--eval-every requires --eval-tokens");
+    if (has(argc, argv, "--best-out") && (!best || !evalpath)) die("--best-out requires validation data and a path");
+    check_output(out, tokpath, evalpath, init);
+    if (best) {
+        check_output(best, tokpath, evalpath, init);
+        if (same_file(best, resume) || same_file(best, out) || access(best, F_OK) == 0)
+            die("--best-out needs a fresh path separate from the resume checkpoint");
+    }
+    uint32_t n = 0, n_eval = 0;
+    uint16_t *ids = load_tokens(tokpath, &n);
+    if (n < 2) die("training requires at least two tokens");
+    int vocab = FIRST_MERGE;
+    for (uint32_t i = 0; i < n; i++)
+        if (ids[i] >= vocab) vocab = ids[i] + 1;
+    uint64_t hash = corpus_hash(ids, n);
+    uint16_t *eval = evalpath ? load_tokens(evalpath, &n_eval) : NULL;
+    if (eval && (n_eval < 2 || (n_eval == n && corpus_hash(eval, n_eval) == hash)))
+        die("validation needs at least two tokens and a different corpus");
+    if (overfit) hash = ~hash;
     GPT g;
-    gpt_init(&g, sh, 42);
+    TrainState st = {.data_hash = hash, .lr = 3e-4f, .wd = 0.01f};
+    if (resume || init) {
+        if (resume) {
+            load_train_ckpt(resume, &g, &st);
+            if (st.data_hash != hash) die("checkpoint training data or sampling mode changed");
+        } else {
+            load_ckpt(init, &g);
+            g.grads = falloc(g.nparams);
+            g.m = falloc(g.nparams);
+            g.v = falloc(g.nparams);
+        }
+        if (vocab > g.s.vocab) die("training tokens exceed checkpoint vocabulary");
+    }
+    /* A later wave may use tokens absent in wave one. Size the embedding
+     * table from the shared vocabulary when explicitly supplied. */
+    int width = train_int(argc, argv, "--vocab-size", resume || init ? g.s.vocab : vocab);
+    if (width < vocab || ((resume || init) && width != g.s.vocab)) die("vocabulary size mismatch");
+    Shape sh = {
+        train_int(argc, argv, "--n-layer", resume || init ? g.s.n_layer : 8),
+        train_int(argc, argv, "--n-head", resume || init ? g.s.n_head : 6),
+        train_int(argc, argv, "--n-embd", resume || init ? g.s.n_embd : 384),
+        width,
+        train_int(argc, argv, "--seq", resume || init ? g.s.seq : 256),
+        train_int(argc, argv, "--batch", resume || init ? g.s.batch : 8)
+    };
+    validate_train_shape(sh);
+    if (resume || init) {
+        if (sh.n_layer != g.s.n_layer || sh.n_head != g.s.n_head || sh.n_embd != g.s.n_embd ||
+            sh.seq != g.s.seq || sh.batch != g.s.batch) die("checkpoint shape mismatch");
+    } else {
+        gpt_init(&g, sh, 42);
+    }
+    float lr = train_float(argc, argv, "--lr", st.lr);
+    float wd = train_float(argc, argv, "--wd", st.wd);
+    if (!lr || (resume && (lr != st.lr || wd != st.wd))) die("invalid or changed optimizer settings");
+    st.lr = lr;
+    st.wd = wd;
+    for (uint32_t i = 0; i < n_eval; i++)
+        if (eval[i] >= sh.vocab) die("validation tokens exceed model vocabulary");
+
+    int capacity = sh.batch * sh.seq;
+    uint64_t per_epoch = ((uint64_t)n - 2) / capacity + 1;
+    uint64_t end = epochs ? per_epoch * epochs : (uint64_t)steps;
+    if (end > INT_MAX || end <= st.step) die("target step must exceed current step and fit in int");
+    if (st.cursor != (overfit ? 0 : st.step % per_epoch * capacity)) die("checkpoint cursor mismatch");
     Acts acts = acts_alloc(sh);
-    int *inp = (int *)xmalloc((size_t)batch * seq * sizeof(int));
-    int *tgt = (int *)xmalloc((size_t)batch * seq * sizeof(int));
-    fprintf(stderr, "params=%.2fM vocab=%d B=%d T=%d C=%d L=%d tokens=%u\n", g.nparams / 1e6, vocab, batch,
-            seq, n_embd, n_layer, ntok);
-    double t0 = wall_now();
-    float ema = 0.0f;
-    uint32_t cursor = 0;
-    for (int step = 1; step <= steps; step++) {
-        for (int i = 0; i < batch * seq; i++) {
-            if (overfit) {
-                uint32_t j = (uint32_t)i % (ntok - 1);
-                inp[i] = toks[j];
-                tgt[i] = toks[j + 1];
-            } else {
-                if (cursor + 1 >= ntok) cursor = 0;
-                inp[i] = toks[cursor];
-                tgt[i] = toks[cursor + 1];
-                cursor++;
+    int *inp = xmalloc((size_t)capacity * sizeof(int));
+    int *tgt = xmalloc((size_t)capacity * sizeof(int));
+    fprintf(stderr, "params=%.2fM vocab=%d B=%d T=%d C=%d L=%d tokens=%u\n", g.nparams / 1e6,
+            sh.vocab, sh.batch, sh.seq, sh.n_embd, sh.n_layer, n);
+    double best_loss = eval ? evaluate(&g, &acts, eval, n_eval, inp, tgt, st.step) : INFINITY;
+    uint64_t best_step = st.step;
+    if (best) {
+        /* Include the starting weights, so a regressing wave can roll back. */
+        save_train_ckpt(best, &g, &st);
+    }
+    double training_seconds = 0;
+    uint64_t trained = 0;
+    float ema = 0;
+    while (st.step < end) {
+        double start = wall_now();
+        int count = next_batch(ids, n, st.cursor, inp, tgt, capacity);
+        float loss = gpt_forward_backward(&g, &acts, inp, tgt, 1);
+        st.step++;
+        float lnow = st.step < 50 ? lr * (float)st.step / 50.0f : lr;
+        adamw(&g, lnow, wd, (int)st.step);
+        st.cursor += count;
+        if (overfit || st.cursor == n - 1) st.cursor = 0;
+        training_seconds += wall_now() - start;
+        ema = trained ? 0.95f * ema + 0.05f * loss : loss;
+        trained += count;
+        if (st.step == 1 || st.step % 20 == 0 || st.step == end)
+            fprintf(stderr, "step %" PRIu64 "/%" PRIu64 " loss %.4f ema %.4f tok/s %.0f lr %.2e\n",
+                    st.step, end, loss, ema, trained / fmax(training_seconds, 1e-6), lnow);
+        if (eval && (st.step % eval_every == 0 || st.step == end)) {
+            double loss_eval = evaluate(&g, &acts, eval, n_eval, inp, tgt, st.step);
+            if (loss_eval < best_loss) {
+                best_loss = loss_eval;
+                best_step = st.step;
+                if (best) save_train_ckpt(best, &g, &st);
             }
         }
-        float loss = gpt_forward_backward(&g, &acts, inp, tgt, 1);
-        float lnow = lr;
-        if (step < 50) lnow = lr * (float)step / 50.0f;
-        adamw(&g, lnow, wd, step);
-        ema = step == 1 ? loss : 0.95f * ema + 0.05f * loss;
-        if (step == 1 || step % 20 == 0 || step == steps) {
-            double dt = wall_now() - t0;
-            double tps = (double)step * batch * seq / (dt > 1e-6 ? dt : 1e-6);
-            fprintf(stderr, "step %d/%d loss %.4f ema %.4f tok/s %.0f lr %.2e\n", step, steps, loss, ema, tps,
-                    lnow);
-            fflush(stderr);
-        }
-        if (step % 200 == 0 || step == steps) save_ckpt(out, &g);
+        if (st.step % save_every == 0 || st.step == end) save_train_ckpt(out, &g, &st);
     }
-    fprintf(stderr, "wrote %s\n", out);
+    fprintf(stderr, "trained steps=%" PRIu64 " targets=%" PRIu64 " wrote %s\n", st.step, trained, out);
+    if (best) fprintf(stderr, "best step=%" PRIu64 " loss=%.6f wrote %s\n", best_step, best_loss, best);
 }
 
+#ifdef OX_TRAIN_LIBRARY
+int oxidize_training_cli(int argc, char **argv) {
+#else
 int main(int argc, char **argv) {
+#endif
     if (argc < 2) {
         fprintf(stderr,
                 "usage:\n"
-                "  oxidize-training train --tokens data/tokens.bin --out out/model.bin\n"
+                "  oxidize-training train --tokens data/tokens.bin --out out/model.bin [--steps N | --epochs N]\n"
+                "    [--init weights.bin | --resume state.bin] [--eval-tokens held-out.bin --eval-every N --best-out FILE]\n"
+                "    [--save-every N] [--vocab-size N --batch N --seq N --n-embd N --n-layer N --n-head N --lr F --wd F]\n"
                 "  oxidize-training sample --ckpt out/model.bin --vocab data/vocab.bin --prompt '...'\n"
                 "  oxidize-training score --ckpt out/trader.bin --vocab data/vocab.bin < prompts.txt\n"
                 "  oxidize-training backtest --ckpt out/trader.bin --vocab data/vocab.bin --csv data/spy.csv --symbol SPY\n"

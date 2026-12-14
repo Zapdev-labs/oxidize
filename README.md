@@ -90,6 +90,38 @@ resolved plan with `--print-plan yes` (or `json`) or opt out with `--no-auto`.
 Other commands: `oxidize list` (models in `./models`), `oxidize serve [model]`
 (server only), `oxidize gpu-cluster`, and `oxidize --help`.
 
+### Native C fine-tuning
+
+The C11 executable in `oxidize-finetuning/bin` uses OpenMP and OpenBLAS.
+Install the OpenBLAS development headers and library to build it. The Cargo
+binary remains separate. The native loop does next-token training on dense
+Oxidize GPT checkpoints (OXTR). It cannot load GGUF or SafeTensors weights.
+
+```bash
+make -C oxidize-finetuning -j3 test
+oxidize-finetuning/bin/oxidize-finetuning --help
+```
+
+`audit` checks JSONL without writing samples or loading a model. It reports
+row counts and first line numbers by outcome and exits nonzero on empty
+input or any rejection. Secret checks are heuristic. A clean result does
+not establish that the data is safe to share.
+
+`train` and `waves` read binary token streams from the companion `bpe`
+executable. Use one vocabulary for all splits and waves. Set `--vocab-size`
+to the full vocabulary size if wave one omits some token IDs. Each epoch
+uses every next-token pair once. Padding in a partial batch has zero loss.
+
+Each wave starts a fresh optimizer from the previous wave's best weights.
+The trainer scores the incoming weights and each evaluation checkpoint
+on the same validation stream. It keeps the lowest-loss result and a
+separate latest checkpoint in a new private directory. Reserve a separate
+test split for final comparisons. For a single run, `--init` loads weights
+and `--resume` restores the optimizer and cursor from OXTR v2. Step and
+epoch limits are totals, including completed work. Keep corpora and
+checkpoints under the ignored `oxidize-finetuning/data/` and
+`oxidize-finetuning/runs/` directories.
+
 ### Run tests and lint
 
 ```bash

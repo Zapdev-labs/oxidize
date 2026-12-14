@@ -1,12 +1,15 @@
 #define _POSIX_C_SOURCE 200809L
 /* test_lora.c — LoRA adapter inference tests. */
 #include <criterion/criterion.h>
+#include "oxidize/finetune.h"
 #include "oxidize/lora.h"
 
+#include <math.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 Test(lora, model_init_free)
@@ -343,6 +346,116 @@ Test(lora, load_safetensors_q_proj)
     cr_assert_eq(lm.q_adapters[0].rows, 3);
     cr_assert_eq(lm.q_adapters[0].cols, 4);
     cr_assert_float_eq(lm.q_adapters[0].alpha, 2.0f, 1e-6f);
+    oc_lora_model_free(&lm);
+    unlink(path);
+}
+
+static void checkpoint_fixture(OcLoraModel *lm, const char *name)
+{
+    cr_assert_eq(oc_lora_model_init(lm, 1), OC_OK);
+    float *a = calloc(4, sizeof(float));
+    float *b = calloc(6, sizeof(float));
+    cr_assert(a && b);
+    a[3] = 3.5f;
+    b[5] = -2.0f;
+    cr_assert_eq(oc_lora_set_adapter(lm, 0, name, a, b, 2, 3, 2, 1.5f), OC_OK);
+}
+
+Test(lora_checkpoint, atomic_private_replacement_and_roundtrip)
+{
+    char path[] = "/tmp/oc_ckpt_XXXXXX";
+    int fd = mkstemp(path);
+    cr_assert_geq(fd, 0);
+    struct stat before, after;
+    cr_assert_eq(fstat(fd, &before), 0);
+    OcLoraModel lm, loaded;
+    checkpoint_fixture(&lm, "ssm_beta");
+    cr_assert_eq(oc_lora_save(&lm, path), OC_OK);
+    cr_assert_eq(stat(path, &after), 0);
+    cr_assert_neq(before.st_ino, after.st_ino);
+    cr_assert_eq(after.st_mode & 0777, 0600);
+    close(fd);
+
+    /* The last adapter fails validation after all previous slots were
+     * written. The last good checkpoint must still be in place. */
+    lm.ssm_beta_adapters[0].b[5] = NAN;
+    cr_assert_eq(oc_lora_save(&lm, path), OC_ERR_INVALID_ARG);
+    free(lm.ssm_beta_adapters[0].b);
+    lm.ssm_beta_adapters[0].b = NULL;
+    cr_assert_eq(oc_lora_save(&lm, path), OC_ERR_INVALID_ARG);
+    oc_lora_model_free(&lm);
+    cr_assert_eq(oc_lora_load(path, &loaded), OC_OK);
+    cr_assert(loaded.active);
+    cr_assert_eq(loaded.max_rank, 2);
+    cr_assert_eq(loaded.ssm_beta_adapters[0].a[3], 3.5f);
+    cr_assert_eq(loaded.ssm_beta_adapters[0].b[5], -2.0f);
+    oc_lora_model_free(&loaded);
+    unlink(path);
+}
+
+Test(lora_checkpoint, legacy_seven_kinds)
+{
+    char path[] = "/tmp/oc_ckpt_XXXXXX";
+    int fd = mkstemp(path);
+    cr_assert_geq(fd, 0);
+    close(fd);
+    OcLoraModel lm, loaded;
+    checkpoint_fixture(&lm, "q_proj");
+    cr_assert_eq(oc_lora_save(&lm, path), OC_OK);
+    oc_lora_model_free(&lm);
+    /* LORA ends after the seven original arrays. */
+    const uint32_t magic = 0x4C4F5241;
+    FILE *f = fopen(path, "r+b");
+    cr_assert_not_null(f);
+    cr_assert_eq(fwrite(&magic, sizeof(magic), 1, f), 1);
+    cr_assert_eq(fclose(f), 0);
+    struct stat st;
+    cr_assert_eq(stat(path, &st), 0);
+    cr_assert_eq(truncate(path, st.st_size - 8 * (3 * sizeof(uint32_t) + sizeof(float))), 0);
+    cr_assert_eq(oc_lora_load(path, &loaded), OC_OK);
+    cr_assert_eq(loaded.max_rank, 2);
+    cr_assert_eq(loaded.q_adapters[0].b[5], -2.0f);
+    cr_assert_eq(loaded.ssm_beta_adapters[0].rank, 0);
+    oc_lora_model_free(&loaded);
+    unlink(path);
+}
+
+Test(lora_checkpoint, reject_malformed_without_publishing_partial_state)
+{
+    char path[] = "/tmp/oc_ckpt_XXXXXX";
+    int fd = mkstemp(path);
+    cr_assert_geq(fd, 0);
+    close(fd);
+    OcLoraModel lm, loaded = { .n_layers = 47 };
+    checkpoint_fixture(&lm, "q_proj");
+    const long flag = sizeof(uint32_t) + sizeof(size_t);
+    const long shape = flag + sizeof(bool);
+    const long alpha = shape + 3 * sizeof(uint32_t);
+    const uint32_t huge = UINT32_MAX, zero = 0;
+    const unsigned char bad_flag = 2;
+    const float inf = INFINITY;
+    struct { long offset; const void *bytes; size_t size; } cases[] = {
+        {flag, &bad_flag, sizeof(bad_flag)},
+        {shape, &huge, sizeof(huge)},
+        {shape + sizeof(uint32_t), &zero, sizeof(zero)},
+        {alpha, &inf, sizeof(inf)},
+        {alpha + sizeof(float), &inf, sizeof(inf)},
+        {-1, &bad_flag, sizeof(bad_flag)}, /* trailing garbage */
+    };
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        cr_assert_eq(oc_lora_save(&lm, path), OC_OK);
+        FILE *f = fopen(path, "r+b");
+        cr_assert_not_null(f);
+        if (cases[i].offset < 0) cr_assert_eq(fseek(f, 0, SEEK_END), 0);
+        else cr_assert_eq(fseek(f, cases[i].offset, SEEK_SET), 0);
+        cr_assert_eq(fwrite(cases[i].bytes, cases[i].size, 1, f), 1);
+        cr_assert_eq(fclose(f), 0);
+        cr_assert_eq(oc_lora_load(path, &loaded), OC_ERR_FORMAT, "case %zu", i);
+        cr_assert_eq(loaded.n_layers, 47);
+    }
+    cr_assert_eq(truncate(path, shape), 0);
+    cr_assert_eq(oc_lora_load(path, &loaded), OC_ERR_FORMAT);
+    cr_assert_eq(loaded.n_layers, 47);
     oc_lora_model_free(&lm);
     unlink(path);
 }

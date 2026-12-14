@@ -52,8 +52,10 @@ typedef struct OcFtConfig {
 
 OcError oc_finetune_run(const OcFtConfig *cfg);
 
+/* Atomically replace a regular file with a private checkpoint. */
 OcError oc_lora_save(const OcLoraModel *lm, const char *path);
 
+/* Pass an empty destination. Only successful loads publish a model. */
 OcError oc_lora_load(const char *path, OcLoraModel *lm);
 
 /* Generate synthetic training data from the model (for self-training). */
@@ -65,14 +67,32 @@ OcError oc_finetune_generate_synthetic(OcLlamaModel *model, OcTokenizer *tok,
 OcError oc_finetune_format_sft(const char *system, const char *user,
                                const char *assistant, char *out, size_t out_cap);
 
-/* Rewrite mixed JSONL into messages JSONL. Each row is read as
- * {"messages":[{"role","content"}...]}, else flat system/user/assistant
- * keys, else Alpaca instruction/input/output. Rows whose user text
- * oc_finetune_request_blocked() flags, rows missing a user or assistant
- * turn, and rows with a field over 1 MiB (logged) are dropped. The output
- * is written to a 0600 temp file and renamed into place on success, so
- * input_path == output_path is safe and errors leave no partial file.
- * Returns OC_ERR_IO on a read or write error. `kept`/`dropped` may be NULL. */
+/* Each physical JSONL line gets exactly one outcome. Counts and line numbers
+ * never contain sample text. Marker counts may overlap with any outcome. */
+typedef enum {
+    OC_FT_ACCEPTED, OC_FT_BLANK, OC_FT_INVALID_JSON, OC_FT_RAW_RECORD,
+    OC_FT_BAD_SCHEMA, OC_FT_BAD_TURNS, OC_FT_OVERSIZE, OC_FT_BLOCKED,
+    OC_FT_SENSITIVE, OC_FT_OUTCOMES
+} OcFtOutcome;
+
+typedef struct {
+    uint64_t bytes, rows, counts[OC_FT_OUTCOMES], first_line[OC_FT_OUTCOMES];
+    uint64_t redaction_markers, possible_credentials;
+} OcFtAudit;
+
+const char *oc_ft_outcome_name(OcFtOutcome outcome);
+
+/* Scan without creating any files or loading model weights. OC_OK means the
+ * scan finished. Check counts[OC_FT_ACCEPTED] against rows before use.
+ * Uses the configured oc_parallel worker pool. */
+OcError oc_finetune_audit_dataset(const char *path, OcFtAudit *report);
+
+/* Rewrite validated messages, flat user/assistant, prompt/response or
+ * Alpaca rows into messages JSONL. Same validation rules as audit. Each
+ * field is limited to 1 MiB, each physical line to 16 MiB. Writes a private
+ * temp file and atomically replaces output_path only on nonempty success.
+ * Returns OC_ERR_FORMAT if nothing survived, OC_ERR_IO on read/write errors.
+ * kept/dropped may be NULL; counts are also returned on an empty result. */
 OcError oc_finetune_mold_dataset(const char *input_path, const char *output_path,
                                  uint32_t *kept, uint32_t *dropped);
 

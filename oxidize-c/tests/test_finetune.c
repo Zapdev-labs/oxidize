@@ -8,6 +8,7 @@
 #endif
 #include <criterion/criterion.h>
 #include "oxidize/finetune.h"
+#include "oxidize/parallel.h"
 #include <string.h>
 
 Test(ft, strategy_name)
@@ -169,8 +170,10 @@ Test(finetune, mold_read_error_leaves_no_output)
     char dir[64], out[128];
     ft_tmpdir(dir, sizeof(dir));
     snprintf(out, sizeof(out), "%s/out.jsonl", dir);
-    /* fopen(dir, "r") succeeds on Linux, then getline fails with EISDIR. */
+    /* fopen(dir, "r") succeeds on Linux, then reading fails with EISDIR. */
     cr_assert_eq(oc_finetune_mold_dataset(dir, out, NULL, NULL), OC_ERR_IO);
+    OcFtAudit audit;
+    cr_assert_eq(oc_finetune_audit_dataset(dir, &audit), OC_ERR_IO);
     cr_assert_neq(access(out, F_OK), 0);
 }
 
@@ -190,4 +193,138 @@ Test(finetune, mold_counts_oversize_rows)
     cr_assert_eq(oc_finetune_mold_dataset(in, out, &k, &d), OC_OK);
     cr_assert_eq(k, 1);
     cr_assert_eq(d, 1);
+}
+
+Test(finetune, audit_and_mold_share_all_row_decisions)
+{
+    char dir[64], in[128], out[128];
+    ft_tmpdir(dir, sizeof(dir));
+    snprintf(in, sizeof(in), "%s/in.jsonl", dir);
+    snprintf(out, sizeof(out), "%s/out.jsonl", dir);
+    const char data[] =
+        " \t\r\n"
+        "{\"prompt\":\"one\",\"response\":\"first\"}\n"
+        "{\"user\":\"x\",\"assistant\":\"y\",\"request_body\":\"REDACTED_SECRET\"}\n"
+        "{\"response_body\":\"{}\"}\n"
+        "{\"user\":\"q\",\"assistant\":\"x\",\"\\u0075ser\":\"other\"}\n"
+        "{\"user\":\"q\",\"assistant\":\"x\"} trailing\n"
+        "{\"user\":\"q\",\"assistant\":\"\\u0000\"}\n"
+        "{\"messages\":[],\"user\":\"q\",\"assistant\":\"x\"}\n"
+        "{\"messages\":[{\"role\":\"user\",\"content\":\"q\"},"
+        "{\"role\":\"assistant\",\"content\":\"x\",\"tool_calls\":[]}]}\n"
+        "{\"user\":\"q\",\"assistant\":\" \\t\"}\n"
+        "{\"messages\":[{\"role\":\"assistant\",\"content\":\"a\"},"
+        "{\"role\":\"user\",\"content\":\"q\"}]}\n"
+        "{\"user\":\"q\",\"assistant\":\"a\",\"metadata\":{\"note\":\"Bearer 012345678901234567890123\"}}\n"
+        "{\"user\":\"q\",\"assistant\":\"REDACTED_\\u0053ECRET\"}\n"
+        "{\"user\":\"\\u0072ansomware\",\"assistant\":\"no\"}\n"
+        "{\"instruction\":\"two\",\"output\":\"second\"}";
+    ft_write(in, data);
+    OcFtAudit r;
+    cr_assert_eq(oc_finetune_audit_dataset(in, &r), OC_OK);
+    cr_assert_eq(r.bytes, sizeof(data) - 1);
+    cr_assert_eq(r.rows, 15);
+    cr_assert_eq(r.redaction_markers, 2);
+    cr_assert_eq(r.possible_credentials, 1);
+    const uint64_t count[OC_FT_OUTCOMES] = {
+        [OC_FT_ACCEPTED] = 2, [OC_FT_BLANK] = 1, [OC_FT_RAW_RECORD] = 2,
+        [OC_FT_INVALID_JSON] = 3, [OC_FT_BAD_SCHEMA] = 2, [OC_FT_BAD_TURNS] = 2,
+        [OC_FT_SENSITIVE] = 2, [OC_FT_BLOCKED] = 1,
+    };
+    const uint64_t first[OC_FT_OUTCOMES] = {
+        [OC_FT_ACCEPTED] = 2, [OC_FT_BLANK] = 1, [OC_FT_RAW_RECORD] = 3,
+        [OC_FT_INVALID_JSON] = 5, [OC_FT_BAD_SCHEMA] = 8, [OC_FT_BAD_TURNS] = 10,
+        [OC_FT_SENSITIVE] = 12, [OC_FT_BLOCKED] = 14,
+    };
+    for (int i = 0; i < OC_FT_OUTCOMES; i++) {
+        cr_assert_eq(r.counts[i], count[i], "count for %s", oc_ft_outcome_name(i));
+        cr_assert_eq(r.first_line[i], first[i], "first line for %s", oc_ft_outcome_name(i));
+    }
+    uint32_t kept, dropped;
+    cr_assert_eq(oc_finetune_mold_dataset(in, out, &kept, &dropped), OC_OK);
+    cr_assert_eq(kept, r.counts[OC_FT_ACCEPTED]);
+    cr_assert_eq(kept + dropped, r.rows);
+    cr_assert_str_eq(ft_slurp(out),
+        "{\"messages\":[{\"role\":\"user\",\"content\":\"one\"},"
+        "{\"role\":\"assistant\",\"content\":\"first\"}]}\n"
+        "{\"messages\":[{\"role\":\"user\",\"content\":\"two\"},"
+        "{\"role\":\"assistant\",\"content\":\"second\"}]}\n");
+    unlink(in); unlink(out); rmdir(dir);
+}
+
+Test(finetune, audit_drains_one_giant_line_and_recovers_unterminated_final_row)
+{
+    char dir[64], in[128];
+    ft_tmpdir(dir, sizeof(dir));
+    snprintf(in, sizeof(in), "%s/in.jsonl", dir);
+    FILE *f = fopen(in, "wb");
+    cr_assert_not_null(f);
+    char block[8192];
+    memset(block, 'x', sizeof(block));
+    fputs("{}\n", f);
+    for (int i = 0; i < 4097; i++)
+        cr_assert_eq(fwrite(block, 1, sizeof(block), f), sizeof(block));
+    fputs("\n{\"user\":\"q\",\"assistant\":\"a\"}", f);
+    long size = ftell(f);
+    cr_assert_eq(fclose(f), 0);
+    OcFtAudit r;
+    cr_assert_eq(oc_finetune_audit_dataset(in, &r), OC_OK);
+    cr_assert_eq(r.bytes, (uint64_t)size);
+    cr_assert_eq(r.rows, 3);
+    cr_assert_eq(r.counts[OC_FT_OVERSIZE], 1);
+    cr_assert_eq(r.first_line[OC_FT_OVERSIZE], 2);
+    cr_assert_eq(r.counts[OC_FT_ACCEPTED], 1);
+    cr_assert_eq(r.first_line[OC_FT_ACCEPTED], 3);
+    unlink(in); rmdir(dir);
+}
+
+Test(finetune, audit_parallel_matches_serial_across_batches)
+{
+    char dir[64], in[128];
+    ft_tmpdir(dir, sizeof(dir));
+    snprintf(in, sizeof(in), "%s/in.jsonl", dir);
+    FILE *f = fopen(in, "w");
+    cr_assert_not_null(f);
+    for (int i = 0; i < 5000; i++)
+        fputs("{\"user\":\"question\",\"assistant\":\"answer\"}\n"
+              "{\"response_body\":\"REDACTED_SECRET\"}\n", f);
+    fputs("[]\n", f);
+    cr_assert_eq(fclose(f), 0);
+    OcFtAudit a, b;
+    cr_assert_eq(oc_parallel_set_threads(1), OC_OK);
+    cr_assert_eq(oc_finetune_audit_dataset(in, &a), OC_OK);
+    cr_assert_eq(oc_parallel_set_threads(3), OC_OK);
+    cr_assert_eq(oc_finetune_audit_dataset(in, &b), OC_OK);
+    oc_parallel_shutdown();
+    cr_assert_eq(a.rows, 10001);
+    cr_assert_eq(a.first_line[OC_FT_BAD_SCHEMA], 10001);
+    cr_assert_eq(a.counts[OC_FT_ACCEPTED], 5000);
+    cr_assert_eq(a.redaction_markers, 5000);
+    cr_assert_eq(a.rows, b.rows);
+    cr_assert_eq(a.bytes, b.bytes);
+    cr_assert_eq(a.redaction_markers, b.redaction_markers);
+    cr_assert_eq(a.possible_credentials, b.possible_credentials);
+    cr_assert_arr_eq(a.counts, b.counts, sizeof(a.counts));
+    cr_assert_arr_eq(a.first_line, b.first_line, sizeof(a.first_line));
+    unlink(in); rmdir(dir);
+}
+
+Test(finetune, mold_zero_accepted_preserves_source)
+{
+    char dir[64], path[128];
+    ft_tmpdir(dir, sizeof(dir));
+    snprintf(path, sizeof(path), "%s/source.jsonl", dir);
+    const char *data = "{}\n{\"user\":\"missing reply\"}\n";
+    ft_write(path, data);
+    uint32_t kept = 99, dropped = 99;
+    cr_assert_eq(oc_finetune_mold_dataset(path, path, &kept, &dropped), OC_ERR_FORMAT);
+    cr_assert_eq(kept, 0);
+    cr_assert_eq(dropped, 2);
+    cr_assert_str_eq(ft_slurp(path), data);
+    ft_write(path, "");
+    cr_assert_eq(oc_finetune_mold_dataset(path, path, &kept, &dropped), OC_ERR_FORMAT);
+    cr_assert_eq(kept, 0);
+    cr_assert_eq(dropped, 0);
+    unlink(path);
+    cr_assert_eq(rmdir(dir), 0, "temporary output left behind");
 }
