@@ -19,6 +19,7 @@
 
 #include "oxidize/activation.h"
 #include "oxidize/gguf_writer.h"
+#include "oxidize/kv_rq.h"
 #include "oxidize/llama.h"
 #include "oxidize/matvec.h"
 #include "oxidize/quant.h"
@@ -29,6 +30,16 @@
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
+
+Test(llama, mtp_rejects_single_row_rq_before_decode)
+{
+    OcKvRqCache rq = { .p.window = 1 };
+    OcLlamaModel model = { .cfg.is_qwen4exp = true };
+    OcLlamaSession session = { .model = &model, .kv_rq = &rq };
+    cr_assert_eq(oc_llama_mtp_enable(&session, true), OC_ERR_INVALID_ARG);
+    cr_assert_null(session.q4emtp);
+    cr_assert_eq(oc_llama_mtp_enable(&session, false), OC_OK);
+}
 
 Test(llama, qwen4_exp_text_reaches_config_validation)
 {

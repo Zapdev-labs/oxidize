@@ -382,22 +382,29 @@ bool oc_mmap_mlocked(const OcMmap *m)
     return m ? m->mlocked : false;
 }
 
-bool oc_linux_mem_available_bytes(uint64_t *out_bytes)
+long oc_linux_major_faults(void)
 {
-    if (!out_bytes) return false;
 #ifdef __linux__
-    FILE *f = fopen("/proc/meminfo", "r");
+    struct rusage ru;
+    if (getrusage(RUSAGE_SELF, &ru) == 0) return ru.ru_majflt;
+#endif
+    return -1;
+}
+
+#ifdef __linux__
+static bool read_proc_bytes(const char *path, const char *key, uint64_t *out_bytes)
+{
+    const size_t key_len = strlen(key);
+    FILE *f = fopen(path, "r");
     if (!f) return false;
     char line[256];
     bool found = false;
     while (fgets(line, sizeof(line), f)) {
-        if (strncmp(line, "MemAvailable:", 13) == 0) {
-            /* Parse the number after "MemAvailable:" using strtoull (sscanf
-             * doesn't report conversion errors reliably). */
+        if (strncmp(line, key, key_len) == 0) {
             errno = 0;
             char *endp = NULL;
-            unsigned long long kb = strtoull(line + 13, &endp, 10);
-            if (errno == 0 && endp != line + 13) {
+            unsigned long long kb = strtoull(line + key_len, &endp, 10);
+            if (errno == 0 && endp != line + key_len && kb <= UINT64_MAX / 1024) {
                 *out_bytes = (uint64_t)kb * 1024ull;
                 found = true;
                 break;
@@ -406,6 +413,14 @@ bool oc_linux_mem_available_bytes(uint64_t *out_bytes)
     }
     fclose(f);
     return found;
+}
+#endif
+
+bool oc_linux_mem_available_bytes(uint64_t *out_bytes)
+{
+    if (!out_bytes) return false;
+#ifdef __linux__
+    return read_proc_bytes("/proc/meminfo", "MemAvailable:", out_bytes);
 #else
     return false;
 #endif
@@ -425,15 +440,13 @@ bool oc_mmap_mlock_range(void *addr, size_t len)
     (void)setrlimit(RLIMIT_MEMLOCK, &unlimited);
     /* Headroom is checked against everything locked so far: callers lock
      * many spans under one budget, and each span alone can look safe. */
-    static size_t locked;
-    uint64_t available = 0;
-    if (oc_linux_mem_available_bytes(&available) &&
-        (uint64_t)len + (uint64_t)locked >= (available * 7ull) / 10ull)
-        return false;
-    if (mlock(addr, len) == 0) {
-        locked += len;
-        return true;
+    uint64_t locked = 0, available = 0;
+    if (oc_linux_mem_available_bytes(&available)) {
+        const uint64_t limit = available / 10 * 7;
+        if (!read_proc_bytes("/proc/self/status", "VmLck:", &locked) ||
+            locked >= limit || len >= limit - locked) return false;
     }
+    if (mlock(addr, len) == 0) return true;
     oc_log(OC_LOG_WARN, "mmap: mlock(%zu bytes) failed: %s",
            len, strerror(errno));
     return false;

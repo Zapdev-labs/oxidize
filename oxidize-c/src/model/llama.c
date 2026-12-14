@@ -43,7 +43,6 @@
 #include <stdatomic.h>
 #include <stddef.h>
 #include <time.h>
-#include <sys/resource.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -137,7 +136,7 @@ static OcWeightView view_from_info(const OcGgufMmappedFile *m,
 static OcWeightView view_rows(OcWeightView base, size_t r0, size_t n)
 {
     OcWeightView v = base;
-    if (base.data == NULL || r0 + n > base.rows) {
+    if (base.data == NULL || r0 > base.rows || n > base.rows - r0) {
         v.data = NULL;
         v.rows = 0;
         return v;
@@ -1407,6 +1406,16 @@ static OcError resolve_weights(OcLlamaModel *m)
 
     for (size_t i = 0; i < n; i++) {
         const char *cname = infos[i].name;   /* already canonical-mapped */
+        if (m->cfg.is_qwen4exp &&
+            (strstr(cname, ".hc_attn_down_inject.weight") ||
+             strstr(cname, ".hc_ffn_down_inject.weight")) &&
+            (infos[i].n_dims != 2 ||
+             infos[i].dims[1] != (uint64_t)m->cfg.hc_low_rank + m->cfg.hc_mult ||
+             infos[i].dims[0] != (uint64_t)m->cfg.hc_mult * m->cfg.n_embd)) {
+            oc_log(OC_LOG_ERROR, "llama: invalid fused hyper-connection shape: %s", cname);
+            oc_arena_free(arena);
+            return OC_ERR_TENSOR;
+        }
         if (m->cfg.is_qwen35 && strstr(cname, "_exps.weight") != NULL &&
             (infos[i].n_dims != 3 ||
              infos[i].dims[2] != m->cfg.num_experts)) {
@@ -4362,8 +4371,8 @@ typedef struct {
     uint64_t embed, ple, hc, attn_rec, attn_full, moe, moe_hc, head, mtp;
     uint64_t moe_router, moe_fault, moe_gu, moe_sw, moe_down;
 } Q4eProf;
-static Q4eProf g_q4e_prof;
-static int g_q4e_prof_on = -1;
+static _Thread_local Q4eProf g_q4e_prof;
+static _Thread_local int g_q4e_prof_on = -1;
 
 static bool q4e_prof_on(void)
 {
@@ -4379,13 +4388,6 @@ static inline uint64_t q4e_now_ns(void)
     struct timespec t;
     clock_gettime(CLOCK_MONOTONIC, &t);
     return (uint64_t)t.tv_sec * 1000000000ull + (uint64_t)t.tv_nsec;
-}
-
-static long q4e_majflt(void)
-{
-    struct rusage ru;
-    getrusage(RUSAGE_SELF, &ru);
-    return ru.ru_majflt;
 }
 
 static void forward_moe_ffn(OcLlamaSession *s, const OcLlamaLayer *L)
@@ -5819,7 +5821,7 @@ static OcError forward_qwen4exp(OcLlamaSession *s, uint32_t token,
     const bool prof = q4e_prof_on();
     const uint64_t prof_t0 = prof ? q4e_now_ns() : 0;
     uint64_t prof_t = prof_t0;
-    const long prof_maj = prof ? q4e_majflt() : 0;
+    const long prof_maj = prof ? oc_linux_major_faults() : 0;
     if (prof) memset(&g_q4e_prof, 0, sizeof g_q4e_prof);
 
     s->ple_cur = token;
@@ -5904,6 +5906,7 @@ static OcError forward_qwen4exp(OcLlamaSession *s, uint32_t token,
         const uint64_t t = q4e_now_ns();
         g_q4e_prof.head += t - prof_t;
         const Q4eProf *p = &g_q4e_prof;
+        const long faults = oc_linux_major_faults();
         fprintf(stderr,
                 "[q4e-prof] pos=%lld embed=%.1f ple=%.1f hc=%.1f "
                 "attn_rec=%.1f attn_full=%.1f moe_hc=%.1f moe=%.1f "
@@ -5912,7 +5915,7 @@ static OcError forward_qwen4exp(OcLlamaSession *s, uint32_t token,
                 (long long)s->pos, p->embed * 1e-6, p->ple * 1e-6,
                 p->hc * 1e-6, p->attn_rec * 1e-6, p->attn_full * 1e-6,
                 p->moe_hc * 1e-6, p->moe * 1e-6, p->head * 1e-6,
-                (double)(t - prof_t0) * 1e-6, q4e_majflt() - prof_maj,
+                (double)(t - prof_t0) * 1e-6, prof_maj >= 0 && faults >= prof_maj ? faults - prof_maj : -1L,
                 p->moe_router * 1e-6, p->moe_fault * 1e-6, p->moe_gu * 1e-6,
                 p->moe_sw * 1e-6, p->moe_down * 1e-6);
     }
@@ -9053,6 +9056,10 @@ OcError oc_llama_mtp_enable(OcLlamaSession *sess, bool on)
     /* The head's cache is the extra layer of the f32/q8/RQ cache;
      * compressed KV has no slot for it. */
     if (sess->kv_compress != NULL) return OC_ERR_INVALID_ARG;
+    if (sess->kv_rq && sess->kv_rq->p.window == 1) {
+        oc_log(OC_LOG_WARN, "mtp: requires an RQ window of at least two rows");
+        return OC_ERR_INVALID_ARG;
+    }
     if (m->cfg.is_qwen4exp) {
         if (!m->mtp.present) return OC_ERR_MODEL;
         if (sess->q4emtp != NULL) return OC_OK;

@@ -104,7 +104,7 @@ count one row.
 | Embedding (one row), PLE table (24 rows of 72 B) | ~0 |
 | **Total** | **~2290** |
 
-The 1242 MB row is the sum over every non-expert `blk.*` tensor; the three
+The 1242 MB row sums non-expert tensors in `blk.0`–`blk.39`, excluding the MTP block; the three
 "of which" rows are its breakdown and must not be added again.
 
 Roofline at 64.9 GB/s: **28.4 tok/s**. At the CPU's 43.3 GB/s: **19.0 tok/s**.
@@ -122,9 +122,9 @@ above all the attention projections and the lm_head, dominate.
   `attn_qkv_gate`, `ssm_beta_alpha` and `hc_{attn,ffn}_down_inject` tensors;
   oxidize-c expected the unfused names. The model failed with
   `qwen4exp recurrent tensor shape mismatch in blk.0`.
-- **QSA is not implemented**: past the 2048-token indexer budget the engine
-  errors out instead of selecting KV blocks. This is a correctness and
-  long-context performance gap.
+- **QSA is not implemented**: decode rejects positions at or beyond the
+  2048-token indexer budget. Batched prefill still uses dense attention there,
+  so longer prompts can produce different logits.
 - **No GPU path**: `--gpu` is parsed but only the Inkling driver consumes it.
   The Vulkan shader set has no K-quant GEMV (weights are NVFP4 in the Inkling
   driver), no GDN kernel, no HC kernel, no PLE gather and no QSA indexer.
@@ -183,7 +183,7 @@ MoE sub-profile (same box, one fully cached token, `moe` split by
 
 The eager `MADV_POPULATE_READ` pass dominates MoE whenever the page cache
 already holds the weights. `oc_expert_stream_touch` now tracks major faults
-and re-arms eager population only when a touch faults 64+ pages, with
+and re-arms eager population after 64 or more major fault events between demand touches, with
 `OC_EXPERT_POPULATE=always|never` to override. Measured on .15: fault time
 drops to 0.2 ms on a cached token while a memory-starved run still populates
 (350-420 ms), which is the intended behaviour.
@@ -241,12 +241,11 @@ Key quantitative warnings from the analysis:
   should land before the Vulkan path, not after.
 - `RLIMIT_MEMLOCK` is 8 MiB (hard limit) on both test boxes, so `mlock()` of the
   multi-GB dense set fails unless `LimitMEMLOCK` is raised in the systemd unit or
-  `/etc/security/limits.conf`. The mlock helper added in this work degrades to a
-  logged no-op; anonymous-buffer copies are the fallback (at the cost of swap
-  exposure).
+  `/etc/security/limits.conf`. A failed lock leaves the range mapped but
+  unlocked. The helper does not copy weights into anonymous memory.
 - The 15 GB held by zram on the test box is an environment issue, not an oxidize-c
-  bug; reclaiming it moves the box from R1 to R2 and is worth more than every item
-  above combined.
+  bug. Reclaiming it increases the available page cache, but the 33.5 GB
+  checkpoint still exceeds the machine's 23.8 GB of RAM.
 
 ## 7. Vulkan design for qwen4exp
 
@@ -390,7 +389,7 @@ four indexer tensors but never uses them. Summary of the design worked out:
 
 MTP is implemented for qwen4exp (`--mtp`, greedy only). Measured on
 Dark-Frost-35B Q4_K_M (same architecture), per-draft acceptance falls with
-depth while tokens/step plateaus at 2:
+depth while tokens/step plateaus at 1.50 from draft depth 2:
 
 | `--draft-tokens` | acceptance | tokens/step |
 |---|---:|---:|
@@ -432,9 +431,10 @@ read the weights once, and the drafter's own 0.8 GB is paid once per step.
 
 ## 11. Validation plan
 
-- Model-free: `make test TEST_FILTER='exl3_qwen4exp/*'` and `latent_moe/*`
-  (3296 filtered tests passed on master).
-- Real model: `oxidize-c bench --model Cyber-Frost-35B-Q4_K_M.gguf
+Run these commands from `oxidize-c/`.
+
+- Model-free: `make test TEST_FILTER='exl3_qwen4exp/*'` and `make test TEST_FILTER='latent_moe/*'`.
+- Real model: `./oxidize-c bench --model Cyber-Frost-35B-Q4_K_M.gguf
   --threads 8 --ctx 2048 --stream-experts --bench-prompt-tokens 512
   --bench-decode-tokens 64 --bench-warmup 0 --bench-iters 3 --bench-no-eos --json`.
 - Phase profile: `OC_Q4E_PROF=1` (added in this work).
@@ -445,6 +445,7 @@ read the weights once, and the drafter's own 0.8 GB is paid once per step.
 ## Appendix: commands used
 
 ```bash
+cd oxidize-c
 # build (on dih@192.168.1.15, Vulkan headers from ~/vulkan-prefix/include)
 make -j8
 make vulkan VULKAN_INCLUDE=$HOME/vulkan-prefix/include -j8

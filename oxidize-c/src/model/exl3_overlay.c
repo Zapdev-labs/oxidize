@@ -1087,7 +1087,7 @@ static OcError q4e_load_native_body(OcLlamaModel *m, OcExl3Overlay *o,
                 do { oc_log_error("Q4EFMT %s:%d", __func__, __LINE__); return OC_ERR_FORMAT; } while (0);
             float *cw = malloc(conv_dim * c->ssm_conv_kernel * sizeof(float));
             if (!cw) return OC_ERR_OOM;
-            const uint16_t *cr = cdata;
+            const uint8_t *cr = cdata;
             /* vperm is a per-HEAD relabel (length ssm_value_heads); V
              * channels advance value_head_dim rows per head. */
             const size_t vhd = c->ssm_inner_size / c->ssm_value_heads;
@@ -1101,8 +1101,9 @@ static OcError q4e_load_native_body(OcLlamaModel *m, OcExl3Overlay *o,
                     s = r;
                 }
                 for (size_t kk = 0; kk < c->ssm_conv_kernel; kk++) {
-                    uint32_t bits =
-                        (uint32_t)cr[s * c->ssm_conv_kernel + kk] << 16;
+                    uint16_t bf16;
+                    memcpy(&bf16, cr + (s * c->ssm_conv_kernel + kk) * sizeof(bf16), sizeof(bf16));
+                    uint32_t bits = (uint32_t)bf16 << 16;
                     float x;
                     memcpy(&x, &bits, 4);
                     cw[r * c->ssm_conv_kernel + kk] = x;

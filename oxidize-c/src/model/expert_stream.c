@@ -13,7 +13,6 @@
 #include <string.h>
 #include <limits.h>
 #include <time.h>
-#include <sys/resource.h>
 
 typedef struct {
     const uint8_t *base;
@@ -468,28 +467,24 @@ OcError oc_expert_stream_touch(OcExpertStreamPool *pool, uint32_t layer,
      * not fit: batched readahead beats inline faults. Once the page cache
      * holds it, POPULATE_READ just walks the page tables of resident pages,
      * which measured ~150 ms of a 200 ms MoE phase on a 35B MoE. Major
-     * faults tell the two states apart; any new one re-arms population. */
-    struct rusage ru;
-    getrusage(RUSAGE_SELF, &ru);
-    const uint64_t mf = (uint64_t)ru.ru_majflt;
-    const uint64_t dmf = mf - pool->last_majflt;
-    pool->last_majflt = mf;
-    /* One noisy page (a PLE row, a log write) must not re-arm population:
-     * a genuinely disk-bound expert touch faults thousands of pages. */
-    if (dmf >= 64u) pool->quiet = 0;
-    else if (pool->quiet < 1024u) pool->quiet++;
+     * faults tell the two states apart. */
     const char *force = getenv("OC_EXPERT_POPULATE");
-    bool populate = pool->quiet < 32u;
-    if (force != NULL && strcmp(force, "always") == 0) populate = true;
-    else if (force != NULL && strcmp(force, "never") == 0) populate = false;
-    /* Prefetch calls default to WILLNEED-only, but an explicit override wins. */
-    if (force == NULL ||
-        (strcmp(force, "always") != 0 && strcmp(force, "never") != 0))
-        populate = populate || prefetch;
+    const bool disabled = force && strcmp(force, "never") == 0;
+    if (prefetch && disabled) return OC_OK;
+    bool populate = !prefetch && !disabled;
+    if (populate && !(force && strcmp(force, "always") == 0)) {
+        const long mf = oc_linux_major_faults();
+        if (mf >= 0) {
+            if ((uint64_t)mf - pool->last_majflt >= 64u) pool->quiet = 0;
+            else if (pool->quiet < 32u) pool->quiet++;
+            pool->last_majflt = (uint64_t)mf;
+            populate = pool->quiet < 32u;
+        }
+    }
     OcMmapAdvice advice = OC_MMAP_ADVICE_WILLNEED;
     /* Issue all WILLNEED hints first so the kernel's async readahead pipeline
      * is primed for every selected expert before we start faulting. */
-    if (populate) for (uint32_t i = 0; i < n; i++) {
+    if (populate || prefetch) for (uint32_t i = 0; i < n; i++) {
         uint32_t idx = experts[i];
         if (idx >= L->n_experts) continue;
         advise_span(&L->gate, idx, advice);
@@ -504,7 +499,7 @@ OcError oc_expert_stream_touch(OcExpertStreamPool *pool, uint32_t layer,
      * time inside the matvec threads (~5x slower than POPULATE's batched
      * readahead). */
     OcExpertFaultJob *jobs = NULL;
-    if (!prefetch && populate) {
+    if (populate) {
         jobs = (OcExpertFaultJob *)malloc(((size_t)n * 3 +
                                           (size_t)OC_ES_MAX_DENSE) *
                                          sizeof(*jobs));

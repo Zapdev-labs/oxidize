@@ -148,6 +148,7 @@ uint8_t oc_mmap_prefault_parallel(const OcMmap *m, size_t n_threads);
  * writes `*out_bytes` on success; false on any failure (callers should treat
  * false as "unlimited" to be safe). Mirrors Rust `linux_mem_available_bytes`. */
 bool oc_linux_mem_available_bytes(uint64_t *out_bytes);
+long oc_linux_major_faults(void);
 
 /* Pointer to the mapped bytes (PROT_READ). Returns NULL if `m` is closed. */
 const uint8_t *oc_mmap_bytes(const OcMmap *m);

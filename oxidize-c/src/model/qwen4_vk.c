@@ -101,6 +101,7 @@ OcError oc_q4_vk_attach(OcLlamaSession *s)
     if (e == OC_OK)
         e = oc_vk_buf_new(g->vk, ((size_t)g->rows + 128u) * sizeof(float),
                           OC_VK_MEM_HOST, &g->y);
+    if (e == OC_OK && (!g->a.map || !g->y.map)) e = OC_ERR_BACKEND;
     if (e == OC_OK)
         e = oc_vk_pipe_new(g->vk, SPV_KQUANT_MV, sizeof SPV_KQUANT_MV,
                            sizeof(Q4VkPush), NULL, 0, &g->pipe);
