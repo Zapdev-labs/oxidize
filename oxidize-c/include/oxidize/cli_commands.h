@@ -192,6 +192,7 @@ typedef struct OcCliContext {
     const char        *draft_type;
     float              effort;
     const char        *expert_type;     /* --expert-type nvfp4|nv3 (inkling-convert) */
+    int                draft_tokens;   /* --draft-tokens K (0 = default) */
 } OcCliContext;
 
 /* Default cap on the KV context when --ctx is not given.

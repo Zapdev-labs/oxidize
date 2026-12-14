@@ -128,6 +128,11 @@ bool oc_mmap_mlocked(const OcMmap *m);
  * mappings under the default limit. */
 bool oc_mmap_mlock_with_headroom(OcMmap *m);
 
+/* Lock an arbitrary page-aligned range into RAM (same RLIMIT and headroom
+ * policy as oc_mmap_mlock_with_headroom). Used to pin the per-token dense
+ * weight set of a streamed model. Returns true when mlock succeeded. */
+bool oc_mmap_mlock_range(void *addr, size_t len);
+
 /* Sequential prefault sweep: touch every 4 KiB page via volatile reads so
  * they are faulted into the page cache. Returns a checksum (XOR of all
  * touched bytes) — useful as a sanity check that the mapping is readable.
@@ -143,6 +148,7 @@ uint8_t oc_mmap_prefault_parallel(const OcMmap *m, size_t n_threads);
  * writes `*out_bytes` on success; false on any failure (callers should treat
  * false as "unlimited" to be safe). Mirrors Rust `linux_mem_available_bytes`. */
 bool oc_linux_mem_available_bytes(uint64_t *out_bytes);
+long oc_linux_major_faults(void);
 
 /* Pointer to the mapped bytes (PROT_READ). Returns NULL if `m` is closed. */
 const uint8_t *oc_mmap_bytes(const OcMmap *m);

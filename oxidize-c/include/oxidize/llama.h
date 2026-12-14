@@ -631,6 +631,8 @@ typedef struct OcLlamaSession {
     struct OcRopeTable *rope_tabs;
     int                 rope_tabs_n;
     int                 rope_tabs_cap;
+    /* Vulkan output-head offload (qwen4_vk.c), NULL when not attached. */
+    void *q4gpu;
 } OcLlamaSession;
 
 /* ─── Batched decode ─────────────────────────────────────────────────────

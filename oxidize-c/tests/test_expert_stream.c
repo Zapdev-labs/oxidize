@@ -57,6 +57,27 @@ Test(expert_stream, touch_selected_experts)
     oc_expert_stream_free(pool);
 }
 
+Test(expert_stream, disabled_prefetch_does_not_count_predictions)
+{
+    uint8_t data[64] = {0};
+    OcLlamaLayer layer = {0};
+    layer.ffn_gate_exps = (OcWeightView){ .data = data, .qtype = OC_QUANT_F32,
+        .rows = 4, .cols = 4, .row_bytes = 16 };
+    layer.ffn_up_exps = layer.ffn_down_exps = layer.ffn_gate_exps;
+    OcLlamaModel model = { .cfg.n_layer = 1, .cfg.num_experts = 2, .layers = &layer };
+    OcExpertStreamPool *pool = NULL;
+    cr_assert_eq(oc_expert_stream_new(&model, NULL, &pool), OC_OK);
+    const uint32_t expert = 0;
+    cr_assert_eq(setenv("OC_EXPERT_POPULATE", "never", 1), 0);
+    cr_assert_eq(oc_expert_stream_touch(pool, 0, &expert, 1, true), OC_OK);
+    cr_assert_eq(oc_expert_stream_prefetch_bytes(pool), 0);
+    cr_assert_eq(unsetenv("OC_EXPERT_POPULATE"), 0);
+    cr_assert_eq(oc_expert_stream_touch(pool, 0, &expert, 1, true), OC_OK);
+    cr_assert_eq(oc_expert_stream_prefetch_bytes(pool), 96);
+    cr_assert_eq(oc_expert_stream_fault_bytes(pool), 0);
+    oc_expert_stream_free(pool);
+}
+
 Test(expert_stream, rejects_null)
 {
     OcExpertStreamPool *pool = NULL;

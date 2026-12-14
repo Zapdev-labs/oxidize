@@ -36,6 +36,7 @@
 #include "oxidize/parallel.h"
 #include "oxidize/prerouter.h"
 #include "oxidize/quant.h"
+#include "oxidize/qwen4_vk.h"
 #include "oxidize/sampling.h"
 #include "oxidize/util/mmap.h"
 #include "oxidize/util/clock.h"
@@ -49,6 +50,8 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <fcntl.h>
+#include <unistd.h>
 
 struct OcK2Mtp;
 static void k2_mtp_free(struct OcK2Mtp *k);
@@ -118,6 +121,22 @@ static OcWeightView view_from_info(const OcGgufMmappedFile *m,
     }
     v.row_bytes = oc_quantized_size(v.qtype, v.cols);
     if (v.row_bytes == 0) v.row_bytes = v.cols * sizeof(float);  /* F32 etc. */
+    return v;
+}
+
+/* A row range [r0, r0+n) of a 2-D weight view. llama.cpp's converter fuses
+ * tensors that share an input (qkv|gate, beta|alpha, down|inject); the
+ * forward code wants them as separate views over the same mapping. */
+static OcWeightView view_rows(OcWeightView base, size_t r0, size_t n)
+{
+    OcWeightView v = base;
+    if (base.data == NULL || r0 > base.rows || n > base.rows - r0) {
+        v.data = NULL;
+        v.rows = 0;
+        return v;
+    }
+    v.data = base.data + r0 * base.row_bytes;
+    v.rows = n;
     return v;
 }
 
@@ -1108,6 +1127,20 @@ static bool assign_tensor(OcLlamaModel *m, const char *cname,
             L->ssm_alpha = view_from_info(mm, info);
         } else if (strcmp(suf, "ssm_beta.weight") == 0) {
             L->ssm_beta = view_from_info(mm, info);
+        } else if (strcmp(suf, "ssm_beta_alpha.weight") == 0) {
+            /* llama.cpp converter: beta rows then alpha rows in one tensor */
+            const OcWeightView ba = view_from_info(mm, info);
+            const size_t n_v = m->cfg.ssm_value_heads;
+            L->ssm_beta = view_rows(ba, 0, n_v);
+            L->ssm_alpha = view_rows(ba, n_v, n_v);
+        } else if (strcmp(suf, "attn_qkv_gate.weight") == 0) {
+            /* llama.cpp converter: qkv rows then the output-gate rows */
+            const OcWeightView qg = view_from_info(mm, info);
+            const size_t key_dim = (size_t)m->cfg.ssm_group_count *
+                                   m->cfg.ssm_state_size;
+            const size_t n_qkv = 2u * key_dim + m->cfg.ssm_inner_size;
+            L->attn_qkv = view_rows(qg, 0, n_qkv);
+            L->attn_gate = view_rows(qg, n_qkv, m->cfg.ssm_inner_size);
         } else if (strcmp(suf, "ssm_conv1d.weight") == 0) {
             L->ssm_conv1d = view_from_info(mm, info);
             /* oxidize-convert flattens HF [channels, 1, kernel] conv weights
@@ -1229,6 +1262,15 @@ static bool assign_tensor(OcLlamaModel *m, const char *cname,
                 (size_t)m->cfg.hc_mult * m->cfg.n_embd);
         } else if (strcmp(suf, "hc_attn_down.weight") == 0) {
             L->hc_attn_down = view_from_info(mm, info);
+        } else if (strcmp(suf, "hc_attn_down_inject.weight") == 0) {
+            /* llama.cpp converter fuses down and inject along rows */
+            const OcWeightView di = view_from_info(mm, info);
+            L->hc_attn_down = view_rows(di, 0, m->cfg.hc_low_rank);
+            L->hc_attn_inject = view_rows(di, m->cfg.hc_low_rank, m->cfg.hc_mult);
+        } else if (strcmp(suf, "hc_ffn_down_inject.weight") == 0) {
+            const OcWeightView di = view_from_info(mm, info);
+            L->hc_ffn_down = view_rows(di, 0, m->cfg.hc_low_rank);
+            L->hc_ffn_inject = view_rows(di, m->cfg.hc_low_rank, m->cfg.hc_mult);
         } else if (strcmp(suf, "hc_attn_up.weight") == 0) {
             L->hc_attn_up = view_from_info(mm, info);
         } else if (strcmp(suf, "hc_attn_inject.weight") == 0) {
@@ -1358,6 +1400,16 @@ static OcError resolve_weights(OcLlamaModel *m)
 
     for (size_t i = 0; i < n; i++) {
         const char *cname = infos[i].name;   /* already canonical-mapped */
+        if (m->cfg.is_qwen4exp &&
+            (strstr(cname, ".hc_attn_down_inject.weight") ||
+             strstr(cname, ".hc_ffn_down_inject.weight")) &&
+            (infos[i].n_dims != 2 ||
+             infos[i].dims[1] != (uint64_t)m->cfg.hc_low_rank + m->cfg.hc_mult ||
+             infos[i].dims[0] != (uint64_t)m->cfg.hc_mult * m->cfg.n_embd)) {
+            oc_log(OC_LOG_ERROR, "llama: invalid fused hyper-connection shape: %s", cname);
+            oc_arena_free(arena);
+            return OC_ERR_TENSOR;
+        }
         if (m->cfg.is_qwen35 && strstr(cname, "_exps.weight") != NULL &&
             (infos[i].n_dims != 3 ||
              infos[i].dims[2] != m->cfg.num_experts)) {
@@ -3173,6 +3225,8 @@ static void rope_table_free(OcLlamaSession *s);
 void oc_llama_session_free(OcLlamaSession *sess)
 {
     if (sess == NULL) return;
+    oc_q4_vk_free((OcQ4Gpu *)sess->q4gpu);
+    sess->q4gpu = NULL;
     free(sess->kv_k); free(sess->kv_v);
     free(sess->kv_k_q); free(sess->kv_v_q);
     free(sess->kv_k_scale); free(sess->kv_v_scale);
@@ -4294,8 +4348,36 @@ static void geglu_parallel(float *gate, const float *up, size_t n)
     oc_parallel_for(n, swiglu_slice, &job);
 }
 
+/* ── qwen4exp phase profiler (OC_Q4E_PROF=1) ─────────────────────────
+ * Coarse wall-clock split of one decode token. Accumulates across the
+ * layer loop and prints one line per token from forward_qwen4exp. */
+typedef struct {
+    uint64_t embed, ple, hc, attn_rec, attn_full, moe, moe_hc, head, mtp;
+    uint64_t moe_router, moe_fault, moe_gu, moe_sw, moe_down;
+} Q4eProf;
+static _Thread_local Q4eProf g_q4e_prof;
+static _Thread_local int g_q4e_prof_on = -1;
+
+static bool q4e_prof_on(void)
+{
+    if (g_q4e_prof_on < 0) {
+        const char *v = getenv("OC_Q4E_PROF");
+        g_q4e_prof_on = v != NULL && strcmp(v, "1") == 0;
+    }
+    return g_q4e_prof_on != 0;
+}
+
+static inline uint64_t q4e_now_ns(void)
+{
+    struct timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return (uint64_t)t.tv_sec * 1000000000ull + (uint64_t)t.tv_nsec;
+}
+
 static void forward_moe_ffn(OcLlamaSession *s, const OcLlamaLayer *L)
 {
+    const bool q4e_prof = q4e_prof_on();
+    uint64_t q4e_t = q4e_prof ? q4e_now_ns() : 0;
     const OcLlamaConfig *c = &s->model->cfg;
     uint32_t n_exp = c->num_experts;
     uint32_t n_zero = c->zero_expert_count;
@@ -4362,8 +4444,11 @@ static void forward_moe_ffn(OcLlamaSession *s, const OcLlamaLayer *L)
         }
     }
 
+    if (q4e_prof) { const uint64_t t = q4e_now_ns(); g_q4e_prof.moe_router += t - q4e_t; q4e_t = t; }
+
     if (s->expert_stream && layer != UINT32_MAX)
         (void)oc_expert_stream_touch(s->expert_stream, layer, sel, k, false);
+    if (q4e_prof) { const uint64_t t = q4e_now_ns(); g_q4e_prof.moe_fault += t - q4e_t; q4e_t = t; }
 
     /* OC_MOE_DUMP=<path>: append "pos layer sel..." per MoE routing — used
      * offline to measure expert-set overlap across tokens/layers. */
@@ -4546,11 +4631,13 @@ static void forward_moe_ffn(OcLlamaSession *s, const OcLlamaLayer *L)
             gate_up_qtypes, gate_up_data, gate_up_rows, c->n_embd,
             gate_up_strides, n_gate_up, s->normed, gate_up_outputs,
             s->dequant_temp);
+        if (q4e_prof) { const uint64_t t = q4e_now_ns(); g_q4e_prof.moe_gu += t - q4e_t; q4e_t = t; }
 
         /* The n_mm gate/up outputs are contiguous, so one elementwise pass
          * covers them all. */
         swiglu_parallel(s->expert_gate_all, s->expert_up_all,
                         (size_t)n_mm * i_size);
+        if (q4e_prof) { const uint64_t t = q4e_now_ns(); g_q4e_prof.moe_sw += t - q4e_t; q4e_t = t; }
 
         routed = 0;
         for (uint32_t ei = 0; ei < k; ei++) {
@@ -4579,6 +4666,7 @@ static void forward_moe_ffn(OcLlamaSession *s, const OcLlamaLayer *L)
         oc_matvec_quantized_multi_input(
             down_qtypes, down_data, down_rows, i_size, down_strides,
             n_mm, down_inputs, down_outputs, s->dequant_temp);
+        if (q4e_prof) { const uint64_t t = q4e_now_ns(); g_q4e_prof.moe_down += t - q4e_t; q4e_t = t; }
 
         routed = 0;
         for (uint32_t ei = 0; ei < k; ei++) {
@@ -5448,6 +5536,28 @@ static void q4e_norm_streams(const OcLlamaConfig *c, const float *res,
  * xn = norm(res); lo = silu(W_down·xn / hc); gate = W_up·lo;
  * out[e] = (1/hc) Σ_c xn[c][e]·sigmoid(gate[c][e]).
  * When inject_w is present, inject_out gets W_inject·xn for hc_combine. */
+typedef struct {
+    const float *xn, *gate;
+    float *out;
+    uint32_t hc;
+    size_t d;
+    float inv_h;
+} HcFoldJob;
+
+/* out[e] = (1/H) * sum_c xn[c][e] * sigmoid(gate[c][e]) */
+static void hc_fold_slice(size_t begin, size_t end, size_t tid, void *ud)
+{
+    (void)tid;
+    const HcFoldJob *j = (const HcFoldJob *)ud;
+    for (size_t e = begin; e < end; e++) {
+        float acc = 0.0f;
+        for (uint32_t cc = 0; cc < j->hc; cc++)
+            acc += j->xn[(size_t)cc * j->d + e] *
+                   qwen35_sigmoid(j->gate[(size_t)cc * j->d + e]);
+        j->out[e] = acc * j->inv_h;
+    }
+}
+
 static void q4e_hc_mix_row(OcLlamaSession *s, const float *resid,
                            const float *norm_w, const OcWeightView *down,
                            const OcWeightView *up,
@@ -5466,14 +5576,10 @@ static void q4e_hc_mix_row(OcLlamaSession *s, const float *resid,
         s->hc_lo[i] = lo * qwen35_sigmoid(lo);          /* silu */
     }
     matvec(up, s->hc_lo, s->hc_gate, s->dequant_temp);
-    memset(out, 0, D * sizeof(float));
-    for (uint32_t cc = 0; cc < H; cc++) {
-        const float *xn = s->hc_xn + (size_t)cc * D;
-        const float *gt = s->hc_gate + (size_t)cc * D;
-        for (size_t e = 0; e < D; e++)
-            out[e] += xn[e] * qwen35_sigmoid(gt[e]);
-    }
-    for (size_t e = 0; e < D; e++) out[e] *= inv_h;
+    /* The sigmoid-weighted stream mean is H*D scalar expf on the caller
+     * thread, twice per layer; split it across the pool like the matvecs. */
+    HcFoldJob fold = { s->hc_xn, s->hc_gate, out, H, D, inv_h };
+    oc_parallel_for(D, hc_fold_slice, &fold);
     if (inject_out != NULL) {
         if (inject_w != NULL && inject_w->data != NULL)
             matvec(inject_w, s->hc_xn, inject_out, s->dequant_temp);
@@ -5631,9 +5737,12 @@ static OcError forward_layer_qwen4exp(OcLlamaSession *s, uint32_t layer)
     const OcLlamaConfig *c = &s->model->cfg;
     OcLlamaLayer *L = &s->model->layers[layer];
     const size_t D = c->n_embd;
+    const bool prof = q4e_prof_on();
+    uint64_t t0 = prof ? q4e_now_ns() : 0;
 
     if (c->ple_enabled && layer == c->ple_layer)
         q4e_ple(s, L);
+    if (prof) { const uint64_t t = q4e_now_ns(); g_q4e_prof.ple += t - t0; t0 = t; }
 
     /* The reused qwen35 sublayer functions read s->normed and accumulate
      * their output into s->x. Swap in the zeroed hc_block accumulator so
@@ -5643,11 +5752,13 @@ static OcError forward_layer_qwen4exp(OcLlamaSession *s, uint32_t layer)
 
     q4e_hc_mix(s, L->hc_attn_norm, &L->hc_attn_down, &L->hc_attn_up,
                &L->hc_attn_inject, s->hc_inject, s->normed);
+    if (prof) { const uint64_t t = q4e_now_ns(); g_q4e_prof.hc += t - t0; t0 = t; }
     memset(s->hc_block, 0, D * sizeof(float));
     s->x = s->hc_block;
     OcError e = OC_OK;
     if (L->kind == OC_LLAMA_LAYER_QWEN35_RECURRENT) {
         e = forward_qwen35_recurrent(s, layer);
+        if (prof) { const uint64_t t = q4e_now_ns(); g_q4e_prof.attn_rec += t - t0; t0 = t; }
     } else if (c->indexer_top_k > 0 && s->pos >= c->indexer_top_k) {
         /* Past the QSA budget the reference model routes attention through
          * the sparse indexer (top_k KV cells); dense full-prefix attention
@@ -5662,18 +5773,23 @@ static OcError forward_layer_qwen4exp(OcLlamaSession *s, uint32_t layer)
         /* Dense attention over the whole prefix — exact while
          * s->pos < cfg.indexer_top_k (the QSA budget). */
         forward_qwen35_full_attention(s, layer);
+        if (prof) { const uint64_t t = q4e_now_ns(); g_q4e_prof.attn_full += t - t0; t0 = t; }
     }
     s->x = save_x;
     if (e != OC_OK) return e;
     q4e_hc_combine(s, s->hc_block, s->hc_inject);
+    if (prof) { const uint64_t t = q4e_now_ns(); g_q4e_prof.hc += t - t0; t0 = t; }
 
     q4e_hc_mix(s, L->hc_ffn_norm, &L->hc_ffn_down, &L->hc_ffn_up,
                &L->hc_ffn_inject, s->hc_inject, s->normed);
+    if (prof) { const uint64_t t = q4e_now_ns(); g_q4e_prof.moe_hc += t - t0; t0 = t; }
     memset(s->hc_block, 0, D * sizeof(float));
     s->x = s->hc_block;
     forward_moe_ffn(s, L);
+    if (prof) { const uint64_t t = q4e_now_ns(); g_q4e_prof.moe += t - t0; t0 = t; }
     s->x = save_x;
     q4e_hc_combine(s, s->hc_block, s->hc_inject);
+    if (prof) { const uint64_t t = q4e_now_ns(); g_q4e_prof.moe_hc += t - t0; }
     return OC_OK;
 }
 
@@ -5686,16 +5802,23 @@ static OcError forward_qwen4exp(OcLlamaSession *s, uint32_t token,
     OcLlamaModel *m = s->model;
     const OcLlamaConfig *c = &m->cfg;
     const size_t D = c->n_embd;
+    const bool prof = q4e_prof_on();
+    const uint64_t prof_t0 = prof ? q4e_now_ns() : 0;
+    uint64_t prof_t = prof_t0;
+    const long prof_maj = prof ? oc_linux_major_faults() : 0;
+    if (prof) memset(&g_q4e_prof, 0, sizeof g_q4e_prof);
 
     s->ple_cur = token;
     embed_token(s, token);                    /* s->x = emb */
     for (uint32_t cc = 0; cc < c->hc_mult; cc++)
         memcpy(s->hc_resid + (size_t)cc * D, s->x, D * sizeof(float));
+    if (prof) { const uint64_t t = q4e_now_ns(); g_q4e_prof.embed += t - prof_t; prof_t = t; }
 
     for (uint32_t l = 0; l < c->n_layer; l++) {
         const OcError e = forward_layer_qwen4exp(s, l);
         if (e != OC_OK) return e;
     }
+    if (prof) prof_t = q4e_now_ns();
 
     /* The MTP head is fed the hc-wide residual BEFORE the output mix. */
     if (s->q4emtp != NULL)
@@ -5709,7 +5832,49 @@ static OcError forward_qwen4exp(OcLlamaSession *s, uint32_t token,
         memcpy(s->last_hidden, s->normed, D * sizeof(float));
     s->last_token = token;
     if (logits_out != NULL) {
-        matvec(&m->output, s->normed, logits_out, s->dequant_temp);
+        bool gpu_head = false;
+        if (s->q4gpu != NULL)
+            gpu_head = oc_q4_vk_lm_head((OcQ4Gpu *)s->q4gpu, s->normed,
+                                       logits_out) == OC_OK;
+        if (!gpu_head)
+            matvec(&m->output, s->normed, logits_out, s->dequant_temp);
+        const char *gpu_check = getenv("OC_Q4E_GPU_CHECK");
+        if (gpu_head && gpu_check != NULL && strcmp(gpu_check, "1") == 0) {
+            /* A/B against the CPU head: max abs diff and top-1 agreement. */
+            float *ref = malloc(m->output.rows * sizeof(float));
+            if (ref != NULL) {
+                matvec(&m->output, s->normed, ref, s->dequant_temp);
+                double maxd = 0.0;
+                size_t top_cpu = 0, top_gpu = 0;
+                float vcpu = -INFINITY, vgpu = -INFINITY;
+                for (size_t i = 0; i < m->output.rows; i++) {
+                    const double d = fabs((double)ref[i] - logits_out[i]);
+                    if (d > maxd) maxd = d;
+                    if (ref[i] > vcpu) { vcpu = ref[i]; top_cpu = i; }
+                    if (logits_out[i] > vgpu) { vgpu = logits_out[i]; top_gpu = i; }
+                }
+                fprintf(stderr,
+                        "[q4e-gpu-check] max|diff|=%.6g top1 cpu=%zu(%.4f) gpu=%zu(%.4f) %s\n",
+                        maxd, top_cpu, vcpu, top_gpu, vgpu,
+                        top_cpu == top_gpu ? "OK" : "MISMATCH");
+                const char *dump = getenv("OC_Q4E_GPU_CHECK_FILE");
+                if (dump != NULL) {
+                    /* Prompt-derived logits and activations: owner-only. */
+                    FILE *fp = NULL;
+                    const int fd = open(dump, O_WRONLY | O_CREAT | O_APPEND,
+                                        0600);
+                    if (fd >= 0) fp = fdopen(fd, "ab");
+                    if (fp == NULL && fd >= 0) close(fd);
+                    if (fp != NULL) {
+                        fwrite(ref, sizeof(float), m->output.rows, fp);
+                        fwrite(logits_out, sizeof(float), m->output.rows, fp);
+                        fwrite(s->normed, sizeof(float), m->cfg.n_embd, fp);
+                        fclose(fp);
+                    }
+                }
+                free(ref);
+            }
+        }
         if (c->logit_scale > 0.0f && c->logit_scale != 1.0f) {
             for (size_t i = 0; i < c->vocab_size; i++)
                 logits_out[i] *= c->logit_scale;
@@ -5720,6 +5885,23 @@ static OcError forward_qwen4exp(OcLlamaSession *s, uint32_t token,
             for (size_t i = 0; i < c->vocab_size; i++)
                 logits_out[i] = tanhf(logits_out[i] * inv) * cap;
         }
+    }
+    if (prof) {
+        const uint64_t t = q4e_now_ns();
+        g_q4e_prof.head += t - prof_t;
+        const Q4eProf *p = &g_q4e_prof;
+        const long faults = oc_linux_major_faults();
+        fprintf(stderr,
+                "[q4e-prof] pos=%lld embed=%.1f ple=%.1f hc=%.1f "
+                "attn_rec=%.1f attn_full=%.1f moe_hc=%.1f moe=%.1f "
+                "head=%.1f total=%.1f ms majflt=%ld "
+                "[moe: rt=%.1f flt=%.1f gu=%.1f sw=%.1f dn=%.1f]\n",
+                (long long)s->pos, p->embed * 1e-6, p->ple * 1e-6,
+                p->hc * 1e-6, p->attn_rec * 1e-6, p->attn_full * 1e-6,
+                p->moe_hc * 1e-6, p->moe * 1e-6, p->head * 1e-6,
+                (double)(t - prof_t0) * 1e-6, prof_maj >= 0 && faults >= prof_maj ? faults - prof_maj : -1L,
+                p->moe_router * 1e-6, p->moe_fault * 1e-6, p->moe_gu * 1e-6,
+                p->moe_sw * 1e-6, p->moe_down * 1e-6);
     }
     /* PLE history: shift right, newest first. */
     memmove(&s->ple_hist[1], &s->ple_hist[0],
@@ -8663,7 +8845,19 @@ static OcError q4e_mtp_step(OcLlamaSession *sess, uint32_t k, float *logits,
         ck_n = (size_t)k + 2u;
         if ((uint64_t)P + ck_n > c->n_ctx) ck_n = (size_t)(c->n_ctx - (uint64_t)P);
         const size_t w = sess->kv_rq->p.window;
-        if (w > 0 && ck_n > w) ck_n = 0;
+        if (w > 0 && ck_n > w) {
+            /* The ring aliases the rows the checkpoint would cover, so the
+             * undo cannot be exact: shrink the draft to what fits. */
+            const uint32_t maxk = w > 2 ? (uint32_t)(w - 2) : 0;
+            if (k > maxk) k = maxk;
+            ck_n = (size_t)k + 2u;
+            if (ck_n > w) {
+                oc_log(OC_LOG_ERROR,
+                       "q4e mtp: RQ window %zu is too small for speculative decode",
+                       w);
+                return OC_ERR_INVALID_ARG;
+            }
+        }
         if (ck_n > 0) {
             const size_t need = oc_kvrq_ckpt_bytes(sess->kv_rq, ck_n);
             if (need > K->rq_ckpt_cap) {
@@ -8726,6 +8920,10 @@ static OcError q4e_mtp_step(OcLlamaSession *sess, uint32_t k, float *logits,
     if (e != OC_OK) {
         sess->pos = P;
         K->have_draft = false;
+        /* Recurrent/PLE state advanced through the failed verify and the
+         * pre-verify snapshot is not kept: poison the head so a retry on
+         * this session fails loudly instead of decoding on corrupt state. */
+        K->synced_pos = -1;
         Q4E_MTP_RQ_UNDO(P, P);
         return e;
     }
@@ -8737,13 +8935,13 @@ static OcError q4e_mtp_step(OcLlamaSession *sess, uint32_t k, float *logits,
     {
         static int dbg = -1;
         if (dbg < 0) dbg = getenv("OC_MTP_DEBUG") != NULL;
-        if (dbg)
-            fprintf(stderr, "q4e mtp P=%lld t=%u d=[%u %u %u %u] "
-                    "g=[%u %u %u %u %u] acc=%u\n",
-                    (long long)P, t,
-                    d[0], k > 1 ? d[1] : 0, k > 2 ? d[2] : 0,
-                    k > 3 ? d[3] : 0,
-                    g[0], g[1], g[2], g[3], g[4], acc);
+        if (dbg) {
+            fprintf(stderr, "q4e mtp P=%lld t=%u d=[", (long long)P, t);
+            for (uint32_t i = 0; i < k; i++) fprintf(stderr, "%u ", d[i]);
+            fprintf(stderr, "] g=[");
+            for (uint32_t i = 0; i <= k; i++) fprintf(stderr, "%u ", g[i]);
+            fprintf(stderr, "] acc=%u\n", acc);
+        }
     }
 
     out_tokens[(*n_out)++] = t;
@@ -8833,6 +9031,10 @@ OcError oc_llama_mtp_enable(OcLlamaSession *sess, bool on)
     /* The head's cache is the extra layer of the f32/q8/RQ cache;
      * compressed KV has no slot for it. */
     if (sess->kv_compress != NULL) return OC_ERR_INVALID_ARG;
+    if (sess->kv_rq && sess->kv_rq->p.window == 1) {
+        oc_log(OC_LOG_WARN, "mtp: requires an RQ window of at least two rows");
+        return OC_ERR_INVALID_ARG;
+    }
     if (m->cfg.is_qwen4exp) {
         if (!m->mtp.present) return OC_ERR_MODEL;
         if (sess->q4emtp != NULL) return OC_OK;
@@ -9141,7 +9343,19 @@ OcError oc_llama_mtp_step(OcLlamaSession *sess, uint32_t k, float *logits,
         ck_n = (size_t)k + 2u;
         if ((uint64_t)P + ck_n > c->n_ctx) ck_n = (size_t)(c->n_ctx - (uint64_t)P);
         const size_t w = sess->kv_rq->p.window;
-        if (w > 0 && ck_n > w) ck_n = 0;   /* tiny ring: cannot checkpoint */
+        if (w > 0 && ck_n > w) {
+            /* The ring aliases the rows the checkpoint would cover, so the
+             * undo cannot be exact: shrink the draft to what fits. */
+            const uint32_t maxk = w > 2 ? (uint32_t)(w - 2) : 0;
+            if (k > maxk) k = maxk;
+            ck_n = (size_t)k + 2u;
+            if (ck_n > w) {
+                oc_log(OC_LOG_ERROR,
+                       "q4e mtp: RQ window %zu is too small for speculative decode",
+                       w);
+                return OC_ERR_INVALID_ARG;
+            }
+        }   /* tiny ring: cannot checkpoint */
         if (ck_n > 0) {
             const size_t need = oc_kvrq_ckpt_bytes(sess->kv_rq, ck_n);
             if (need > K->rq_ckpt_cap) {

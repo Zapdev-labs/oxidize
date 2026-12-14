@@ -511,6 +511,7 @@ void oc_cli_command_help_for(OcCliCommand cmd)
                "  --experts-per-tok K   Override MoE top-k (Edge0 uses 4)\n"
                "  --mtp                 K2 MTP speculative decode (forces repeat penalty 1)\n"
                "  --mtp-model PATH      K2 nextn sidecar GGUF\n"
+               "  --draft-tokens N      Draft block size (K2/Qwen4 MTP: default 1, capped at 4; DSpark: up to 16)\n"
                "  --chat                Wrap the prompt as one user turn\n");
         break;
     case OC_CLI_CMD_CHAT:
