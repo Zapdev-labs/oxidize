@@ -9,6 +9,7 @@
 #   make clean         — remove build artifacts
 #   make avx512        — AVX-512 build (for .121 Cascade Lake)
 #   make cuda          — CUDA backend build (OC_CUDA, for Modal L40S)
+#   make vulkan        — Vulkan compute build (OC_VULKAN, needs glslc + libvulkan)
 #
 # C standard: C11 (-std=c11). No GNU extensions unless gated behind #ifdef.
 # Baseline links only libc + libm + libpthread.
@@ -27,12 +28,22 @@ DEPFLAGS := -MMD -MP
 LIB_SRCS := $(wildcard src/core/*.c src/util/*.c src/format/*.c src/model/*.c \
                        src/compute/*.c src/autotune/*.c src/server/*.c \
                        src/paged/*.c src/backends/cuda_stub.c \
+                       src/backends/vk.c \
                        src/backends/gpu_dispatch.c \
                        src/backends/backend.c \
                        src/vision/*.c src/mesh/*.c \
                        src/cluster/*.c src/validation/*.c src/video/*.c) \
                        src/cli/args.c src/cli/commands.c
-LIB_OBJS := $(LIB_SRCS:.c=.o)
+# Hand-written x86-64 assembly kernels (AVX2/FMA/F16C decode GEMV). Linked
+# on x86-64 ELF hosts only; runtime-gated on CPU features, OC_ASM=0 disables.
+ASM_SRCS :=
+ifneq (,$(filter x86_64%,$(shell $(CC) -dumpmachine)))
+ifneq (,$(filter __ELF__,$(shell $(CC) $(CPPFLAGS) -dM -E -x c /dev/null)))
+ASM_SRCS := $(wildcard src/compute/asm/*.S)
+endif
+endif
+ASM_OBJS := $(ASM_SRCS:.S=.o)
+LIB_OBJS := $(LIB_SRCS:.c=.o) $(ASM_OBJS)
 
 # Binary source for the CLI entrypoint.
 BIN_SRCS := src/cli/main.c
@@ -116,7 +127,7 @@ endif
 TEST_LDFLAGS := $(TEST_SYSTEM_LIBS) $(TEST_SANITIZE_FLAGS)
 
 # Sanitizer-instrumented library objects (stems: src/core/error.c -> src/core/error.asan.o).
-LIB_ASAN_OBJS := $(LIB_SRCS:.c=.$(SAN_SUFFIX).o)
+LIB_ASAN_OBJS := $(LIB_SRCS:.c=.$(SAN_SUFFIX).o) $(ASM_OBJS)
 DEP_FILES := $(LIB_OBJS:.o=.d) $(BIN_OBJS:.o=.d) \
              $(ALL_SAN_OBJS:.o=.d) \
              oc-tokenize.d oc-eval.d
@@ -162,6 +173,9 @@ src/compute/oxk_avx2.asan.o: src/compute/oxk_avx2.c
 
 src/compute/oxk_avx2.nosan.o: src/compute/oxk_avx2.c
 	$(CC) $(CPPFLAGS) $(TEST_CFLAGS) $(OXK_AVX2_FLAGS) $(DEPFLAGS) -c -o $@ $<
+
+src/%.o: src/%.S
+	$(CC) $(CPPFLAGS) -c -o $@ $<
 
 # Default object rule (no ASan).
 src/%.o: src/%.c
@@ -262,7 +276,7 @@ avx512: clean oxidize-c
 
 # CUDA build (for Modal L40S). NVCC compiles .cu files; cuda_stub.c excluded.
 CUDA_LIB_SRCS := $(filter-out src/backends/cuda_stub.c,$(LIB_SRCS))
-CUDA_LIB_OBJS := $(CUDA_LIB_SRCS:.c=.o)
+CUDA_LIB_OBJS := $(CUDA_LIB_SRCS:.c=.o) $(ASM_OBJS)
 # bench_mma.cu is a standalone tool with its own main() — built ad hoc, not
 # linked into oxidize-c.
 CUDA_SRCS := $(filter-out src/backends/bench_mma.cu,$(wildcard src/backends/*.cu))
@@ -308,11 +322,41 @@ cuda: $(CUDA_LIB_OBJS) $(CUDA_OBJS) $(BIN_OBJS)
 %.cuo: %.cu
 	nvcc $(NVCC_FLAGS) -c -o $@ $<
 
+# Vulkan build (OC_VULKAN). Compute shaders are compiled by glslc into SPIR-V
+# word arrays (*.spv.h) that the C sources include. VULKAN_INCLUDE names a
+# header prefix when the Vulkan headers are not installed system-wide, e.g.
+#   make vulkan VULKAN_INCLUDE=$$HOME/vulkan-prefix/include
+GLSLC          ?= glslc
+VULKAN_INCLUDE ?=
+VK_CPPFLAGS    := $(if $(VULKAN_INCLUDE),-isystem $(VULKAN_INCLUDE)) -DOC_VULKAN
+VK_SHADERS     := $(wildcard src/backends/vk_shaders/*.comp)
+VK_SPV         := $(VK_SHADERS:.comp=.spv.h)
+VK_LIB_OBJS    := $(LIB_SRCS:.c=.vk.o) $(ASM_OBJS)
+
+src/backends/vk_shaders/%.spv.h: src/backends/vk_shaders/%.comp $(wildcard src/backends/vk_shaders/*.glsl)
+	$(GLSLC) --target-env=vulkan1.3 -O -mfmt=c -o $@ $<
+
+src/%.vk.o: src/%.c | $(VK_SPV)
+	$(CC) $(CPPFLAGS) $(VK_CPPFLAGS) $(CFLAGS) $(DEPFLAGS) -c -o $@ $<
+
+src/compute/oxk_avx2.vk.o: src/compute/oxk_avx2.c
+	$(CC) $(CPPFLAGS) $(VK_CPPFLAGS) $(CFLAGS) -O3 $(OXK_AVX2_FLAGS) $(DEPFLAGS) -c -o $@ $<
+
+vulkan: $(VK_LIB_OBJS) $(BIN_OBJS)
+	$(CC) $(CPPFLAGS) $(CFLAGS) -o oxidize-c $(VK_LIB_OBJS) $(BIN_OBJS) $(LDFLAGS) -lvulkan
+
+# Kernel benchmark + CPU parity check for the Vulkan shaders.
+oc-vkbench: scripts/oc_vkbench.c $(VK_LIB_OBJS) | $(VK_SPV)
+	$(CC) $(CPPFLAGS) $(VK_CPPFLAGS) $(CFLAGS) $(DEPFLAGS) -o $@ scripts/oc_vkbench.c $(VK_LIB_OBJS) $(LDFLAGS) -lvulkan
+
+-include $(VK_LIB_OBJS:.o=.d) oc-vkbench.d
+
 clean:
 	rm -f $(LIB_OBJS) $(BIN_OBJS) $(ALL_SAN_OBJS) \
 	      $(TEST_SRCS:.c=.o) $(TEST_SRCS:.c=.d) \
 	      $(CUDA_OBJS) \
+	      $(VK_LIB_OBJS) $(VK_LIB_OBJS:.o=.d) $(VK_SPV) oc-vkbench \
 	      $(DEP_FILES) \
 	      oxidize-c oc-tokenize oc-eval test_runner test_runner.* liboxidize-c.a
 
-.PHONY: build lib test lint clean avx512 cuda manual-tests
+.PHONY: build lib test lint clean avx512 cuda vulkan manual-tests

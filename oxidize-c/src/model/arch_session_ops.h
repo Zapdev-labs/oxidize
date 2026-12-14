@@ -98,12 +98,17 @@ static inline void oc_arch_attention_head(const OcLlamaSession *s, uint32_t head
 
 /* The session, its model, its position within the context window, and an
  * f32 KV cache, which is the only layout these forward passes read. */
-static inline OcError oc_arch_validate_session(OcLlamaSession *sess)
+static inline OcError oc_arch_validate_cache(OcLlamaSession *sess, bool mla)
 {
     if (sess == NULL || sess->model == NULL) return OC_ERR_INVALID_ARG;
-    if (sess->kv_k == NULL || sess->kv_v == NULL) return OC_ERR_INVALID_ARG;
+    if (!sess->kv_k || (!mla && !sess->kv_v)) return OC_ERR_INVALID_ARG;
     if ((uint64_t)sess->pos >= sess->model->cfg.n_ctx) return OC_ERR_INVALID_ARG;
     return OC_OK;
+}
+
+static inline OcError oc_arch_validate_session(OcLlamaSession *sess)
+{
+    return oc_arch_validate_cache(sess, false);
 }
 
 #endif /* OXIDIZE_C_MODEL_ARCH_SESSION_OPS_H */

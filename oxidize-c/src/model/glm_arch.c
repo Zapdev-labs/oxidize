@@ -109,7 +109,7 @@ static bool glm_cfg_bool(const OcGgufFile *f, const char *key, bool def)
 
 /* ─── Validation helpers ──────────────────────────────────────────────── */
 
-static OcError glm_validate_layers(OcLlamaModel *m)
+static OcError glm_validate_layers(OcLlamaModel *m, bool mla)
 {
     if (m->layers == NULL) return OC_ERR_MODEL;
     if (m->tok_embeddings.data == NULL) return OC_ERR_MODEL;
@@ -117,9 +117,12 @@ static OcError glm_validate_layers(OcLlamaModel *m)
     for (uint32_t l = 0; l < m->cfg.n_layer; l++) {
         OcLlamaLayer *L = &m->layers[l];
         if (L->attn_norm == NULL) return OC_ERR_MODEL;
-        if (L->attn_q.data == NULL) return OC_ERR_MODEL;
-        if (L->attn_k.data == NULL) return OC_ERR_MODEL;
-        if (L->attn_v.data == NULL) return OC_ERR_MODEL;
+        if (mla) {
+            if (!L->mla_q_a.data || !L->mla_q_b.data || !L->mla_kv_a_mqa.data ||
+                !L->mla_k_b.data || !L->mla_v_b.data) return OC_ERR_MODEL;
+        } else if (!L->attn_q.data || !L->attn_k.data || !L->attn_v.data) {
+            return OC_ERR_MODEL;
+        }
         if (L->attn_output.data == NULL) return OC_ERR_MODEL;
         if (L->ffn_gate.data == NULL) return OC_ERR_MODEL;
         if (L->ffn_up.data == NULL) return OC_ERR_MODEL;
@@ -659,7 +662,7 @@ OcError oc_arch_forward_glm(OcLlamaSession *sess, uint32_t token,
 {
     OcError e = oc_arch_validate_session(sess);
     if (e != OC_OK) return e;
-    e = glm_validate_layers(sess->model);
+    e = glm_validate_layers(sess->model, false);
     if (e != OC_OK) return e;
 
     /* 1. Token embedding lookup. */
@@ -1061,9 +1064,10 @@ static void hunyuan_mla_attention(OcLlamaSession *s, uint32_t layer)
 OcError oc_arch_forward_hunyuan(OcLlamaSession *sess, uint32_t token,
                                  float *logits_out)
 {
-    OcError e = oc_arch_validate_session(sess);
+    const bool mla = sess && sess->model && sess->model->cfg.uses_mla;
+    OcError e = oc_arch_validate_cache(sess, mla);
     if (e != OC_OK) return e;
-    e = glm_validate_layers(sess->model);
+    e = glm_validate_layers(sess->model, mla);
     if (e != OC_OK) return e;
 
     /* 1. Token embedding lookup. */
@@ -1140,4 +1144,3 @@ OcError oc_arch_forward_hunyuan(OcLlamaSession *sess, uint32_t token,
     sess->pos++;
     return OC_OK;
 }
-

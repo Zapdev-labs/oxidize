@@ -767,4 +767,3 @@ OcError oc_arch_forward_falcon(OcLlamaSession *sess, uint32_t token,
     sess->pos++;
     return OC_OK;
 }
-
