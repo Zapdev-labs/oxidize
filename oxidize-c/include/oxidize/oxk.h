@@ -667,7 +667,9 @@ void oc_oxk_matvec_q8_0_f32_avx2(const uint8_t *w, size_t n_rows,
 /* ─── AVX-512 BW+DQ+VNNI direct entry points ────────────────────────────
  *
  * Guarded by `__attribute__((target("avx512bw,avx512dq,avx512vnni")))`.
- * Q4_K forwards to the AVX2 kernel; the rest forward to scalar. */
+ * oc_oxk_dot_q4_k_q8_k_avx512 forwards to the AVX2 Q4_K dot; every other
+ * entry point here, including oc_oxk_matvec_q4_k_f32_avx512, forwards to
+ * scalar. */
 float oc_oxk_dot_q4_0_q8_0_avx512(const uint8_t *row, size_t blocks_per_row,
                                   const uint8_t *q8);
 float oc_oxk_dot_q4_1_q8_0_avx512(const uint8_t *row, size_t blocks_per_row,

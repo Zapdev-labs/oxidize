@@ -3,9 +3,11 @@
  *
  * Provides the API surface for fine-tuning models with LoRA adapters.
  * The training loop needs gradient computation, which the C port does not
- * implement; oc_finetune_run validates the base model and returns
- * OC_ERR_MODEL for every strategy except OC_FT_DISTILL. Saving/loading
- * LoRA adapters, synthetic data generation, and dataset molding work.
+ * implement. For every strategy except OC_FT_DISTILL, oc_finetune_run
+ * returns OC_ERR_INVALID_ARG without a dataset or model path, the loader's
+ * error if the base model fails to load, and OC_ERR_MODEL after a
+ * successful load. Saving/loading LoRA adapters, synthetic data
+ * generation, and dataset molding work.
  *
  * Port of oxidize-finetuning/ Rust crate.
  */
@@ -68,7 +70,10 @@ OcError oc_finetune_format_sft(const char *system, const char *user,
                                const char *assistant, char *out, size_t out_cap);
 
 /* Each physical JSONL line gets exactly one outcome. Counts and line numbers
- * never contain sample text. Marker counts may overlap with any outcome. */
+ * never contain sample text. Markers are only counted for lines that parse
+ * as JSON objects, so they can overlap with ACCEPTED, RAW_RECORD,
+ * BAD_SCHEMA, BAD_TURNS, OVERSIZE (per-field), BLOCKED or SENSITIVE, but
+ * never with BLANK, INVALID_JSON, a non-object row or an oversize line. */
 typedef enum {
     OC_FT_ACCEPTED, OC_FT_BLANK, OC_FT_INVALID_JSON, OC_FT_RAW_RECORD,
     OC_FT_BAD_SCHEMA, OC_FT_BAD_TURNS, OC_FT_OVERSIZE, OC_FT_BLOCKED,
@@ -89,7 +94,8 @@ OcError oc_finetune_audit_dataset(const char *path, OcFtAudit *report);
 
 /* Rewrite validated messages, flat user/assistant, prompt/response or
  * Alpaca rows into messages JSONL. Same validation rules as audit. Each
- * field is limited to 1 MiB, each physical line to 16 MiB. Writes a private
+ * top-level field and each field of a message, including unknown ones such
+ * as metadata, is limited to 1 MiB, each physical line to 16 MiB. Writes a private
  * temp file and atomically replaces output_path only on nonempty success.
  * Returns OC_ERR_FORMAT if nothing survived, OC_ERR_IO on read/write errors.
  * kept/dropped may be NULL; counts are also returned on an empty result. */

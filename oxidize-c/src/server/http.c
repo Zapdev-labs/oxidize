@@ -115,6 +115,35 @@ static HeaderValue find_header(char *start, char *end, const char *name)
     return (HeaderValue){NULL, 0};
 }
 
+static void trim_header_value(HeaderValue *v)
+{
+    while (v->len > 0 &&
+           (v->data[v->len - 1] == ' ' || v->data[v->len - 1] == '\t'))
+        v->len--;
+}
+
+/* True when the comma-separated token list `v` contains `token`
+ * (case-insensitive), e.g. "keep-alive, Upgrade" contains "upgrade". */
+static bool header_has_token(HeaderValue v, const char *token)
+{
+    size_t token_len = strlen(token);
+    size_t i = 0;
+    while (i < v.len) {
+        while (i < v.len && (v.data[i] == ' ' || v.data[i] == '\t' ||
+                             v.data[i] == ','))
+            i++;
+        size_t start = i;
+        while (i < v.len && v.data[i] != ',') i++;
+        size_t end = i;
+        while (end > start && (v.data[end - 1] == ' ' || v.data[end - 1] == '\t'))
+            end--;
+        if (end - start == token_len &&
+            strncasecmp(v.data + start, token, token_len) == 0)
+            return true;
+    }
+    return false;
+}
+
 static bool parse_request(char *buf, size_t buf_len, OcHttpRequest *req,
                           int *out_status)
 {
@@ -173,7 +202,10 @@ static bool parse_request(char *buf, size_t buf_len, OcHttpRequest *req,
     /* Values terminated in place below clobber their line's '\r', so every
      * find_header line walk must already be done. */
     HeaderValue upgrade = find_header(line_end + 2, sep, "Upgrade");
+    HeaderValue connection = find_header(line_end + 2, sep, "Connection");
     HeaderValue ws_key = find_header(line_end + 2, sep, "Sec-WebSocket-Key");
+    HeaderValue origin = find_header(line_end + 2, sep, "Origin");
+    HeaderValue host = find_header(line_end + 2, sep, "Host");
     HeaderValue auth = find_header(line_end + 2, sep, "Authorization");
     if (auth.data != NULL) {
         auth.data[auth.len] = '\0';
@@ -181,16 +213,26 @@ static bool parse_request(char *buf, size_t buf_len, OcHttpRequest *req,
     } else {
         req->auth_header = NULL;
     }
+    req->origin = NULL;
+    if (origin.data != NULL) {
+        trim_header_value(&origin);
+        origin.data[origin.len] = '\0';
+        req->origin = origin.data;
+    }
+    req->host = NULL;
+    if (host.data != NULL) {
+        trim_header_value(&host);
+        host.data[host.len] = '\0';
+        req->host = host.data;
+    }
     req->ws_key = NULL;
-    if (req->method == OC_HTTP_GET && ws_key.data != NULL && upgrade.data != NULL) {
-        while (upgrade.len > 0 &&
-               (upgrade.data[upgrade.len - 1] == ' ' || upgrade.data[upgrade.len - 1] == '\t'))
-            upgrade.len--;
-        while (ws_key.len > 0 &&
-               (ws_key.data[ws_key.len - 1] == ' ' || ws_key.data[ws_key.len - 1] == '\t'))
-            ws_key.len--;
+    if (req->method == OC_HTTP_GET && ws_key.data != NULL && upgrade.data != NULL &&
+        connection.data != NULL) {
+        trim_header_value(&upgrade);
+        trim_header_value(&ws_key);
+        /* RFC 6455 §4.2.1: Connection must list the "Upgrade" token. */
         if (upgrade.len == 9 && strncasecmp(upgrade.data, "websocket", 9) == 0 &&
-            ws_key.len > 0) {
+            header_has_token(connection, "upgrade") && ws_key.len > 0) {
             ws_key.data[ws_key.len] = '\0';
             req->ws_key = ws_key.data;
         }
@@ -325,6 +367,53 @@ static bool send_all(int fd, const char *buf, size_t len)
         else return false;
     }
     return true;
+}
+
+/* Host part of an "authority" (host[:port], [v6][:port]), as [start, len). */
+static void authority_host(const char *auth, size_t auth_len,
+                           const char **out, size_t *out_len)
+{
+    if (auth_len > 0 && auth[0] == '[') {
+        const char *close_br = memchr(auth, ']', auth_len);
+        size_t n = close_br ? (size_t)(close_br - auth) + 1u : auth_len;
+        *out = auth;
+        *out_len = n;
+        return;
+    }
+    const char *colon = memchr(auth, ':', auth_len);
+    *out = auth;
+    *out_len = colon ? (size_t)(colon - auth) : auth_len;
+}
+
+static bool host_is_loopback(const char *h, size_t n)
+{
+    if (n == 9 && strncasecmp(h, "localhost", 9) == 0) return true;
+    if (n == 5 && strncmp(h, "[::1]", 5) == 0) return true;
+    if (n >= 4 && strncmp(h, "127.", 4) == 0) {
+        for (size_t i = 4; i < n; i++)
+            if (!((h[i] >= '0' && h[i] <= '9') || h[i] == '.')) return false;
+        return true;
+    }
+    return false;
+}
+
+bool oc_http_origin_allowed(const char *origin, const char *host)
+{
+    /* Non-browser clients send no Origin; a browser always does. */
+    if (origin == NULL) return true;
+    const char *auth = NULL;
+    if (strncasecmp(origin, "http://", 7) == 0) auth = origin + 7;
+    else if (strncasecmp(origin, "https://", 8) == 0) auth = origin + 8;
+    else return false;   /* "null", file://, extension schemes, ... */
+    size_t auth_len = strcspn(auth, "/");
+    if (auth_len == 0) return false;
+    const char *oh;
+    size_t oh_len;
+    authority_host(auth, auth_len, &oh, &oh_len);
+    if (host_is_loopback(oh, oh_len)) return true;
+    /* Same origin: the page was served by this server's authority. */
+    return host != NULL && strlen(host) == auth_len &&
+           strncasecmp(host, auth, auth_len) == 0;
 }
 
 /* RFC 6455 §4.2.2 server handshake. */
@@ -486,12 +575,42 @@ static void *worker_main(void *arg)
             strcmp(req.path, srv->upgrade_path) == 0) {
             int status = 400;
             const char *body = NULL;
-            if (srv->stream_authorize != NULL &&
+            /* Each session pins a worker; leave one free for HTTP routes. */
+            const size_t max_upgrades = srv->n_threads > 1 ? srv->n_threads - 1 : 1;
+            if (!oc_http_origin_allowed(req.origin, req.host)) {
+                send_simple_response(srv, fd, 403,
+                                     "{\"error\":\"cross-origin WebSocket rejected\"}");
+            } else if (srv->stream_authorize != NULL &&
                 !srv->stream_authorize(&req, &status, &body, srv->user_data)) {
                 send_simple_response(srv, fd, status, body);
                 free((void *)body);
-            } else if (send_upgrade_response(fd, req.ws_key)) {
-                srv->upgrade(fd, &req, srv->user_data);
+            } else if (atomic_fetch_add_explicit(&srv->active_upgrades, 1,
+                                                 memory_order_acq_rel) >= max_upgrades) {
+                atomic_fetch_sub_explicit(&srv->active_upgrades, 1,
+                                          memory_order_acq_rel);
+                send_simple_response(srv, fd, 503,
+                                     "{\"error\":\"too many WebSocket sessions\"}");
+            } else {
+                /* An idle or stalled peer releases its worker: reads fail
+                 * after the idle timeout, writes after the send timeout. */
+                const struct timeval idle_timeout = {
+                    .tv_sec = OC_HTTP_WS_IDLE_TIMEOUT_SEC };
+                const struct timeval send_timeout = { .tv_sec = 30 };
+                const bool timed =
+                    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &idle_timeout,
+                               sizeof(idle_timeout)) == 0 &&
+                    setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &send_timeout,
+                               sizeof(send_timeout)) == 0;
+                if (!timed) {
+                    oc_log(OC_LOG_WARN, "http: cannot set WebSocket timeouts: %s",
+                           strerror(errno));
+                    send_simple_response(srv, fd, 500,
+                                         "{\"error\":\"socket setup failed\"}");
+                } else if (send_upgrade_response(fd, req.ws_key)) {
+                    srv->upgrade(fd, &req, srv->user_data);
+                }
+                atomic_fetch_sub_explicit(&srv->active_upgrades, 1,
+                                          memory_order_acq_rel);
             }
             close(fd);
             continue;

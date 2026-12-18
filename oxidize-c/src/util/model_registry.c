@@ -175,8 +175,13 @@ static void parse_gguf_metadata(OcModelEntry *e)
         e->n_params = u64;
     }
 
-    if (oc_gguf_metadata_get_u32(&f, "tokenizer.ggml.n_tokens", &u32) ||
-        oc_gguf_metadata_get_u32(&f, "llama.vocab_size", &u32)) {
+    /* Standard GGUF files carry the vocab as the tokenizer.ggml.tokens
+     * string array; fall back to explicit count keys when it is absent. */
+    const OcGgufMetadataValue *toks = oc_gguf_metadata_get(&f, "tokenizer.ggml.tokens");
+    if (toks && toks->type == OC_GGUF_MT_ARRAY && toks->v.arr.len <= UINT32_MAX) {
+        e->vocab_size = (uint32_t)toks->v.arr.len;
+    } else if (oc_gguf_metadata_get_u32(&f, "tokenizer.ggml.n_tokens", &u32) ||
+               oc_gguf_metadata_get_u32(&f, "llama.vocab_size", &u32)) {
         e->vocab_size = u32;
     }
 

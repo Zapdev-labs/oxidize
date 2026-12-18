@@ -188,15 +188,22 @@ OcError oc_gguf_writer_add_uint32(OcGgufWriter *w, const char *key,
     if (w->tensor_count > 0) return OC_ERR_INVALID_ARG;
     /* ggml accepts general.alignment only as a u32 power of two, and the
      * data written at finalize() must follow it. */
-    if (strcmp(key, GW_ALIGNMENT_KEY) == 0) {
+    bool is_alignment = strcmp(key, GW_ALIGNMENT_KEY) == 0;
+    if (is_alignment) {
         if (value == 0 || (value & (value - 1)) != 0) return OC_ERR_INVALID_ARG;
-        w->alignment = value;
+        /* Readers honour the first occurrence; a second one would make the
+         * written data disagree with what they use. */
+        if (w->alignment_set) return OC_ERR_INVALID_ARG;
     }
 
     gw_string(w->fp, key);
     gw_u32(w->fp, (uint32_t)OC_GGUF_MT_UINT32);
     gw_u32(w->fp, value);
     w->metadata_count++;
+    if (is_alignment) {
+        w->alignment = value;
+        w->alignment_set = true;
+    }
     return OC_OK;
 }
 

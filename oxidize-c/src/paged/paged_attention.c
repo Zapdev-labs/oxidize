@@ -777,6 +777,8 @@ void oc_paged_attention_head(
         size_t logical = p / block_size;
         if (logical >= n_blocks) break;
         OcBlockId phys = block_table[logical];
+        /* Out-of-pool block ids would read past the K/V regions; skip. */
+        if ((size_t)phys >= n_pool_blocks) continue;
         uint32_t slot = (uint32_t)(p % block_size);
         const float *k = kv_cache + (size_t)phys * block_stride
                        + (size_t)slot * slot_stride
@@ -795,6 +797,8 @@ void oc_paged_attention_head(
         size_t logical = p / block_size;
         if (logical >= n_blocks) break;
         OcBlockId phys = block_table[logical];
+        /* Out-of-pool block ids would read past the K/V regions; skip. */
+        if ((size_t)phys >= n_pool_blocks) continue;
         uint32_t slot = (uint32_t)(p % block_size);
         const float *k = kv_cache + (size_t)phys * block_stride
                        + (size_t)slot * slot_stride

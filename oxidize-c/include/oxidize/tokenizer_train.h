@@ -16,8 +16,8 @@
  *   6. Repeat until: no pair has count >= min_frequency, or max_merges
  *      reached, or max_vocab_size reached.
  *
- * This is NOT a port of a specific Rust module (oxidize-core has no BPE
- * trainer — only loaders/encoders). The API mirrors the Config + Error +
+ * This is a standalone C implementation, not a line-by-line port of
+ * oxidize-core's BpeTokenizer::train. The API mirrors the Config + Error +
  * Struct trinity convention used across the oxidize-c codebase.
  *
  * Usage:

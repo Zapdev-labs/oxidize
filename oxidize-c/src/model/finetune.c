@@ -512,6 +512,39 @@ static void ft_markers(FtLine *line, const OcJson *v)
     for (const OcJson *c = v->child; c; c = c->next) ft_markers(line, c);
 }
 
+/* Lower bound on a value's serialized size: key, string and number text plus
+ * one byte per node. Stops counting once past FT_FIELD_MAX. */
+static size_t ft_size(const OcJson *v)
+{
+    size_t n = 1 + (v->key ? strlen(v->key) : 0);
+    if (v->type == OC_JSON_STRING) n += strlen(v->string);
+    if (v->raw) n += strlen(v->raw);
+    for (const OcJson *c = v->child; c && n <= FT_FIELD_MAX; c = c->next)
+        n += ft_size(c);
+    return n;
+}
+
+/* Every top-level field and every field of each message counts as one field,
+ * including ones the schema ignores, such as metadata. */
+static bool ft_oversize(const OcJson *row)
+{
+    for (const OcJson *f = row->child; f; f = f->next) {
+        if (f->type == OC_JSON_ARRAY && !strcmp(f->key, "messages")) {
+            for (const OcJson *m = f->child; m; m = m->next) {
+                if (m->type != OC_JSON_OBJECT) {
+                    if (ft_size(m) > FT_FIELD_MAX) return true;
+                    continue;
+                }
+                for (const OcJson *mf = m->child; mf; mf = mf->next)
+                    if (ft_size(mf) - 1 - strlen(mf->key) > FT_FIELD_MAX) return true;
+            }
+        } else if (ft_size(f) - 1 - strlen(f->key) > FT_FIELD_MAX) {
+            return true;
+        }
+    }
+    return false;
+}
+
 static const char *ft_string(const OcJson *obj, const char *name)
 {
     const OcJson *v = oc_json_get(obj, name);
@@ -556,6 +589,7 @@ static OcFtOutcome ft_validate(FtLine *line, OcArena *arena, FILE *out)
         if (v && v->type != OC_JSON_STRING) return OC_FT_BAD_SCHEMA;
         if (v && strlen(v->string) > FT_FIELD_MAX) return OC_FT_OVERSIZE;
     }
+    if (ft_oversize(row)) return OC_FT_OVERSIZE;
     if ((messages != NULL) + (user || answer) + (instruction || input || output) +
         (prompt || response) != 1 || oc_json_get(row, "tools") || oc_json_get(row, "tool_calls"))
         return OC_FT_BAD_SCHEMA;

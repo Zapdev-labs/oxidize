@@ -327,7 +327,17 @@ apex-cuda: oxidize-apex-cuda
 oxidize-apex: $(BIN_SRCS) $(APEX_SRC) $(APEX_HEADERS) liboxidize-c.a
 	$(CC) $(APEX_FLAGS) -o $@ $(BIN_SRCS) $(APEX_SRC) liboxidize-c.a $(LDFLAGS)
 
-$(APEX_DIR)/accelerator.cuo: $(APEX_DIR)/accelerator.cu $(APEX_HEADERS) src/compute/quant_tables.h
+# Records APEX_ARCH; rewritten only when it changes, so a new arch rebuilds
+# accelerator.cuo while an unchanged one leaves it up to date.
+APEX_ARCH_STAMP := $(APEX_DIR)/.apex_arch
+$(APEX_ARCH_STAMP): FORCE
+	@echo '$(APEX_ARCH)' | cmp -s - $@ || echo '$(APEX_ARCH)' > $@
+
+.PHONY: FORCE
+FORCE:
+
+$(APEX_DIR)/accelerator.cuo: $(APEX_DIR)/accelerator.cu $(APEX_HEADERS) src/compute/quant_tables.h \
+		$(APEX_ARCH_STAMP)
 	nvcc -O3 -std=c++17 -arch=sm_$(APEX_ARCH) -Xcompiler -fopenmp,-Wall,-Wextra,-Werror -c $< -o $@
 
 oxidize-apex-cuda: $(BIN_SRCS) $(APEX_SRC) $(APEX_HEADERS) liboxidize-c.a $(APEX_DIR)/accelerator.cuo
@@ -364,7 +374,7 @@ oc-vkbench: scripts/oc_vkbench.c $(VK_LIB_OBJS) | $(VK_SPV)
 -include $(VK_LIB_OBJS:.o=.d) oc-vkbench.d
 
 clean:
-	$(RM) oxidize-apex oxidize-apex-cuda $(APEX_DIR)/accelerator.cuo
+	$(RM) oxidize-apex oxidize-apex-cuda $(APEX_DIR)/accelerator.cuo $(APEX_ARCH_STAMP)
 	rm -f $(LIB_OBJS) $(BIN_OBJS) $(ALL_SAN_OBJS) \
 	      $(TEST_SRCS:.c=.o) $(TEST_SRCS:.c=.d) \
 	      $(CUDA_OBJS) \

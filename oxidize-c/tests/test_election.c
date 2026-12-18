@@ -242,6 +242,32 @@ Test(election, receive_vote_increments_count)
     oc_election_free(s);
 }
 
+Test(election, receive_vote_counts_each_voter_once)
+{
+    OcElectionState *s = NULL;
+    cr_assert_eq(oc_election_init(NULL, 1, &s), OC_OK);
+    s->role             = OC_ELECTION_CANDIDATE;
+    s->current_term     = 2;
+    s->n_votes_received = 1;
+    cr_assert_eq(oc_election_receive_vote(s, 7, 2, true), OC_OK);
+    cr_assert_eq(oc_election_receive_vote(s, 7, 2, true), OC_OK);
+    cr_assert_eq(oc_election_receive_vote(s, 7, 2, true), OC_OK);
+    cr_assert_eq(s->n_votes_received, 2u);
+    /* Self and id 0 never add votes. */
+    cr_assert_eq(oc_election_receive_vote(s, 1, 2, true), OC_OK);
+    cr_assert_eq(oc_election_receive_vote(s, 0, 2, true), OC_OK);
+    cr_assert_eq(s->n_votes_received, 2u);
+    cr_assert_eq(oc_election_receive_vote(s, 8, 2, true), OC_OK);
+    cr_assert_eq(s->n_votes_received, 3u);
+
+    /* A new term resets the voter set. */
+    s->current_term     = 3;
+    s->n_votes_received = 1;
+    cr_assert_eq(oc_election_receive_vote(s, 7, 3, true), OC_OK);
+    cr_assert_eq(s->n_votes_received, 2u);
+    oc_election_free(s);
+}
+
 Test(election, receive_vote_ignores_stale_term)
 {
     OcElectionState *s = NULL;

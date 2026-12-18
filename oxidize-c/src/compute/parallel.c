@@ -8,9 +8,9 @@
  * no mutex on the dispatch path — the region body is often only microseconds
  * of work, so a futex round trip per region would cost more than the work
  * itself. Claiming rather than assigning slices means a worker that is
- * parked or preempted at publish time does not pin its slice: whoever is
- * running — including the caller — picks it up, so a single scheduler
- * preemption cannot stall the whole region for a full quantum.
+ * parked or preempted before it claims a slice no longer stalls the region:
+ * whoever is running, including the caller, picks the slice up. A worker
+ * preempted mid-slice still holds that slice until it is rescheduled.
  *
  * Workers spin for a bounded number of iterations before parking on a condvar.
  * Generation and decode are back-to-back regions, so a spinning worker

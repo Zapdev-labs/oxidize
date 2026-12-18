@@ -28,6 +28,8 @@ extern "C" {
 #define OC_ELECTION_DEFAULT_TIMEOUT_MS      5000u
 #define OC_ELECTION_DEFAULT_HEARTBEAT_MS    1000u
 #define OC_ELECTION_DEFAULT_NODE_PRIORITY   0u
+/* Max distinct voters tracked per term; grants beyond this are ignored. */
+#define OC_ELECTION_MAX_VOTERS              64u
 
 /* ─── Types ─────────────────────────────────────────────────────────── */
 
@@ -53,6 +55,11 @@ typedef struct OcElectionState {
     uint32_t          n_votes_received;
     uint64_t          last_heartbeat_ms;
     uint64_t          election_timeout_ms;
+    /* Voters whose grant was counted in `voters_term`, so a duplicate
+     * response from the same voter is counted once. */
+    uint64_t          voters_term;
+    uint32_t          n_voters;
+    uint64_t          voters[OC_ELECTION_MAX_VOTERS];
 } OcElectionState;
 
 /* ─── Config helpers ────────────────────────────────────────────────── */
@@ -95,7 +102,8 @@ OcError oc_election_request_vote(OcElectionState *state,
 
 /* Handle a vote response from `voter_id` at `term`. If we are CANDIDATE,
  * term matches, and the vote was for us (granted=true), increment
- * n_votes_received. If n_votes_received reaches majority (n_peers/2 + 1),
+ * n_votes_received. Only the first grant from each voter per term counts;
+ * grants from voter_id 0 or self_id are ignored. If n_votes_received reaches majority (n_peers/2 + 1),
  * the caller separately transitions via oc_election_become_leader. */
 OcError oc_election_receive_vote(OcElectionState *state,
                                 uint64_t voter_id, uint64_t term,

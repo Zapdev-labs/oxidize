@@ -10,8 +10,10 @@
  * the per-architecture module layout used for GLM, Gemma, and Phi.
  *
  * Port of oxidize-core/src/model/inference.rs::ModelArchitecture::Mistral
- * forward path to the C11 port. Real weight loading and token generation go
- * through oc_model_arch_from_str and the GGUF loader.
+ * forward path to the C11 port. This module is a self-contained f32
+ * reference: callers fill the weight buffers themselves. It is not wired
+ * into the GGUF loader; GGUF Mistral checkpoints (general.architecture
+ * "mistral") are run by the Llama path in llama.c instead.
  *
  * Weight tensor canonical names (after HF → oxidize mapping, same as
  * Llama):
@@ -95,16 +97,21 @@ typedef struct OcMistralModel {
  * success, OC_ERR_INVALID_ARG if `cfg` is NULL. */
 OcError oc_mistral_config_init(OcMistralConfig *cfg);
 
-/* Allocate a stub Mistral model with `cfg` (or defaults if NULL).
- * Weight buffers are allocated and zeroed; layer pointers are wired
- * into the allocated storage so the struct is immediately usable as
- * a scaffold for the real forward pass. Returns OC_OK on success,
- * OC_ERR_OOM on allocation failure, OC_ERR_INVALID_ARG on bad args. */
+/* Allocate a Mistral model with `cfg` (or defaults if NULL). The token
+ * embedding, output norm and LM head buffers are allocated and zeroed;
+ * per-layer weight pointers start NULL and are filled by the caller
+ * before decoding. Returns OC_OK on success, OC_ERR_OOM on allocation
+ * failure, OC_ERR_INVALID_ARG on bad args. */
 OcError oc_mistral_model_init(OcMistralModel *model, const OcMistralConfig *cfg);
 
-/* Stub forward pass: writes zeros into `logits` (length config.vocab_size).
- * `logits` must be a caller-allocated buffer of at least
- * `model->config.vocab_size` floats. Returns OC_OK on success. */
+/* Decode one token: embedding lookup, then per layer RMSNorm, Q/K/V
+ * projection, RoPE, KV-cache append, GQA attention over the sliding
+ * window, and a SwiGLU FFN, followed by the final norm and LM head.
+ * NULL weight pointers are skipped (their projection contributes zeros).
+ * Writes `model->config.vocab_size` floats into caller-allocated `logits`
+ * and advances kv_seq_len. Returns OC_OK on success, OC_ERR_INVALID_ARG
+ * once config.max_position tokens have been decoded, OC_ERR_OOM on
+ * allocation failure. */
 OcError oc_mistral_forward(OcMistralModel *model, uint32_t token, float *logits);
 
 /* Free all heap storage owned by `model` and zero the struct. Safe on

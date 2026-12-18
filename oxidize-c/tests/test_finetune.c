@@ -195,6 +195,37 @@ Test(finetune, mold_counts_oversize_rows)
     cr_assert_eq(d, 1);
 }
 
+Test(finetune, audit_limits_every_field_including_unknown_ones)
+{
+    char dir[64], in[128];
+    ft_tmpdir(dir, sizeof(dir));
+    snprintf(in, sizeof(in), "%s/in.jsonl", dir);
+    FILE *f = fopen(in, "w");
+    cr_assert_not_null(f);
+    const size_t half = ((size_t)1 << 19) + 8;
+    /* Line 1: a metadata object whose strings each fit but sum past 1 MiB.
+     * Line 2: an extra field on a message. Line 3: exactly 1 MiB passes. */
+    fputs("{\"user\":\"q\",\"assistant\":\"a\",\"metadata\":{\"a\":\"", f);
+    for (size_t i = 0; i < half; i++) fputc('x', f);
+    fputs("\",\"b\":\"", f);
+    for (size_t i = 0; i < half; i++) fputc('x', f);
+    fputs("\"}}\n{\"messages\":[{\"role\":\"user\",\"content\":\"q\",\"name\":\"", f);
+    for (size_t i = 0; i < ((size_t)1 << 20) + 1; i++) fputc('x', f);
+    fputs("\"},{\"role\":\"assistant\",\"content\":\"a\"}]}\n", f);
+    fputs("{\"user\":\"q\",\"assistant\":\"a\",\"metadata\":\"", f);
+    for (size_t i = 0; i < ((size_t)1 << 20); i++) fputc('x', f);
+    fputs("\"}\n", f);
+    cr_assert_eq(fclose(f), 0);
+    OcFtAudit r;
+    cr_assert_eq(oc_finetune_audit_dataset(in, &r), OC_OK);
+    cr_assert_eq(r.rows, 3);
+    cr_assert_eq(r.counts[OC_FT_OVERSIZE], 2);
+    cr_assert_eq(r.first_line[OC_FT_OVERSIZE], 1);
+    cr_assert_eq(r.counts[OC_FT_ACCEPTED], 1);
+    cr_assert_eq(r.first_line[OC_FT_ACCEPTED], 3);
+    unlink(in); rmdir(dir);
+}
+
 Test(finetune, audit_and_mold_share_all_row_decisions)
 {
     char dir[64], in[128], out[128];

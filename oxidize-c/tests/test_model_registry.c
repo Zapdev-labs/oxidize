@@ -3,6 +3,7 @@
 
 #include <criterion/criterion.h>
 #include "oxidize/model_registry.h"
+#include "oxidize/gguf_writer.h"
 
 #include <dirent.h>
 #include <stdio.h>
@@ -382,4 +383,27 @@ Test(model_registry, stats_null)
     OcModelRegistryStats st;
     oc_model_registry_stats(NULL, &st);
     cr_assert_eq(st.total_models, 0);
+}
+
+/* ─── GGUF metadata ─────────────────────────────────────────────────────── */
+
+Test(model_registry, vocab_size_from_tokens_array)
+{
+    make_tmpdir();
+    char p[512];
+    snprintf(p, sizeof(p), "%s/vocab.gguf", tmpdir);
+    OcGgufWriter w;
+    cr_assert_eq(oc_gguf_writer_init(p, "llama", &w), OC_OK);
+    const char *toks[] = {"<s>", "</s>", "a"};
+    cr_assert_eq(oc_gguf_writer_add_array_string(&w, "tokenizer.ggml.tokens", toks, 3), OC_OK);
+    cr_assert_eq(oc_gguf_writer_finalize(&w), OC_OK);
+    oc_gguf_writer_free(&w);
+
+    OcModelRegistry reg;
+    cr_assert_eq(oc_model_registry_init(&reg, NULL, 4), OC_OK);
+    cr_assert_eq(oc_model_registry_add(&reg, p), OC_OK);
+    cr_assert_eq(reg.count, 1);
+    cr_assert_eq(reg.entries[0].vocab_size, 3u);
+    oc_model_registry_free(&reg);
+    cleanup_tmpdir();
 }

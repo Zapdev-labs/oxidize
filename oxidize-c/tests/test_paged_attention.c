@@ -538,3 +538,24 @@ Test(paged, attention_kernel_v_region_follows_whole_pool)
     cr_assert_float_eq(out[0], 7.0f, 1e-6f);
     cr_assert_float_eq(out[1], 9.0f, 1e-6f);
 }
+
+Test(paged, attention_kernel_skips_out_of_pool_block)
+{
+    /* Logical block 1 maps to physical block 9 in a 2-block pool; its
+     * tokens must be skipped instead of read past the V region. */
+    enum { BS = 1, NKV = 1, HD = 2, POOL = 2 };
+    const size_t block_stride = BS * NKV * HD;
+    const size_t v_base = POOL * block_stride;
+    float kv[2 * POOL * BS * NKV * HD];
+    memset(kv, 0, sizeof(kv));
+    kv[v_base + 0] = 3.0f; /* V block 0 slot 0 = [3, 4] */
+    kv[v_base + 1] = 4.0f;
+
+    OcBlockId block_table[] = {0, 9};
+    float q[HD] = {1.0f, 0.0f};
+    float out[HD] = {0.0f, 0.0f};
+    oc_paged_attention_head(kv, block_table, 2, POOL, q, 0, NKV, HD, BS, 2, out);
+
+    cr_assert_float_eq(out[0], 3.0f, 1e-6f);
+    cr_assert_float_eq(out[1], 4.0f, 1e-6f);
+}

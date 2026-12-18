@@ -62,22 +62,26 @@ float oc_rope_apply_ntk(float freq, uint32_t pos, float scale,
     return freq / alpha;
 }
 
-int oc_rope_yarn_find_correction_dim(int dim, const OcRopeScalingConfig *cfg)
-{
-    if (!cfg) return 0;
-    /* Matches Rust: n_dims * ln(orig_ctx / (n_rot * 2*PI)) / (2 * ln(base))
-     * where n_rot = beta_fast or beta_slow, base = 10000 (theta). */
-    float n_rot = cfg->beta_fast;
-    float base = 10000.0f;
-    float ratio = (float)cfg->original_max_pos / (n_rot * 2.0f * 3.14159265f);
-    if (ratio <= 0.0f) return 0;
-    return (int)((float)dim * logf(ratio) / (2.0f * logf(base)));
-}
-
+/* corr(n_rot) = dim * ln(orig_ctx / (n_rot * 2*PI)) / (2 * ln(base)), the
+ * single copy of the YaRN correction-dim formula (matches Rust). */
 static float yarn_corr_dim(int dim, uint32_t orig_ctx, float n_rot, float base)
 {
     return (float)dim * logf((float)orig_ctx / (n_rot * 2.0f * 3.14159265f)) /
            (2.0f * logf(base));
+}
+
+int oc_rope_yarn_find_correction_dim(int dim, const OcRopeScalingConfig *cfg)
+{
+    if (!cfg) return 0;
+    /* n_rot = beta_fast, base = 10000 (theta). */
+    float ratio = (float)cfg->original_max_pos /
+                  (cfg->beta_fast * 2.0f * 3.14159265f);
+    if (ratio <= 0.0f) return 0;
+    float corr = yarn_corr_dim(dim, cfg->original_max_pos, cfg->beta_fast,
+                               10000.0f);
+    /* Out-of-range floats make the int conversion UB. */
+    if (!(fabsf(corr) < 2147483520.0f)) return 0;
+    return (int)corr;
 }
 
 void oc_rope_yarn_find_correction_range(int *lo, int *hi, int dim, float base,
@@ -187,16 +191,11 @@ OcError oc_rope_apply(const OcRopeScalingConfig *cfg, uint32_t pos,
         float freq_scale = 1.0f / cfg->scale_factor;
         float mscale = oc_rope_yarn_mscale(cfg->scale_factor);
 
-        /* Compute correction range using the same formula as Rust. */
-        float ratio_fast = (float)cfg->original_max_pos /
-                           (cfg->beta_fast * 2.0f * 3.14159265f);
-        float ratio_slow = (float)cfg->original_max_pos /
-                           (cfg->beta_slow * 2.0f * 3.14159265f);
-        float base_log = 2.0f * logf(base_freq);
-        float corr_lo = floorf((float)dim * logf(ratio_fast) / base_log);
-        float corr_hi = ceilf((float)dim * logf(ratio_slow) / base_log);
-        if (corr_lo < 0.0f) corr_lo = 0.0f;
-        if (corr_hi > (float)dim - 1.0f) corr_hi = (float)dim - 1.0f;
+        int lo_i, hi_i;
+        oc_rope_yarn_find_correction_range(&lo_i, &hi_i, (int)dim, base_freq,
+                                           cfg);
+        float corr_lo = (float)lo_i;
+        float corr_hi = (float)hi_i;
         float denom = corr_hi - corr_lo;
 
         float freq = 1.0f;

@@ -194,7 +194,8 @@ OcError oc_model_config_validate(const OcModelConfig *cfg)
     if (cfg->n_kv_heads == 0) return OC_ERR_INVALID_ARG;
     if (cfg->n_kv_heads > cfg->n_heads) return OC_ERR_INVALID_ARG;
     if (cfg->head_dim == 0) {
-        /* head_dim is derived as hidden_dim / n_heads. */
+        /* Callers derive head_dim as hidden_dim / n_heads; only check
+         * that the division is exact. */
         if (cfg->hidden_dim % cfg->n_heads != 0) return OC_ERR_INVALID_ARG;
     }
     if (cfg->n_expert > 0) {

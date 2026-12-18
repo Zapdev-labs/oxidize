@@ -703,3 +703,16 @@ Test(gguf_writer, general_alignment_must_be_u32_power_of_two)
     oc_gguf_writer_free(&w);
     unlink(path);
 }
+
+Test(gguf_writer, general_alignment_rejects_repeat)
+{
+    const char *path = make_temp_path("align_twice.gguf");
+    OcGgufWriter w;
+    cr_assert_eq(oc_gguf_writer_init(path, "llama", &w), OC_OK);
+    cr_assert_eq(oc_gguf_writer_add_uint32(&w, "general.alignment", 64), OC_OK);
+    cr_assert_eq(oc_gguf_writer_add_uint32(&w, "general.alignment", 128), OC_ERR_INVALID_ARG);
+    cr_assert_eq(w.alignment, 64u);
+    cr_assert_eq(w.metadata_count, 2, "rejected repeat must not be written");
+    oc_gguf_writer_free(&w);
+    unlink(path);
+}

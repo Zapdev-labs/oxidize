@@ -74,6 +74,7 @@ typedef struct OcGgufWriter {
      * all tensor info entries precede the data section. */
     void *pending;
     uint32_t alignment;        /* tensor data alignment (general.alignment)   */
+    bool     alignment_set;    /* general.alignment already written           */
     bool     finalized;        /* true after finalize() — further writes error */
     bool     owns_fp;          /* true when we fopen'd fp (not caller-provided) */
 } OcGgufWriter;
@@ -96,10 +97,12 @@ OcError oc_gguf_writer_init(const char *path, const char *arch_name,
  * add_tensor() (metadata precedes tensor info in the GGUF layout).
  *
  * `general.alignment` is accepted only through add_uint32() with a power of
- * two, and sets the tensor data alignment (as in ggml's gguf.cpp).
+ * two, and sets the tensor data alignment (as in ggml's gguf.cpp). It may be
+ * written once; readers use the first occurrence, so a repeat is rejected.
  *
  * Returns OC_OK, OC_ERR_IO, OC_ERR_INVALID_ARG (NULL writer / NULL key /
- * writer finalized / tensors already added / invalid general.alignment). */
+ * writer finalized / tensors already added / invalid or repeated
+ * general.alignment). */
 
 OcError oc_gguf_writer_add_string(OcGgufWriter *w, const char *key,
                                   const char *value);

@@ -20,7 +20,10 @@
  * HuggingFace's API is HTTPS-only in production, but for the dependency-
  * free C11 port (and for testability), the client speaks plain HTTP/1.1
  * over TCP. The host:port are configurable via OcHfConfig::api_base so a
- * caller can point at an HTTPS-terminating proxy or a local mirror. This
+ * caller can point at an HTTPS-terminating proxy or a local mirror. The
+ * API token is only sent when the connected peer is a loopback address
+ * (a local TLS-terminating proxy); requests to any other plaintext host go
+ * out anonymously so the token never crosses the network in cleartext. This
  * mirrors how `mesh.c` and `http.c` keep the dependency surface to libc +
  * libpthread only.
  *
@@ -49,7 +52,8 @@ extern "C" {
 
 /* Default HuggingFace API base. The client refuses https:// URLs (see the
  * file-level comment about TLS), so callers set api_base to an http://
- * TLS-terminating proxy or mirror. */
+ * endpoint: a TLS-terminating proxy on loopback (the only kind that
+ * receives api_token) or a public mirror used anonymously. */
 #define OC_HF_DEFAULT_API_BASE "https://huggingface.co"
 
 /* Default revision (branch) used when none is specified. */
@@ -78,7 +82,8 @@ extern "C" {
  * disable filtering (return all .gguf files). */
 typedef struct OcHfConfig {
     char cache_dir[OC_HF_MAX_CACHE_DIR]; /* "" → default ~/.cache/oxidize/hf */
-    char api_token[256];                 /* Bearer token; "" → anonymous   */
+    char api_token[256];                 /* Bearer token; "" → anonymous.
+                                          * Sent to loopback peers only.  */
     char repo_id[OC_HF_MAX_REPO_ID];     /* e.g. "Qwen/Qwen2-7B-Instruct"  */
     char revision[64];                   /* "" → "main"                    */
     char quant_type[OC_HF_MAX_QUANT_TYPE]; /* e.g. "Q4_K_M"; "" → any     */

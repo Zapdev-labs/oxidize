@@ -234,7 +234,11 @@ OcError oc_realtime_send_event(OcRealtimeSession *sess,
     }
     size_t n = oc_realtime_format_event(ev, payload, buf, sizeof(buf));
     if (n == 0) return OC_ERR_INTERNAL;
-    return oc_ws_send_text(sess->ws, buf);
+    OcError e = oc_ws_send_text(sess->ws, buf);
+    /* A failed or timed-out write may leave a partial frame on the wire;
+     * the stream is unusable, so end the session. */
+    if (e == OC_ERR_IO) sess->closed = true;
+    return e;
 }
 
 /* ─── Text generation (mirrors openai.c loop) ──────────────────────────────── */
@@ -301,15 +305,18 @@ static OcError generate_text_response(OcRealtimeSession *sess,
         char *piece = NULL;
         if (oc_tokenizer_decode(sess->tokenizer, &tok, 1, &piece) == OC_OK &&
             piece != NULL) {
-            oc_realtime_send_event(sess, OC_RT_TEXT_DELTA, piece);
+            OcError se = oc_realtime_send_event(sess, OC_RT_TEXT_DELTA, piece);
             free(piece);
+            /* Peer gone or stalled past the send timeout: stop generating
+             * so the inference lock is released. */
+            if (se == OC_ERR_IO) break;
         }
         if (oc_llama_forward(&sess->llama_sess, tok,
                              sess->llama_sess.logits) != OC_OK) {
             break;
         }
     }
-    oc_realtime_send_event(sess, OC_RT_SPEECH_STOPPED, NULL);
+    if (!sess->closed) oc_realtime_send_event(sess, OC_RT_SPEECH_STOPPED, NULL);
     free(ids);
     return OC_OK;
 }

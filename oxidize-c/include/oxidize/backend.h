@@ -77,7 +77,8 @@ OcError oc_backend_detect_all(OcBackendInfo *out, uint32_t *n_out,
 
 /* Initialize a backend instance for the given type. On success,
  * `backend->initialized` is true and `backend->user_data` may hold
- * backend-specific context. Returns OC_ERR_BACKEND if the backend is not
+ * backend-specific context (for OC_BACKEND_VULKAN, a live `OcVk *` owned by
+ * the backend and released by oc_backend_free()). Returns OC_ERR_BACKEND if the backend is not
  * available, OC_ERR_INVALID_ARG if `backend` is NULL. */
 OcError oc_backend_init(OcBackend *backend, OcBackendType type);
 
@@ -86,7 +87,8 @@ OcError oc_backend_init(OcBackend *backend, OcBackendType type);
 void oc_backend_free(OcBackend *backend);
 
 /* Quick availability check for a backend type. Returns false for unknown
- * types. Does not allocate. */
+ * types. Does not allocate on repeat calls: the first Vulkan check opens and
+ * releases a device once, and the result is cached for the process. */
 bool oc_backend_is_available(OcBackendType type);
 
 /* Return the best available backend type, preferring GPU backends (CUDA,

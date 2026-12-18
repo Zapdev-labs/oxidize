@@ -201,7 +201,8 @@ void    oc_scheduler_invalidate_prefix_cache(OcScheduler *sched);
  *   block_table : maps logical → physical blocks
  *   n_blocks    : number of entries in block_table
  *   n_pool_blocks : physical blocks in each kv_cache region (the pool's
- *                 num_blocks)
+ *                 num_blocks); tokens in blocks with id >= n_pool_blocks
+ *                 are skipped
  *   q           : query vector [head_dim]
  *   n_kv_heads  : number of KV heads (for GQA, q_head maps to kv_head = q_head / group_size)
  *   kv_head     : which KV head to attend to

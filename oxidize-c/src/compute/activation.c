@@ -6,6 +6,7 @@
  */
 #include "oxidize/activation.h"
 #include "oxidize/attn_kernels.h"
+#include "oxidize/rope_scaling.h"
 
 #include <math.h>
 
@@ -364,16 +365,15 @@ void oc_apply_rope_yarn_scaled_f32(const float *in, float *out, size_t head_dim,
      * softmax scale -- and for LongCat (both terms 1) the RoPE share is
      * exactly 1.0, so baking 1.4787 in here would double-count against the
      * mscale_all_dim^2 already folded into the attention scale. */
-    /* Compute correction range.
-     * corr_dim(n_dims, orig_ctx, n_rot, base) =
-     *   n_dims * ln(orig_ctx / (n_rot * 2*PI)) / (2 * ln(base)) */
-    float base_log = 2.0f * logf(theta);
-    float ratio_fast = (float)yarn_orig_ctx / (32.0f * 2.0f * 3.14159265f);
-    float ratio_slow = (float)yarn_orig_ctx / (1.0f * 2.0f * 3.14159265f);
-    float corr_lo = floorf((float)rope_len * logf(ratio_fast) / base_log);
-    float corr_hi = ceilf((float)rope_len * logf(ratio_slow) / base_log);
-    if (corr_lo < 0.0f) corr_lo = 0.0f;
-    if (corr_hi > (float)rope_len - 1.0f) corr_hi = (float)rope_len - 1.0f;
+    /* Correction range with beta_fast = 32, beta_slow = 1. */
+    OcRopeScalingConfig yarn_cfg;
+    oc_rope_config_init(&yarn_cfg);
+    yarn_cfg.original_max_pos = yarn_orig_ctx;
+    int lo_i, hi_i;
+    oc_rope_yarn_find_correction_range(&lo_i, &hi_i, (int)rope_len, theta,
+                                       &yarn_cfg);
+    float corr_lo = (float)lo_i;
+    float corr_hi = (float)hi_i;
     float denom = corr_hi - corr_lo;
 
     float pos_f = (float)position;

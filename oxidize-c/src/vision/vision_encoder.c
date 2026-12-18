@@ -364,9 +364,9 @@ OcError oc_vision_encoder_encode(OcVisionEncoder *encoder,
 OcError oc_vision_encoder_patch_embed(OcVisionEncoder *encoder,
                                      const OcImagePatch *image,
                                      float **out_patches,
-                                     size_t *out_n_patches)
+                                     size_t *out_n_floats)
 {
-    if (!encoder || !image || !out_patches || !out_n_patches) {
+    if (!encoder || !image || !out_patches || !out_n_floats) {
         return OC_ERR_INVALID_ARG;
     }
     if (!encoder->initialized) return OC_ERR_INVALID_ARG;
@@ -375,7 +375,7 @@ OcError oc_vision_encoder_patch_embed(OcVisionEncoder *encoder,
         return OC_ERR_INVALID_ARG;
     }
     *out_patches = NULL;
-    *out_n_patches = 0;
+    *out_n_floats = 0;
 
     OcVisionEncoderConfig *cfg = &encoder->config;
     uint32_t n_patches = vision_n_patches(cfg);
@@ -412,7 +412,7 @@ OcError oc_vision_encoder_patch_embed(OcVisionEncoder *encoder,
     }
 
     *out_patches = out;
-    *out_n_patches = n;
+    *out_n_floats = n;
     return OC_OK;
 }
 

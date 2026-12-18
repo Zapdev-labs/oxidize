@@ -76,16 +76,19 @@ typedef struct OcRealtimeSession {
 
 /* Initialize a realtime session bound to an open WebSocket session + a
  * loaded model/tokenizer. `model`/`tokenizer` may be NULL (the session
- * will respond with error events). The KV cache type is the server
- * default, oc_llama_select_kv_type(model->cfg.n_ctx, NULL). Returns OC_OK
- * or OC_ERR_OOM. */
+ * will respond with error events). With a model, the KV cache type is the
+ * server default, oc_llama_select_kv_type(model->cfg.n_ctx, NULL); with a
+ * NULL model no KV cache is allocated (OC_KV_F32 is passed and ignored).
+ * Returns OC_OK, OC_ERR_INVALID_ARG (NULL `sess` or `ws`), OC_ERR_OOM, or
+ * an error from oc_llama_session_init_kv. */
 OcError oc_realtime_session_init(OcRealtimeSession *sess,
                                  OcWsSession *ws,
                                  OcLlamaModel *model,
                                  OcTokenizer *tokenizer);
 
 /* As oc_realtime_session_init, with an explicit KV cache type (for a
- * server started with --kv-type or a tuning plan). */
+ * server started with --kv-type or a tuning plan). `kv_type` is ignored
+ * when `model` is NULL. Same return values. */
 OcError oc_realtime_session_init_kv(OcRealtimeSession *sess,
                                     OcWsSession *ws,
                                     OcLlamaModel *model,

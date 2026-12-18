@@ -262,9 +262,9 @@ void oc_streaming_detok_reset(OcStreamingDetokenizer *sd);
 /* ─── Token healing ──────────────────────────────────────────────────────
  *
  * "Heals" a token sequence by re-tokenizing it into its canonical form.
- * This is useful when the last token in a prompt is a partial word;
- * healing finds a longer token that extends the last few tokens into a
- * complete word, reducing generation artifacts.
+ * Every run of non-special ids is decoded and re-encoded as a whole, so a
+ * non-canonical split anywhere in the run (for example a prompt that ends
+ * in a partial word) is replaced by the tokenizer's own encoding.
  */
 
 /* Decode and re-encode each maximal run of non-special ids; special ids pass

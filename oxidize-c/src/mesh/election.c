@@ -159,7 +159,6 @@ OcError oc_election_receive_vote(OcElectionState *state,
                                 bool granted)
 {
     if (!state) return OC_ERR_INVALID_ARG;
-    (void)voter_id; /* votes are counted, not deduplicated per voter */
 
     /* Ignore responses from older terms. */
     if (term < state->current_term) {
@@ -181,9 +180,29 @@ OcError oc_election_receive_vote(OcElectionState *state,
         return OC_OK;
     }
 
-    if (granted) {
-        state->n_votes_received += 1;
+    if (!granted) {
+        return OC_OK;
     }
+    /* The self-vote is counted at candidacy; 0 is "no node". */
+    if (voter_id == 0 || voter_id == state->self_id) {
+        return OC_OK;
+    }
+
+    /* Count each voter once per term. */
+    if (state->voters_term != state->current_term) {
+        state->voters_term = state->current_term;
+        state->n_voters    = 0;
+    }
+    for (uint32_t i = 0; i < state->n_voters; i++) {
+        if (state->voters[i] == voter_id) {
+            return OC_OK;
+        }
+    }
+    if (state->n_voters >= OC_ELECTION_MAX_VOTERS) {
+        return OC_OK;
+    }
+    state->voters[state->n_voters++] = voter_id;
+    state->n_votes_received += 1;
     return OC_OK;
 }
 

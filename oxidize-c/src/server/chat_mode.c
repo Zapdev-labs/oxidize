@@ -197,9 +197,14 @@ OcError oc_chat_process_input(OcLlamaModel *model, OcTokenizer *tok,
     /* Append assistant response to history. */
     char *a_role = strdup("assistant");
     char *a_content = strdup(response);
-    if (!a_role || !a_content ||
-        oc_chat_history_append(h, a_role, a_content) != OC_OK) {
+    e = (!a_role || !a_content) ? OC_ERR_OOM
+                                : oc_chat_history_append(h, a_role, a_content);
+    if (e != OC_OK) {
+        /* Without the assistant turn the history no longer matches what
+         * the user saw; report it like the user-message path does. */
         free(a_role); free(a_content);
+        free(response);
+        return e;
     }
 
     *out_response = response;

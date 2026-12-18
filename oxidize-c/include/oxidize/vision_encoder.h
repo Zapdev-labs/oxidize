@@ -109,11 +109,11 @@ OcError oc_vision_encoder_encode(OcVisionEncoder *encoder,
 /* Extract patches from an image patch grid into n_patches *
  * (patch_size^2 * channels) floats; pixels outside the image are 0.
  * `*out_patches` is heap-allocated and owned by the caller.
- * `*out_n_patches` is the number of floats written. */
+ * `*out_n_floats` is the number of floats written. */
 OcError oc_vision_encoder_patch_embed(OcVisionEncoder *encoder,
                                      const OcImagePatch *image,
                                      float **out_patches,
-                                     size_t *out_n_patches);
+                                     size_t *out_n_floats);
 
 /* Free the encoder and its owned weights. Safe on NULL / already-freed. */
 void oc_vision_encoder_free(OcVisionEncoder *encoder);

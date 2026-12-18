@@ -84,7 +84,8 @@ void oc_kv_cache_clear(OcKvCache *cache);
  * a no-op. Returns OC_ERR_INVALID_ARG for bad args or n > capacity. */
 OcError oc_kv_cache_truncate(OcKvCache *cache, uint32_t n);
 
-/* Current token count. Returns 0 on NULL. */
+/* Most rows appended to any layer (layers can briefly differ mid-forward).
+ * Returns 0 on NULL. */
 uint32_t oc_kv_cache_n_tokens(const OcKvCache *cache);
 
 /* Max token capacity. Returns 0 on NULL. */

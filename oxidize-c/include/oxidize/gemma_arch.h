@@ -87,8 +87,9 @@ typedef struct OcGemmaModel {
     float          *output;      /* [vocab_size, hidden_dim]            */
     /* Decode KV cache, [n_layers][kv_cache_cap][n_kv_heads * head_dim],
      * allocated by the first forward and freed by oc_gemma_free().
-     * kv_cache_cap is config.max_position; once that many tokens are
-     * decoded the forward returns OC_ERR_INVALID_ARG. */
+     * kv_cache_cap starts at 16 positions and doubles (preserving decoded
+     * rows) as kv_seq_len advances, capped at config.max_position; once
+     * that many tokens are decoded the forward returns OC_ERR_INVALID_ARG. */
     float          *kv_cache_k;
     float          *kv_cache_v;
     size_t          kv_cache_cap;

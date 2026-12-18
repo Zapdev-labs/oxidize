@@ -189,8 +189,10 @@ OcError oc_gen_run(void *model_ptr,
     if (callback) callback(token, NULL, user);
 
     if (cfg->stop_on_eos && token == 0) {
+        /* Nothing was decoded: the run time is all prefill. */
         result->stopped_on_eos = true;
-        result->tokens_per_sec = 1.0 / result->prefill_time_sec;
+        result->eval_time_sec = result->prefill_time_sec;
+        result->tokens_per_sec = 0.0;
         return OC_OK;
     }
 
@@ -292,8 +294,10 @@ OcError oc_gen_run_mtp(void *model_ptr,
     if (callback) callback(token, NULL, user);
 
     if (cfg->stop_on_eos && token == 0) {
+        /* Nothing was decoded: the run time is all prefill. */
         result->stopped_on_eos = true;
-        result->tokens_per_sec = 1.0 / result->prefill_time_sec;
+        result->eval_time_sec = result->prefill_time_sec;
+        result->tokens_per_sec = 0.0;
         return OC_OK;
     }
 

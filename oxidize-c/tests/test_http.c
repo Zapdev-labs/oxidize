@@ -429,3 +429,111 @@ Test(http, unknown_path_returns_404)
     oc_http_server_stop(&srv);
     oc_http_server_join(&srv);
 }
+
+/* ─── WebSocket upgrade gating ─────────────────────────────────────────── */
+
+Test(http, origin_policy_allows_non_browser_loopback_and_same_origin)
+{
+    cr_assert(oc_http_origin_allowed(NULL, "example.com:8080"));
+    cr_assert(oc_http_origin_allowed("http://localhost:3000", "10.0.0.2:8080"));
+    cr_assert(oc_http_origin_allowed("http://127.0.0.1", NULL));
+    cr_assert(oc_http_origin_allowed("http://[::1]:5173", NULL));
+    cr_assert(oc_http_origin_allowed("https://box.lan:8080", "box.lan:8080"));
+    cr_assert_not(oc_http_origin_allowed("https://evil.example", "127.0.0.1:8080"));
+    cr_assert_not(oc_http_origin_allowed("http://box.lan:9999", "box.lan:8080"));
+    cr_assert_not(oc_http_origin_allowed("http://localhost.evil.example", NULL));
+    cr_assert_not(oc_http_origin_allowed("http://127.0.0.1.evil.example", NULL));
+    cr_assert_not(oc_http_origin_allowed("null", "127.0.0.1:8080"));
+}
+
+static void ws_hold_until_eof(int fd, const OcHttpRequest *req, void *user_data)
+{
+    (void)req; (void)user_data;
+    char b[64];
+    while (read(fd, b, sizeof(b)) > 0) {}
+}
+
+static int ws_connect(uint16_t port)
+{
+    int fd = socket(AF_INET, SOCK_STREAM, 0);
+    cr_assert_geq(fd, 0);
+    struct sockaddr_in addr;
+    memset(&addr, 0, sizeof(addr));
+    addr.sin_family = AF_INET;
+    addr.sin_port = htons(port);
+    inet_pton(AF_INET, "127.0.0.1", &addr.sin_addr);
+    for (int i = 0; i < 50; i++) {
+        if (connect(fd, (struct sockaddr *)&addr, sizeof(addr)) == 0) return fd;
+        usleep(10 * 1000);
+    }
+    cr_assert_fail("connect failed");
+    return -1;
+}
+
+static void start_ws_server(OcHttpServer *srv, TestState *st, size_t n_threads)
+{
+    memset(srv, 0, sizeof(*srv));
+    oc_http_server_set_upgrade_handler(srv, "/ws", ws_hold_until_eof);
+    cr_assert_eq(oc_http_server_start_configured("127.0.0.1", 0, n_threads,
+                                                 test_handler, st, srv), OC_OK);
+}
+
+#define WS_REQ(extra) \
+    "GET /ws HTTP/1.1\r\nHost: 127.0.0.1\r\nUpgrade: websocket\r\n" \
+    "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n" \
+    "Sec-WebSocket-Version: 13\r\n" extra "\r\n"
+
+Test(http, upgrade_requires_connection_upgrade_token)
+{
+    TestState st = {0};
+    OcHttpServer srv;
+    start_ws_server(&srv, &st, 2);
+    size_t len;
+    const char *no_conn = WS_REQ("");
+    char *resp = send_request(srv.port, no_conn, strlen(no_conn), &len);
+    cr_assert(strstr(resp, "404 Not Found") != NULL, "got:\n%s", resp);
+    free(resp);
+    const char *list = WS_REQ("Connection: keep-alive, Upgrade\r\n");
+    resp = send_request(srv.port, list, strlen(list), &len);
+    cr_assert(strncmp(resp, "HTTP/1.1 101", 12) == 0, "got:\n%s", resp);
+    free(resp);
+    http_shutdown(&srv, -1);
+}
+
+Test(http, upgrade_rejects_cross_origin_browser)
+{
+    TestState st = {0};
+    OcHttpServer srv;
+    start_ws_server(&srv, &st, 2);
+    size_t len;
+    const char *req = WS_REQ("Connection: Upgrade\r\nOrigin: https://evil.example\r\n");
+    char *resp = send_request(srv.port, req, strlen(req), &len);
+    cr_assert(strstr(resp, "403 Forbidden") != NULL, "got:\n%s", resp);
+    free(resp);
+    http_shutdown(&srv, -1);
+}
+
+Test(http, upgrades_leave_a_worker_for_http)
+{
+    TestState st = {0};
+    OcHttpServer srv;
+    start_ws_server(&srv, &st, 2);
+    const char *req = WS_REQ("Connection: Upgrade\r\n");
+    int held = ws_connect(srv.port);
+    cr_assert_eq(write(held, req, strlen(req)), (ssize_t)strlen(req));
+    char hs[256];
+    ssize_t rd = read(held, hs, sizeof(hs) - 1);
+    cr_assert_gt(rd, 0);
+    hs[rd] = '\0';
+    cr_assert(strncmp(hs, "HTTP/1.1 101", 12) == 0, "got:\n%s", hs);
+
+    size_t len;
+    char *resp = send_request(srv.port, req, strlen(req), &len);
+    cr_assert(strstr(resp, "503 Service Unavailable") != NULL, "got:\n%s", resp);
+    free(resp);
+    const char *get = "GET /v1/models HTTP/1.1\r\nHost: localhost\r\n\r\n";
+    resp = send_request(srv.port, get, strlen(get), &len);
+    cr_assert(strstr(resp, "200 OK") != NULL, "got:\n%s", resp);
+    free(resp);
+    http_shutdown(&srv, held);
+}

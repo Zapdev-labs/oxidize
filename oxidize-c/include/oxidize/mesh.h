@@ -65,11 +65,14 @@ OcError oc_mesh_listen(OcMesh *mesh);
 /* Connect to a leader node. */
 OcError oc_mesh_connect(OcMesh *mesh, const char *addr);
 
-/* Broadcast a tensor shard to all peers. */
+/* Intended to broadcast a tensor shard to all peers. Not implemented yet:
+ * validates arguments and accepts pending connections, but sends no data. */
 OcError oc_mesh_broadcast(OcMesh *mesh, const void *data, size_t len,
                           uint32_t layer_idx);
 
-/* Gather results from all peers (all-reduce style). */
+/* Intended to all-reduce `data` across peers. Not implemented yet:
+ * validates arguments and accepts pending connections, but performs no
+ * reduction, so `data` is returned unchanged. */
 OcError oc_mesh_allreduce(OcMesh *mesh, float *data, size_t len);
 
 /* Number of registered peers, including self and offline peers. */

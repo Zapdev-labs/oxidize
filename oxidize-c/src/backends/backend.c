@@ -11,6 +11,7 @@
 #include "oxidize/cuda.h"
 #include "oxidize/vk.h"
 
+#include <pthread.h>
 #include <stdio.h>
 #include <string.h>
 
@@ -42,6 +43,25 @@ static void fill_info(OcBackendInfo *info, OcBackendType type)
 
 /* ─── Detection ─────────────────────────────────────────────────────── */
 
+/* Opening a Vulkan device is expensive (instance + device + queues), so the
+ * availability probe runs once per process and its result is cached. The
+ * device's VRAM size is captured before the probe context is released.
+ * oc_vk_init always fails in builds without OC_VULKAN. */
+static pthread_once_t vk_probe_once = PTHREAD_ONCE_INIT;
+static bool     vk_probe_available;
+static uint64_t vk_probe_vram;
+
+static void vk_probe_run(void)
+{
+    OcVk *vk = NULL;
+    if (oc_vk_init(&vk) == OC_OK) {
+        vk_probe_available = true;
+        const OcVkInfo *vi = oc_vk_info(vk);
+        if (vi) vk_probe_vram = vi->heap_device;
+    }
+    oc_vk_free(vk);
+}
+
 OcError oc_backend_detect(OcBackendType type, OcBackendInfo *out)
 {
     if (!out) return OC_ERR_INVALID_ARG;
@@ -66,16 +86,15 @@ OcError oc_backend_detect(OcBackendType type, OcBackendInfo *out)
         out->available = false;
 #endif
         break;
-    case OC_BACKEND_VULKAN: {
-        /* oc_vk_init always fails in builds without OC_VULKAN. */
-        OcVk *vk = NULL;
-        if (oc_vk_init(&vk) == OC_OK) {
+    case OC_BACKEND_VULKAN:
+        pthread_once(&vk_probe_once, vk_probe_run);
+        if (vk_probe_available) {
             out->available = true;
+            /* oc_vk_init opens exactly one device (OC_VK_DEVICE picks it). */
             out->device_count = 1;
+            out->vram_bytes = vk_probe_vram;
         }
-        oc_vk_free(vk);
         break;
-    }
     case OC_BACKEND_METAL:
         /* Metal is macOS-only; the C11 port does not link Metal frameworks. */
         out->available = false;
@@ -121,7 +140,21 @@ OcError oc_backend_init(OcBackend *backend, OcBackendType type)
 
     if (!backend->info.available) return OC_ERR_BACKEND;
 
-    /* No backend allocates a context here; user_data stays NULL. */
+    if (type == OC_BACKEND_VULKAN) {
+        /* Vulkan holds a live device context in user_data (an OcVk *),
+         * released by oc_backend_free(). */
+        OcVk *vk = NULL;
+        e = oc_vk_init(&vk);
+        if (e != OC_OK) {
+            oc_vk_free(vk);
+            memset(backend, 0, sizeof(*backend));
+            return OC_ERR_BACKEND;
+        }
+        const OcVkInfo *vi = oc_vk_info(vk);
+        if (vi) backend->info.vram_bytes = vi->heap_device;
+        backend->user_data = vk;
+    }
+    /* Other backends allocate no context; user_data stays NULL. */
     backend->initialized = true;
     return OC_OK;
 }
@@ -129,7 +162,8 @@ OcError oc_backend_init(OcBackend *backend, OcBackendType type)
 void oc_backend_free(OcBackend *backend)
 {
     if (!backend) return;
-    /* oc_backend_init() never sets user_data, so there is nothing to free. */
+    if (backend->initialized && backend->type == OC_BACKEND_VULKAN)
+        oc_vk_free((OcVk *)backend->user_data);
     memset(backend, 0, sizeof(*backend));
 }
 

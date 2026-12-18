@@ -6,6 +6,7 @@
 #include "oxidize/flash_attention.h"
 
 #include <math.h>
+#include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -95,6 +96,62 @@ fail:
     return OC_ERR_OOM;
 }
 
+/* Ensure the decode KV cache holds at least `need` positions. Capacity
+ * grows geometrically (16, 32, 64, ...) up to config.max_position, so a
+ * short decode never pays for the full context window. Existing rows
+ * [0, kv_seq_len) are preserved per layer. All size products are
+ * overflow-checked before allocating. */
+static OcError qwen_kv_reserve(OcQwenModel *model, size_t need)
+{
+    const size_t n_layers = model->config.n_layers;
+    const size_t n_kv_heads = model->config.n_kv_heads;
+    const size_t head_dim = model->config.head_dim;
+    const size_t max_pos = model->config.max_position;
+    if (model->kv_cache_k && need <= model->kv_cache_cap) return OC_OK;
+    if (need > max_pos || n_layers == 0 || n_kv_heads == 0 || head_dim == 0)
+        return OC_ERR_INVALID_ARG;
+    if (head_dim > SIZE_MAX / n_kv_heads) return OC_ERR_OOM;
+    const size_t kv_len = n_kv_heads * head_dim;
+
+    size_t new_cap = model->kv_cache_cap ? model->kv_cache_cap : 16;
+    while (new_cap < need) {
+        if (new_cap > max_pos / 2) { new_cap = max_pos; break; }
+        new_cap *= 2;
+    }
+    if (new_cap > max_pos) new_cap = max_pos;
+
+    if (new_cap > SIZE_MAX / kv_len) return OC_ERR_OOM;
+    size_t layer_len = new_cap * kv_len;
+    if (layer_len > SIZE_MAX / sizeof(float) / n_layers) return OC_ERR_OOM;
+    size_t cache_len = n_layers * layer_len;
+
+    float *nk = calloc(cache_len, sizeof(float));
+    float *nv = calloc(cache_len, sizeof(float));
+    if (!nk || !nv) {
+        free(nk);
+        free(nv);
+        return OC_ERR_OOM;
+    }
+    if (model->kv_cache_k) {
+        size_t old_layer = model->kv_cache_cap * kv_len;
+        size_t used = model->kv_seq_len * kv_len;
+        for (size_t li = 0; li < n_layers; li++) {
+            memcpy(nk + li * layer_len, model->kv_cache_k + li * old_layer,
+                   used * sizeof(float));
+            memcpy(nv + li * layer_len, model->kv_cache_v + li * old_layer,
+                   used * sizeof(float));
+        }
+    } else {
+        model->kv_seq_len = 0;
+    }
+    free(model->kv_cache_k);
+    free(model->kv_cache_v);
+    model->kv_cache_k = nk;
+    model->kv_cache_v = nv;
+    model->kv_cache_cap = new_cap;
+    return OC_OK;
+}
+
 OcError oc_qwen_forward(OcQwenModel *model, uint32_t token, float *logits)
 {
     if (!model || !logits) return OC_ERR_INVALID_ARG;
@@ -124,21 +181,12 @@ OcError oc_qwen_forward(OcQwenModel *model, uint32_t token, float *logits)
     else
         memset(hidden, 0, h * sizeof(float));
 
-    if (!model->kv_cache_k) {
-        size_t cache_len = (size_t)cfg->n_layers * cfg->max_position
-                         * kv_len;
-        model->kv_cache_k = calloc(cache_len, sizeof(float));
-        model->kv_cache_v = calloc(cache_len, sizeof(float));
-        if (!model->kv_cache_k || !model->kv_cache_v) {
-            free(model->kv_cache_k);
-            free(model->kv_cache_v);
-            model->kv_cache_k = NULL;
-            model->kv_cache_v = NULL;
+    {
+        OcError re = qwen_kv_reserve(model, model->kv_seq_len + 1);
+        if (re != OC_OK) {
             free(hidden);
-            return OC_ERR_OOM;
+            return re;
         }
-        model->kv_cache_cap = cfg->max_position;
-        model->kv_seq_len = 0;
     }
     size_t cap = model->kv_cache_cap;
     size_t pos = model->kv_seq_len;

@@ -2,8 +2,16 @@
  * k8s.h — Kubernetes integration.
  *
  * Provides a minimal API for Kubernetes-based deployment coordination.
- * Pod bookkeeping is in-process; oc_k8s_scale() calls the API server (see
- * k8s.c). Port from oxidize-core/src/mesh/k8s.rs.
+ * Pod bookkeeping is in-process; oc_k8s_scale() PATCHes the Deployment's
+ * /scale subresource on the API server. This client speaks plaintext HTTP
+ * only (no TLS), so the endpoint must be an HTTP proxy such as
+ * `kubectl proxy` (OC_K8S_API_URL=http://127.0.0.1:8001) or an in-cluster
+ * sidecar; the service-account token is attached only for a loopback
+ * peer. oc_k8s_scale() returns OC_ERR_NETWORK when no endpoint is
+ * configured or reachable or the reply is unreadable, and OC_ERR_MODEL for
+ * a cluster that is not available or a non-2xx reply (including the 400 an
+ * HTTPS API server sends to a plaintext request). See k8s.c. Port from
+ * oxidize-core/src/mesh/k8s.rs.
  */
 #ifndef OXIDIZE_K8S_H
 #define OXIDIZE_K8S_H

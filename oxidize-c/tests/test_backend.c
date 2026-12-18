@@ -180,3 +180,24 @@ Test(backend, info_print_zero_size)
     size_t n = oc_backend_info_print(&info, NULL, 0);
     cr_assert(n > 0);
 }
+
+/* A Vulkan backend owns a live device context that oc_backend_free()
+ * releases; without a device, init fails and leaves nothing behind. */
+Test(backend, init_vulkan_holds_context)
+{
+    OcBackend b;
+    OcError e = oc_backend_init(&b, OC_BACKEND_VULKAN);
+    if (oc_backend_is_available(OC_BACKEND_VULKAN)) {
+        cr_assert_eq(e, OC_OK);
+        cr_assert(b.initialized);
+        cr_assert_not_null(b.user_data);
+        cr_assert_eq(b.info.vram_bytes,
+                     oc_vk_info((const OcVk *)b.user_data)->heap_device);
+    } else {
+        cr_assert_eq(e, OC_ERR_BACKEND);
+        cr_assert_null(b.user_data);
+    }
+    oc_backend_free(&b);
+    cr_assert_null(b.user_data);
+    cr_assert(!b.initialized);
+}

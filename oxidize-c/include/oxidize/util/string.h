@@ -43,7 +43,8 @@ bool oc_ends_with(const char *s, const char *suffix);
 /* Split `s` on the first occurrence of `delim`. Writes the left part (malloc'd,
  * NUL-terminated) to `*out_left` and returns a pointer into `s` past the delim.
  * Caller frees `*out_left`. If `delim` not found,
- * `*out_left` is set to NULL and the whole `s` is returned. */
+ * `*out_left` is set to NULL and the whole `s` is returned. Returns NULL if
+ * `s` or `out_left` is NULL, or on OOM (then `*out_left` is NULL). */
 const char *oc_split_once(const char *s, char delim, char **out_left);
 
 /* Trim leading + trailing ASCII whitespace in place. Returns a pointer into

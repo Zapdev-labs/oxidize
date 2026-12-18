@@ -2,8 +2,11 @@
  * mlx_inference.h — MLX (Apple Metal) inference engine, macOS stub.
  *
  * Port of oxidize-core/src/model/mlx_inference.rs. No MLX binding is
- * linked: on every platform, macOS included, every function is a stub
- * that returns OC_ERR_BACKEND and oc_mlx_is_available() returns false.
+ * linked on any platform, macOS included: oc_mlx_is_available() returns
+ * false, and oc_mlx_engine_load() / oc_mlx_engine_generate() return
+ * OC_ERR_BACKEND once their arguments pass validation (OC_ERR_INVALID_ARG
+ * otherwise). oc_mlx_engine_init() still succeeds so an engine object can
+ * be constructed and freed; the config/name/free helpers behave normally.
  * The structs and ABI are identical regardless of platform so that
  * callers can compile against this header unconditionally.
  */

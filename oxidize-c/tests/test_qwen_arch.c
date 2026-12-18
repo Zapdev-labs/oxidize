@@ -2,6 +2,7 @@
 #include <criterion/criterion.h>
 #include "oxidize/qwen_arch.h"
 #include <math.h>
+#include <stdlib.h>
 #include <string.h>
 
 Test(qwen, config_init)
@@ -319,4 +320,41 @@ Test(qwen, forward_stops_at_context_length)
         cr_assert_eq(oc_qwen_forward(&m, 1, logits), OC_OK, "token %u", t);
     cr_assert_eq(oc_qwen_forward(&m, 1, logits), OC_ERR_INVALID_ARG);
     oc_qwen_free(&m);
+}
+
+/* The KV cache starts small and doubles as tokens are decoded; a grown
+ * cache must give the same logits as one sized for the full context up
+ * front, which only holds if every growth step keeps the decoded rows. */
+Test(qwen, kv_cache_grows_and_preserves_rows)
+{
+    QwenKvLayer w;
+    qwen_kv_layer_init(&w);
+    OcQwenModel grown, full;
+    qwen_kv_model_init(&grown, 2, &w);
+    qwen_kv_model_init(&full, 2, &w);
+    const size_t n_tok = 70;
+    const size_t kv_len = KV_KV_HEADS * KV_HD;
+    full.config.max_position = (uint32_t)n_tok;
+    full.kv_cache_k = calloc(2 * n_tok * kv_len, sizeof(float));
+    full.kv_cache_v = calloc(2 * n_tok * kv_len, sizeof(float));
+    cr_assert(full.kv_cache_k && full.kv_cache_v);
+    full.kv_cache_cap = n_tok;
+
+    float a[KV_VOCAB], b[KV_VOCAB];
+    cr_assert_eq(oc_qwen_forward(&grown, 1, a), OC_OK);
+    cr_assert(grown.kv_cache_cap < grown.config.max_position,
+              "first forward sized the cache to max_position (%zu)",
+              grown.kv_cache_cap);
+    cr_assert_eq(oc_qwen_forward(&full, 1, b), OC_OK);
+    for (uint32_t t = 1; t < n_tok; t++) {
+        uint32_t tok = (t * 7u) % KV_VOCAB;
+        cr_assert_eq(oc_qwen_forward(&grown, tok, a), OC_OK, "token %u", t);
+        cr_assert_eq(oc_qwen_forward(&full, tok, b), OC_OK, "token %u", t);
+        for (size_t i = 0; i < KV_VOCAB; i++)
+            cr_assert_float_eq(a[i], b[i], 1e-5f, "token %u logit %zu", t, i);
+    }
+    cr_assert_geq(grown.kv_cache_cap, n_tok);
+    cr_assert_eq(full.kv_cache_cap, n_tok);
+    oc_qwen_free(&grown);
+    oc_qwen_free(&full);
 }

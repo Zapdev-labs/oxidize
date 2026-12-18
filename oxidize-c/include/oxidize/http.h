@@ -37,6 +37,10 @@ extern "C" {
  * request we expect (a long prompt + image). */
 #define OC_HTTP_MAX_REQUEST_BYTES (16u * 1024u * 1024u)
 
+/* An upgraded WebSocket whose peer sends nothing for this long is closed,
+ * releasing its worker thread. */
+#define OC_HTTP_WS_IDLE_TIMEOUT_SEC 300
+
 typedef enum {
     OC_HTTP_GET,
     OC_HTTP_POST,
@@ -59,9 +63,14 @@ typedef struct OcHttpRequest {
     /* Authorization header value ("Bearer sk-..."), or NULL when absent.
      * Points into the request buffer — do not retain past the handler. */
     const char *auth_header;
-    /* Sec-WebSocket-Key of a GET carrying `Upgrade: websocket`, else NULL.
-     * Points into the request buffer. */
+    /* Sec-WebSocket-Key of a GET carrying `Upgrade: websocket` and a
+     * Connection header listing the "Upgrade" token, else NULL. Points into
+     * the request buffer. */
     const char *ws_key;
+    /* Origin and Host header values, or NULL when absent. Point into the
+     * request buffer. */
+    const char *origin;
+    const char *host;
     /* Peer address as a numeric string ("127.0.0.1"), or NULL if it could
      * not be determined. Points at worker-thread stack storage. */
     const char *client_ip;
@@ -87,7 +96,16 @@ typedef bool (*OcHttpStreamAuthorize)(const OcHttpRequest *req,
 
 /* Serves an upgraded WebSocket connection on `fd`. The server has already
  * sent 101 Switching Protocols; it closes `fd` when the handler returns.
- * Runs on the worker thread for the connection's lifetime. */
+ * Runs on the worker thread for the connection's lifetime, so at most
+ * n_threads - 1 sessions (1 when n_threads is 1) run at once and further
+ * upgrades get 503; this keeps a worker free for plain HTTP routes. Before
+ * the handler runs, `fd` gets a receive timeout of
+ * OC_HTTP_WS_IDLE_TIMEOUT_SEC and a 30 s send timeout, so an idle or
+ * stalled peer fails its reads/writes and frees the worker.
+ *
+ * `fd` is plaintext TCP: this server has no TLS support. Anything beyond
+ * loopback (bearer tokens, prompts) must go through a TLS-terminating
+ * reverse proxy in front of it. */
 typedef void (*OcHttpUpgradeHandler)(int fd, const OcHttpRequest *req,
                                      void *user_data);
 
@@ -103,6 +121,7 @@ typedef struct OcHttpServer {
     void        *user_data;
     char         extra_headers[384];
     _Atomic bool stop;           /* set by oc_http_server_stop              */
+    _Atomic size_t active_upgrades; /* WebSocket sessions holding a worker */
     bool         joined;        /* true after oc_http_server_join          */
 } OcHttpServer;
 
@@ -126,7 +145,9 @@ void oc_http_server_set_stream_authorizer(OcHttpServer *s,
                                           OcHttpStreamAuthorize authorize);
 
 /* Route WebSocket upgrades of GET `path` (a static string) to `upgrade`.
- * The stream authorizer, when set, vets the request before the handshake.
+ * Browser requests whose Origin is not loopback or this server's own Host
+ * get 403 (see oc_http_origin_allowed); the stream authorizer, when set,
+ * then vets the request before the handshake.
  * Configure like the stream authorizer, before
  * oc_http_server_start_configured. */
 void oc_http_server_set_upgrade_handler(OcHttpServer *s, const char *path,
@@ -159,6 +180,12 @@ size_t oc_http_format_response(char *buf, size_t cap,
  * nested values are ignored. Returns `def` when the key is absent or is not
  * a JSON boolean. */
 bool oc_http_json_bool_field(const char *json, const char *key, bool def);
+
+/* WebSocket Origin policy. True when `origin` is NULL (non-browser client),
+ * an http(s) origin on a loopback host (localhost, 127.x, [::1]), or the
+ * same authority as the request's `host` header. False otherwise, including
+ * the opaque "null" origin. Exposed for tests. */
+bool oc_http_origin_allowed(const char *origin, const char *host);
 
 /* Human-readable status line for a code ("200 OK", "404 Not Found", ...). */
 const char *oc_http_status_line(int status);

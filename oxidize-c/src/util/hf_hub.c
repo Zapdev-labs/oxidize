@@ -471,6 +471,34 @@ static OcError oc_hf_connect(const char *host, uint16_t port, OcHfConn *out)
     return OC_OK;
 }
 
+/* True when the connected peer is a loopback address. A bearer token only
+ * goes over this plaintext client to a local (e.g. TLS-terminating) proxy;
+ * anywhere else it would cross the network in cleartext. */
+static bool peer_is_loopback(int fd)
+{
+    struct sockaddr_storage ss;
+    socklen_t len = sizeof(ss);
+    if (getpeername(fd, (struct sockaddr *)&ss, &len) != 0) return false;
+    if (ss.ss_family == AF_INET) {
+        const struct sockaddr_in *in = (const struct sockaddr_in *)&ss;
+        return (ntohl(in->sin_addr.s_addr) >> 24) == 127u;
+    }
+    if (ss.ss_family == AF_INET6) {
+        const struct sockaddr_in6 *in6 = (const struct sockaddr_in6 *)&ss;
+        return IN6_IS_ADDR_LOOPBACK(&in6->sin6_addr);
+    }
+    return false;
+}
+
+static const char *token_for_peer(int fd, const char *token)
+{
+    if (!token || !token[0]) return NULL;
+    if (peer_is_loopback(fd)) return token;
+    oc_log_warn("hf: not sending the API token over plaintext HTTP to a "
+                "non-loopback host; use a local TLS-terminating proxy");
+    return NULL;
+}
+
 static OcError send_all(int fd, const void *buf, size_t n)
 {
     const char *p = (const char *)buf;
@@ -655,6 +683,7 @@ static OcError http_get_body(const char *url, const char *bearer_token,
     OcHfConn conn;
     OcError e = oc_hf_connect(host, port, &conn);
     if (e != OC_OK) return e;
+    bearer_token = token_for_peer(conn.fd, bearer_token);
 
     /* Build request. */
     char req[2048];
@@ -917,6 +946,7 @@ static OcError http_download_stream(const char *url, const char *bearer,
     OcHfConn conn;
     OcError e = oc_hf_connect(host, port, &conn);
     if (e != OC_OK) return e;
+    bearer = token_for_peer(conn.fd, bearer);
 
     char req[2048];
     int off = 0;
