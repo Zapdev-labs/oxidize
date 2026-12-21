@@ -1,5 +1,5 @@
 /*
- * cuda_selftest.cu — device-side checks for Qwen3.5 kernels and Q4_0 GEMV.
+ * cuda_selftest.cu — device checks for attention, recurrent and quantized kernels.
  *
  * Invoked by `oxidize-c --cuda-selftest`. No GGUF required; compares GPU
  * results against the CPU reference (activation.c / qwen35_delta.c / quant).
@@ -8,6 +8,8 @@
 #include "oxidize/cuda.h"
 #include "oxidize/cuda_kernels.h"
 #include "oxidize/cuda_mmq.h"
+#include "cuda_glimmer_attn.h"
+#include <cuda_fp16.h>
 #include "cuda_prefill.h"
 #include "cuda_verify.h"
 #include "oxidize/quant.h"
@@ -38,9 +40,83 @@ static OcError st_fail(const char *msg)
     return OC_ERR_BACKEND;
 }
 
+/* Check head-to-KV grouping, causal/window boundaries and the split
+ * reduction. Include a device position just like captured decode. */
+static bool st_glimmer_attention()
+{
+    constexpr unsigned capacity = 545, width = 32 * 128, stride = 2 * 128;
+    const size_t qbytes = 17 * width * sizeof(float);
+    const size_t cache = capacity * stride * sizeof(__half);
+    float *q = (float *)malloc(qbytes), *got = (float *)malloc(qbytes);
+    __half *k = (__half *)malloc(cache), *v = (__half *)malloc(cache);
+    float *dq = NULL, *out = NULL;
+    __half *dk = NULL, *dv = NULL;
+    unsigned *pos = NULL;
+    void *scratch = NULL;
+    bool ok = q && got && k && v &&
+        cudaMalloc(&dq, qbytes) == cudaSuccess && cudaMalloc(&out, qbytes) == cudaSuccess &&
+        cudaMalloc(&dk, cache) == cudaSuccess && cudaMalloc(&dv, cache) == cudaSuccess &&
+        cudaMalloc(&pos, sizeof(*pos)) == cudaSuccess &&
+        cudaMalloc(&scratch, oc_glimmer_attn_scratch(capacity)) == cudaSuccess;
+    if (ok) {
+        for (unsigned i = 0; i < 17 * width; i++) q[i] = (int(i % 79) - 39) / 32.f;
+        for (unsigned i = 0; i < capacity * stride; i++) {
+            k[i] = __float2half((int(i % 83) - 41) / 32.f);
+            v[i] = __float2half((int(i % 101) - 50) / 64.f);
+        }
+        ok = cudaMemcpy(dq, q, qbytes, cudaMemcpyHostToDevice) == cudaSuccess &&
+             cudaMemcpy(dk, k, cache, cudaMemcpyHostToDevice) == cudaSuccess &&
+             cudaMemcpy(dv, v, cache, cudaMemcpyHostToDevice) == cudaSuccess;
+    }
+    const struct { unsigned n, start, window; } cases[] = {
+        {17, 0, 0}, {7, 279, 33}, {16, capacity - 16, 0}, {1, capacity - 1, 0},
+    };
+    for (const auto &c : cases) {
+        if (!ok) break;
+        const bool graph = c.n == 1;
+        if (graph && cudaMemcpy(pos, &c.start, sizeof(c.start),
+                                cudaMemcpyHostToDevice) != cudaSuccess) {
+            ok = false;
+            break;
+        }
+        oc_glimmer_attn(dq, dk, dv, out, c.n, graph ? 0 : c.start,
+                         graph ? pos : NULL, c.window, scratch, NULL);
+        ok = cudaMemcpy(got, out, c.n * width * sizeof(float),
+                        cudaMemcpyDeviceToHost) == cudaSuccess;
+        for (unsigned t = 0; ok && t < c.n; t++) {
+            const unsigned end = c.start + t + 1;
+            const unsigned first = c.window && end > c.window ? end - c.window : 0;
+            for (unsigned h = 0; ok && h < 32; h++) {
+                const unsigned base = t * width + h * 128;
+                float expected[128] = {}, denom = 0;
+                for (unsigned p = first; p < end; p++) {
+                    const unsigned idx = p * stride + (h / 16) * 128;
+                    float dot = 0;
+                    for (unsigned d = 0; d < 128; d++)
+                        dot += q[base + d] * __half2float(k[idx + d]);
+                    const float a = expf(dot / sqrtf(128.f));
+                    denom += a;
+                    for (unsigned d = 0; d < 128; d++)
+                        expected[d] += a * __half2float(v[idx + d]);
+                }
+                for (float &y : expected) y /= denom;
+                ok = st_close(expected, got + base, 128, 1e-3f);
+            }
+        }
+    }
+    cudaFree(dq); cudaFree(out); cudaFree(dk); cudaFree(dv);
+    cudaFree(pos); cudaFree(scratch);
+    free(q); free(got); free(k); free(v);
+    return ok;
+}
+
 OcError oc_cuda_selftest(void)
 {
     if (!oc_cuda_available()) return OC_ERR_BACKEND;
+    if (oc_verify_supported()) {
+        if (!st_glimmer_attention()) return st_fail("Glimmer attention");
+        fprintf(stderr, "cuda-selftest: Glimmer GQA causal, window and split KV OK\n");
+    }
 
     /* ── unpack Q/gate ──────────────────────────────────────────────── */
     {
