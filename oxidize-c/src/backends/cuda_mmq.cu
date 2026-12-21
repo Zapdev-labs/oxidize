@@ -21,6 +21,7 @@
 #include "oxidize/cuda_mmq.h"
 #include "oxidize/quant.h"
 #include "cuda_prefill.h"
+#include "cuda_verify.h"
 
 #include <cublas_v2.h>
 
@@ -196,7 +197,9 @@ bool oc_prefill_gemm(OcCudaPrefill *p, const OcCudaWeight *w,
     if (elements > p->capacity) return false;
     const size_t blocks = elements / 256;
     const uint8_t *src = (const uint8_t *)w->data;
-    if (w->qtype == OC_QUANT_Q6_K)
+    if (w->tiled) {
+        if (!oc_verify_expand(w, p->w, p->stream)) return false;
+    } else if (w->qtype == OC_QUANT_Q6_K)
         k_expand_k<true><<<(blocks + 7) / 8, 256, 0, p->stream>>>(src, p->w, blocks);
     else
         k_expand_k<false><<<(blocks + 7) / 8, 256, 0, p->stream>>>(src, p->w, blocks);

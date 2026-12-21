@@ -305,7 +305,7 @@ cuda: CFLAGS := -std=c11 -Wall -Wextra -Werror -O2 -ffp-contract=off -DOC_CUDA
 # -std=c11 deliberately omitted from -Xcompiler: nvcc drives a C++ host
 # compiler for .cu files, which warns that c11 is not a valid C++ standard.
 # -Werror applies to the host side so `make cuda` is as strict as `make build`.
-cuda: NVCC_FLAGS := -O2 -Iinclude -DOC_CUDA $(NVCC_GENCODE) \
+cuda: NVCC_FLAGS := -std=c++17 -O2 -Iinclude -DOC_CUDA $(NVCC_GENCODE) \
                     -Xcompiler -Wall,-Wextra,-Werror
 # -no-pie: nvcc emits non-PIC device-stub objects, but distributions that
 # default gcc to PIE (Ubuntu 22.04, which the CUDA images are built on) then

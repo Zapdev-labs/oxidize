@@ -9,6 +9,7 @@
 #include "oxidize/cuda_kernels.h"
 #include "oxidize/cuda_mmq.h"
 #include "cuda_prefill.h"
+#include "cuda_verify.h"
 #include "oxidize/quant.h"
 #include "oxidize/qwen35_delta.h"
 
@@ -398,7 +399,7 @@ OcError oc_cuda_selftest(void)
              * the existing reference's requantized floats as input to
              * isolate packed-weight expansion, orientation and strides. */
             OcCudaPrefill *p = oc_prefill_create(rows * cols, NULL);
-            const OcCudaWeight w = {d_w, dev_rb, (uint32_t)qt, rows, cols, true};
+            OcCudaWeight w = {d_w, dev_rb, (uint32_t)qt, rows, cols, true, false};
             ok = ok && p &&
                 cudaMemcpy(d_x, xq_s, n_tok * cols * sizeof(float),
                            cudaMemcpyHostToDevice) == cudaSuccess &&
@@ -407,6 +408,29 @@ OcError oc_cuda_selftest(void)
                 cudaMemcpy(got, d_out, (n_tok - 1) * rows * sizeof(float),
                            cudaMemcpyDeviceToHost) == cudaSuccess &&
                 st_close(got, want, (n_tok - 1) * rows, 1e-3f);
+            if (ok && oc_verify_supported()) {
+                /* Compare both integer MMA fragment sizes, a partial final
+                 * tile and the wide re-expansion of the very same weights. */
+                ok = oc_verify_repack(&w, NULL);
+                d_w = (uint8_t *)w.data;
+                const uint32_t sizes[] = {1, 7, 8, 15, 16, 17, 127};
+                for (uint32_t len : sizes) {
+                    if (!ok) break;
+                    ok = oc_verify_inputs(d_xq, d_xsc, d_xh, len, cols, NULL) &&
+                         oc_verify_project(&w, d_xh, d_out, len, NULL) &&
+                         cudaMemcpy(got, d_out, len * rows * sizeof(float),
+                                    cudaMemcpyDeviceToHost) == cudaSuccess &&
+                         st_close(got, want, len * rows, 3e-3f);
+                }
+                ok = ok && oc_prefill_cast(d_x, d_xh, n_tok * cols, NULL) &&
+                     oc_prefill_gemm(p, &w, d_xh, d_out, n_tok) &&
+                     cudaMemcpy(got, d_out, n_tok * rows * sizeof(float),
+                                cudaMemcpyDeviceToHost) == cudaSuccess &&
+                     st_close(got, want, n_tok * rows, 1e-3f);
+                if (ok)
+                    fprintf(stderr, "cuda-selftest: %s integer MMA verify + wide expansion OK\n",
+                            ty == 0 ? "Q4_K" : "Q6_K");
+            }
             oc_prefill_destroy(p);
             cudaFree(d_w); cudaFree(d_x); cudaFree(d_out);
             cudaFree(d_xq); cudaFree(d_xsc); cudaFree(d_xqs); cudaFree(d_xh);

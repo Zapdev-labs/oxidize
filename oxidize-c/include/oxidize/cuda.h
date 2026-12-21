@@ -26,9 +26,9 @@ extern "C" {
 
 /* A weight tensor resident in device memory.
  *
- * `packed` distinguishes the two residency modes: when true, `data` holds the
- * raw GGUF blocks for `qtype` and rows are `row_bytes` apart, and the matvec
- * dispatches to a cuda_mmq.h kernel. When false, `data` is a plain f32
+ * With `packed` and !`tiled`, rows are GGUF blocks `row_bytes` apart.
+ * Tiled projections retain the codes and scales but interleave 16 rows,
+ * with `row_bytes` now an average for size accounting. Unpacked is plain f32
  * [rows, cols] buffer produced by host-side dequantization — the fallback for
  * types without a device kernel, and for shapes whose row length is not a
  * whole number of blocks (K-quants need cols % 256 == 0). */
@@ -38,6 +38,7 @@ typedef struct OcCudaWeight {
     uint32_t qtype;             /* OcGgufQuantizationType of `data`         */
     uint32_t rows, cols;
     bool packed;
+    bool tiled;                 /* 16-row MMA tiles instead of GGUF rows    */
 } OcCudaWeight;
 
 typedef struct OcCudaContext {
