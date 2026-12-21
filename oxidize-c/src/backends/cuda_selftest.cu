@@ -413,16 +413,20 @@ OcError oc_cuda_selftest(void)
                  * tile and the wide re-expansion of the very same weights. */
                 ok = oc_verify_repack(&w, NULL);
                 d_w = (uint8_t *)w.data;
+                ok = ok && cudaMemcpy(d_x, x, n_tok * cols * sizeof(float),
+                                       cudaMemcpyHostToDevice) == cudaSuccess;
                 const uint32_t sizes[] = {1, 7, 8, 15, 16, 17, 127};
                 for (uint32_t len : sizes) {
                     if (!ok) break;
-                    ok = oc_verify_inputs(d_xq, d_xsc, d_xh, len, cols, NULL) &&
+                    ok = oc_verify_inputs(d_x, d_xh, len, cols, NULL) &&
                          oc_verify_project(&w, d_xh, d_out, len, NULL) &&
                          cudaMemcpy(got, d_out, len * rows * sizeof(float),
                                     cudaMemcpyDeviceToHost) == cudaSuccess &&
                          st_close(got, want, len * rows, 3e-3f);
                 }
-                ok = ok && oc_prefill_cast(d_x, d_xh, n_tok * cols, NULL) &&
+                ok = ok && cudaMemcpy(d_x, xq_s, n_tok * cols * sizeof(float),
+                                       cudaMemcpyHostToDevice) == cudaSuccess &&
+                     oc_prefill_cast(d_x, d_xh, n_tok * cols, NULL) &&
                      oc_prefill_gemm(p, &w, d_xh, d_out, n_tok) &&
                      cudaMemcpy(got, d_out, n_tok * rows * sizeof(float),
                                 cudaMemcpyDeviceToHost) == cudaSuccess &&

@@ -149,17 +149,30 @@ __global__ void project(const Tile *__restrict__ a, const Inputs *__restrict__ b
     if (t+1 < n) { out[(t+1)*stride + row] = v.y; out[(t+1)*stride + row + 8] = v.w; }
 }
 
-__global__ void pack_inputs(const uint32_t *q, const float2 *scale, Inputs *out,
-                            unsigned groups, unsigned n)
+/* One warp per token and 32 columns. Match k_mmq_quant_x's reduction order
+ * and rounding, but write the B fragment directly: no transposition pass,
+ * half copy or integer sums. Q4_K's affine bias uses the original FP32 sum. */
+__global__ void pack_inputs(const float *x, Inputs *out, unsigned groups, unsigned n)
 {
-    const unsigned g = blockIdx.x * 8 + (threadIdx.x >> 5);
-    if (g >= groups) return;
-    const unsigned lane = threadIdx.x & 31, i = lane >> 2;
-    const unsigned index = min(blockIdx.y*8 + i, n-1) * groups + g;
+    const unsigned g = blockIdx.x, i = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const unsigned t = blockIdx.y * 8 + i;
     Inputs &dst = out[blockIdx.y * groups + g];
-    q += index*8 + (lane & 3);
-    dst.q[lane] = make_uint2(q[0], q[4]);
-    if (!(lane & 3)) dst.scale[i] = scale[index];
+    const float v = t < n ? x[(t * groups + g) * 32 + lane] : 0.f;
+    float peak = fabsf(v), sum = v;
+    #pragma unroll
+    for (int d = 16; d; d >>= 1) {
+        peak = fmaxf(peak, __shfl_down_sync(~0u, peak, d));
+        sum += __shfl_down_sync(~0u, sum, d);
+    }
+    peak = __shfl_sync(~0u, peak, 0);
+    const float scale = peak > 0 ? peak * (1.f / 127.f) : 1.f;
+    if (lane == 0) dst.scale[i] = make_float2(scale, sum);
+    unsigned q = (unsigned)max(-127, min(127, __float2int_rn(v / scale))) & 255;
+    q |= __shfl_down_sync(~0u, q, 1) << 8;
+    q |= __shfl_down_sync(~0u, q, 2) << 16;
+    const unsigned hi = __shfl_down_sync(~0u, q, 16);
+    if (lane < 16 && !(lane & 3))
+        dst.q[4*i + lane/4] = make_uint2(q, hi);
 }
 
 __device__ __forceinline__ uint32_t pack4(const uint8_t *p, unsigned g, unsigned j)
@@ -277,10 +290,7 @@ bool oc_verify_supported(void)
            attr.ptxVersion >= 80;
 }
 
-size_t oc_verify_workspace(uint32_t tokens, uint32_t cols)
-{
-    return (size_t)((tokens + 15)/16) * 2 * (cols/32) * sizeof(Inputs);
-}
+static_assert(sizeof(Inputs) <= 8 * 32 * sizeof(__half), "activation arena too small");
 
 bool oc_verify_repack(OcCudaWeight *w, cudaStream_t s)
 {
@@ -314,13 +324,12 @@ bool oc_verify_expand(const OcCudaWeight *w, void *out, cudaStream_t s)
     return cudaGetLastError() == cudaSuccess;
 }
 
-bool oc_verify_inputs(const int8_t *q, const float *scale_sum, void *out,
-                      uint32_t tokens, uint32_t cols, cudaStream_t s)
+bool oc_verify_inputs(const float *x, void *out, uint32_t tokens,
+                      uint32_t cols, cudaStream_t s)
 {
     const unsigned groups = cols/32;
     const unsigned tiles = tokens <= 8 ? 1 : 2*((tokens+15)/16);
-    pack_inputs<<<dim3((groups+7)/8,tiles),256,0,s>>>(
-        (const uint32_t *)q, (const float2 *)scale_sum, (Inputs *)out, groups, tokens);
+    pack_inputs<<<dim3(groups,tiles),256,0,s>>>(x, (Inputs *)out, groups, tokens);
     return cudaGetLastError() == cudaSuccess;
 }
 

@@ -8,10 +8,11 @@
  * The same layout expands to FP16 for large prefill without keeping a second
  * resident target. All functions use the target's ordered CUDA stream. */
 bool oc_verify_supported(void);
-size_t oc_verify_workspace(uint32_t tokens, uint32_t cols);
 bool oc_verify_repack(OcCudaWeight *w, cudaStream_t stream);
 bool oc_verify_expand(const OcCudaWeight *w, void *out, cudaStream_t stream);
-bool oc_verify_inputs(const int8_t *q, const float *scale_sum, void *out,
-                      uint32_t tokens, uint32_t cols, cudaStream_t stream);
+/* Reuse the half-activation arena: each group of 8 x 32 inputs packs into
+ * 320 bytes, versus 512 as half. Round token capacity up to 16. */
+bool oc_verify_inputs(const float *x, void *out, uint32_t tokens,
+                      uint32_t cols, cudaStream_t stream);
 bool oc_verify_project(const OcCudaWeight *w, const void *x, float *out,
                        uint32_t tokens, cudaStream_t stream);
