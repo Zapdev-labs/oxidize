@@ -9,9 +9,54 @@
 #include <cuda_fp16.h>
 
 namespace {
-struct Q4Tile { uint2 q[32]; float2 scale[16]; };
-struct Q6Tile { uint4 q[32]; float2 scale[16]; };
+/* Keep the superblock multipliers once per 256 columns. Storing FP32
+ * factors for every 32 columns would add 5.8 GB per BRISK verification.
+ * Within each group place a warp's 32 words consecutively. */
+struct Q4Tile { uint2 q[8][32]; __half2 d[16]; uchar2 scale[8][16]; };
+struct Q6Tile { uint2 lo[8][32]; unsigned hi[8][32]; __half d[16]; char2 scale[8][16]; };
+static_assert(sizeof(Q4Tile) == 16*148 && sizeof(Q6Tile) == 16*210);
 struct Inputs { uint2 q[32]; float2 scale[8]; };
+
+template<class Codes> struct Fragment { Codes q; float2 r, s; };
+
+__device__ __forceinline__ float2 factors(const Q4Tile &a, unsigned i, unsigned g)
+{
+    const float2 d = __half22float2(a.d[i]);
+    const uchar2 sc = a.scale[g][i];
+    return make_float2(d.x * sc.x, d.y * sc.y);
+}
+
+__device__ __forceinline__ float2 factors(const Q6Tile &a, unsigned i, unsigned g)
+{
+    const float d = __half2float(a.d[i]);
+    const char2 sc = a.scale[g][i];
+    return make_float2(d * sc.x, d * sc.y);
+}
+
+__device__ __forceinline__ unsigned signed6(unsigned lo, unsigned hi)
+{
+    const unsigned u = (lo & 0x0f0f0f0fu) | ((hi & 0x03030303u) << 4);
+    /* Subtract 32 independently in each byte, without a borrow. */
+    return ((u | 0x80808080u) - 0x20202020u) ^ 0x80808080u;
+}
+
+__device__ __forceinline__ Fragment<uint2> fragment(const Q4Tile &a, unsigned g,
+                                                     unsigned lane)
+{
+    const unsigned i = lane >> 2;
+    return {a.q[g][lane], factors(a, i, g), factors(a, i+8, g)};
+}
+
+__device__ __forceinline__ Fragment<uint4> fragment(const Q6Tile &a, unsigned g,
+                                                     unsigned lane)
+{
+    const unsigned i = lane >> 2;
+    const uint2 v = a.lo[g][lane];
+    const unsigned h = a.hi[g][lane];
+    const uint4 q = make_uint4(signed6(v.x, h), signed6(v.y, h >> 2),
+                               signed6(v.x >> 4, h >> 4), signed6(v.y >> 4, h >> 6));
+    return {q, factors(a, i, g), factors(a, i+8, g)};
+}
 
 /* Each lane holds two packed int8 quartets for columns 4*j and 4*j+16.
  * Q4_K uses one m16n8k32; Q6_K has a different multiplier for each half
@@ -45,11 +90,11 @@ __device__ __forceinline__ uint2 nibbles(unsigned q)
     return make_uint2(q & 0x0f0f0f0fu, (q >> 4) & 0x0f0f0f0fu);
 }
 
-__device__ __forceinline__ void accumulate(const Q4Tile &a, const Inputs &x,
+__device__ __forceinline__ void accumulate(Fragment<uint2> a, const Inputs &x,
                                             unsigned lane, float4 &acc)
 {
-    const uint2 v = a.q[lane];
-    const float2 r = a.scale[lane >> 2], s = a.scale[(lane >> 2) + 8];
+    const uint2 v = a.q;
+    const float2 r = a.r, s = a.s;
     const float2 u = x.scale[2*(lane & 3)], w = x.scale[2*(lane & 3)+1];
     const int4 dot = dot32(nibbles(v.x), nibbles(v.y), x.q[lane]);
     acc.x += r.x * (u.x * dot.x) - r.y * u.y;
@@ -58,11 +103,11 @@ __device__ __forceinline__ void accumulate(const Q4Tile &a, const Inputs &x,
     acc.w += s.x * (w.x * dot.w) - s.y * w.y;
 }
 
-__device__ __forceinline__ void accumulate(const Q6Tile &a, const Inputs &x,
+__device__ __forceinline__ void accumulate(Fragment<uint4> a, const Inputs &x,
                                             unsigned lane, float4 &acc)
 {
-    const uint4 v = a.q[lane];
-    const float2 r = a.scale[lane >> 2], s = a.scale[(lane >> 2) + 8];
+    const uint4 v = a.q;
+    const float2 r = a.r, s = a.s;
     const float u = x.scale[2*(lane & 3)].x, w = x.scale[2*(lane & 3)+1].x;
     const uint2 y = x.q[lane];
     const int4 lo = dot16(v.x, v.y, y.x);
@@ -83,7 +128,7 @@ __global__ void project(const Tile *__restrict__ a, const Inputs *__restrict__ b
     float4 acc[N] = {};
     #pragma unroll 4
     for (unsigned g = warp; g < groups; g += W) {
-        const Tile &tile = a[blockIdx.x * groups + g];
+        const auto tile = fragment(a[(blockIdx.x * groups + g) / 8], g & 7, lane);
         #pragma unroll
         for (unsigned t = 0; t < N; t++)
             accumulate(tile, b[(base+t)*groups + g], lane, acc[t]);
@@ -117,11 +162,6 @@ __global__ void pack_inputs(const uint32_t *q, const float2 *scale, Inputs *out,
     if (!(lane & 3)) dst.scale[i] = scale[index];
 }
 
-__device__ __forceinline__ float fp16(const uint8_t *p)
-{
-    return __half2float(*(const __half *)p);
-}
-
 __device__ __forceinline__ uint32_t pack4(const uint8_t *p, unsigned g, unsigned j)
 {
     const uint32_t *q = (const uint32_t *)(p + 16 + 32*(g >> 1)) + j;
@@ -129,29 +169,20 @@ __device__ __forceinline__ uint32_t pack4(const uint8_t *p, unsigned g, unsigned
     return ((q[0] >> sh) & 0x0f0f0f0fu) | (((q[4] >> sh) & 0x0f0f0f0fu) << 4);
 }
 
-__device__ __forceinline__ float2 scale4(const uint8_t *p, unsigned g)
+__device__ __forceinline__ uchar2 scale4(const uint8_t *p, unsigned g)
 {
     const uint8_t *s = p + 4;
     const unsigned a = g < 4 ? s[g] & 63 : (s[g+4] & 15) | ((s[g-4] >> 6) << 4);
     const unsigned z = g < 4 ? s[g+4] & 63 : (s[g+4] >> 4) | ((s[g] >> 6) << 4);
-    return make_float2(fp16(p) * a, fp16(p+2) * z);
+    return make_uchar2(a, z);
 }
 
 __device__ __forceinline__ uint32_t pack6(const uint8_t *p, unsigned g, unsigned j)
 {
     const uint32_t l = ((const uint32_t *)p)[(g >> 2)*16 + (g & 1)*8 + j];
     const uint32_t h = ((const uint32_t *)(p+128))[(g >> 2)*8 + j];
-    const uint32_t q = ((l >> ((g & 2)*2)) & 0x0f0f0f0fu)
-                     | (((h >> ((g & 3)*2)) & 0x03030303u) << 4);
-    /* Subtract 32 independently in each byte, without a borrow. */
-    return ((q | 0x80808080u) - 0x20202020u) ^ 0x80808080u;
-}
-
-__device__ __forceinline__ float2 scale6(const uint8_t *p, unsigned g)
-{
-    const int8_t *s = (const int8_t *)(p + 192 + g*2);
-    const float d = fp16(p + 208);
-    return make_float2(d*s[0], d*s[1]);
+    return ((l >> ((g & 2)*2)) & 0x0f0f0f0fu)
+         | (((h >> ((g & 3)*2)) & 0x03030303u) << 4);
 }
 
 /* Warp per tile. The device block stride for Q6_K includes alignment pad. */
@@ -166,13 +197,32 @@ __global__ void pack_weights(const uint8_t *src, size_t stride, void *out,
     const uint8_t *b = a + 8*stride;
     const unsigned k = g & 7;
     if (q6) {
-        Q6Tile &dst = ((Q6Tile *)out)[tile];
-        dst.q[lane] = make_uint4(pack6(a,k,j), pack6(b,k,j), pack6(a,k,j+4), pack6(b,k,j+4));
-        if (j == 0) { dst.scale[i] = scale6(a,k); dst.scale[i+8] = scale6(b,k); }
+        Q6Tile &dst = ((Q6Tile *)out)[tile / 8];
+        const unsigned x = pack6(a,k,j), y = pack6(b,k,j);
+        const unsigned u = pack6(a,k,j+4), v = pack6(b,k,j+4);
+        const unsigned lo = 0x0f0f0f0fu, hi = 0x30303030u;
+        dst.lo[k][lane] = make_uint2((x & lo) | ((u & lo) << 4),
+                                     (y & lo) | ((v & lo) << 4));
+        dst.hi[k][lane] = ((x & hi) >> 4) | ((y & hi) >> 2) | (u & hi) | ((v & hi) << 2);
+        if (j == 0) {
+            dst.scale[k][i] = *(const char2 *)(a + 192 + k*2);
+            dst.scale[k][i+8] = *(const char2 *)(b + 192 + k*2);
+            if (!k) {
+                dst.d[i] = *(const __half *)(a+208);
+                dst.d[i+8] = *(const __half *)(b+208);
+            }
+        }
     } else {
-        Q4Tile &dst = ((Q4Tile *)out)[tile];
-        dst.q[lane] = make_uint2(pack4(a,k,j), pack4(b,k,j));
-        if (j == 0) { dst.scale[i] = scale4(a,k); dst.scale[i+8] = scale4(b,k); }
+        Q4Tile &dst = ((Q4Tile *)out)[tile / 8];
+        dst.q[k][lane] = make_uint2(pack4(a,k,j), pack4(b,k,j));
+        if (j == 0) {
+            dst.scale[k][i] = scale4(a,k);
+            dst.scale[k][i+8] = scale4(b,k);
+            if (!k) {
+                dst.d[i] = *(const __half2 *)a;
+                dst.d[i+8] = *(const __half2 *)b;
+            }
+        }
     }
 }
 
@@ -183,21 +233,21 @@ __global__ void expand_weights(const Tile *tiles, __half *out, unsigned groups,
     const unsigned tile = blockIdx.x*8 + (threadIdx.x >> 5);
     if (tile >= count) return;
     const unsigned lane = threadIdx.x & 31, i = lane >> 2, j = lane & 3;
-    const Tile &src = tiles[tile];
+    const auto src = fragment(tiles[tile / 8], tile & 7, lane);
     const unsigned row = (tile/groups)*16 + i;
     #pragma unroll
     for (unsigned r = 0; r < 2; r++) {
-        const float2 s = src.scale[i+8*r];
+        const float2 s = r ? src.s : src.r;
         #pragma unroll
         for (unsigned h = 0; h < 2; h++) {
             unsigned q;
             float d, z;
-            if constexpr (sizeof(Tile) == sizeof(Q4Tile)) {
-                const uint2 v = src.q[lane];
+            if constexpr (sizeof(src.q) == sizeof(uint2)) {
+                const uint2 v = src.q;
                 q = ((r ? v.y : v.x) >> (4*h)) & 0x0f0f0f0fu;
                 d = s.x; z = s.y;
             } else {
-                const uint4 v = src.q[lane];
+                const uint4 v = src.q;
                 q = h ? (r ? v.w : v.z) : (r ? v.y : v.x);
                 d = h ? s.y : s.x; z = 0;
             }
@@ -238,7 +288,7 @@ bool oc_verify_repack(OcCudaWeight *w, cudaStream_t s)
     if ((!q6 && w->qtype != OC_QUANT_Q4_K_S && w->qtype != OC_QUANT_Q4_K_M) ||
         !w->packed || w->tiled || w->rows % 16 || w->cols % 256) return false;
     const unsigned groups = w->cols/32, count = w->rows/16 * groups;
-    const size_t bytes = (size_t)count * (q6 ? sizeof(Q6Tile) : sizeof(Q4Tile));
+    const size_t bytes = (size_t)count / 8 * (q6 ? sizeof(Q6Tile) : sizeof(Q4Tile));
     void *dst;
     if (cudaMalloc(&dst, bytes) != cudaSuccess) return false;
     pack_weights<<<(count+7)/8, 256, 0, s>>>((const uint8_t *)w->data, w->row_bytes,
@@ -278,11 +328,13 @@ bool oc_verify_project(const OcCudaWeight *w, const void *x, float *out,
                        uint32_t tokens, cudaStream_t s)
 {
     const Inputs *b = (const Inputs *)x;
-    if (w->qtype == OC_QUANT_Q6_K)
-        launch<Q6Tile,8>(w,b,out,tokens,s);
-    else if (w->rows < 5000)
+    if (w->qtype == OC_QUANT_Q6_K) {
+        if (w->rows < 1024 || tokens <= 8) launch<Q6Tile,16>(w,b,out,tokens,s);
+        else launch<Q6Tile,4>(w,b,out,tokens,s);
+    } else if (w->rows < 1024 || w->rows >= 16384 || w->cols >= 16384) {
         launch<Q4Tile,16>(w,b,out,tokens,s);
-    else
+    } else {
         launch<Q4Tile,8>(w,b,out,tokens,s);
+    }
     return cudaGetLastError() == cudaSuccess;
 }
