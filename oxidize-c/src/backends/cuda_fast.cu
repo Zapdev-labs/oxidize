@@ -31,11 +31,11 @@
  * The emitted tokens land in a device ring buffer the host copies back in
  * chunks — no logits ever round-trip for greedy sampling.
  *
- * Gate (oc_cuda_fast_supported): dense decoder only — no MoE, Gemma-4,
- * Qwen3.5, GeGLU, logit softcap, per-layer geometry, or post-norms — and
- * every tensor used must be a packed MMQ weight on the device.
+ * Prefill, decode and sampled steps use the same dense layer implementation.
+ * Glimmer has uniform head geometry but varies window and RoPE per layer.
  */
 #include "oxidize/cuda.h"
+#include "oxidize/cuda_kernels.h"
 #include "oxidize/cuda_mmq.h"
 #include "oxidize/log.h"
 #include "oxidize/quant.h"
@@ -163,7 +163,16 @@ __global__ void k_f_rmsnorm(const float *x, const float *w, float *out,
     for (size_t i = tid; i < n; i += blockDim.x) acc += xr[i] * xr[i];
     const float inv = rsqrtf(f_block_sum(acc, red) / (float)n + eps) * scale;
     for (size_t i = tid; i < n; i += blockDim.x)
-        orow[i] = xr[i] * inv * w[i];
+        orow[i] = xr[i] * inv * (w ? w[i] : 1.0f);
+}
+
+__global__ void k_f_logits(float *logits, uint32_t n, float scale, float cap)
+{
+    const uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) {
+        const float v = logits[i] * scale;
+        logits[i] = cap > 0.0f ? cap * tanhf(v / cap) : v;
+    }
 }
 
 /* x += add, then out = rmsnorm(x)*w. Aliased out==x is safe: the sum is
@@ -212,7 +221,7 @@ __global__ void k_f_rope_qk(float *q, float *k,
                             float theta, float eps,
                             float yarn_factor, uint32_t yarn_orig_ctx,
                             uint32_t pos0, const OcFastState *st,
-                            size_t tq, size_t tk)
+                            size_t tq, size_t tk, bool adjacent)
 {
     uint32_t b = blockIdx.x;
     const uint32_t t = blockIdx.y;
@@ -289,10 +298,11 @@ __global__ void k_f_rope_qk(float *q, float *k,
         }
         const float c = cosf(angle) * mscale;
         const float s = sinf(angle) * mscale;
-        const float x0 = h[i];
-        const float x1 = h[half + i];
-        h[i] = x0 * c - x1 * s;
-        h[half + i] = x0 * s + x1 * c;
+        const uint32_t a = adjacent ? 2u * i : i;
+        const uint32_t b1 = adjacent ? a + 1u : half + i;
+        const float x0 = h[a], x1 = h[b1];
+        h[a] = x0 * c - x1 * s;
+        h[b1] = x0 * s + x1 * c;
     }
 }
 
@@ -327,14 +337,14 @@ __global__ void k_f_attention(const float *q,
                               uint32_t head_dim, float scale,
                               size_t kv_row,
                               uint32_t pos0, const OcFastState *st,
-                              size_t tq, size_t to)
+                              size_t tq, size_t to, uint32_t window)
 {
     const uint32_t h = blockIdx.x;
     const uint32_t t = blockIdx.y;
     if (h >= n_head) return;
 
     const uint32_t n_past = st ? (st->pos + 1u) : (pos0 + t + 1u);
-    const uint32_t kv_start = 0u;
+    const uint32_t kv_start = window && n_past > window ? n_past - window : 0u;
 
     const uint32_t tid = threadIdx.x;
     const uint32_t nthreads = blockDim.x;
@@ -572,130 +582,22 @@ static void fast_mv(OcCudaContext *ctx, const OcCudaWeight *w,
     }
 }
 
-/* Submit one decode forward for the single-token pipeline: embed the token
- * in state, run all layers. lm_head/argmax come separately so the same body
- * works for prefill's no-logits steps and the sampled path's feed->step. */
-static void fast_submit_body(OcCudaContext *ctx, cudaStream_t s)
-{
-    const OcFastState *st = (const OcFastState *)ctx->d_fast_state;
-    const uint32_t embd = ctx->n_embd;
-    const uint32_t hd = ctx->head_dim;
-    const uint32_t nh = ctx->n_head;
-    const uint32_t nkv = ctx->n_head_kv;
-    const uint32_t n_ff = ctx->n_ff;
-    const uint32_t qd = nh * hd;
-    const float eps = ctx->rms_norm_eps;
-    const uint32_t block = FAST_BLOCK;
-
-    /* Embed. */
-    const OcCudaWeight *emb = &ctx->d_tok_embeddings;
-    if (emb->packed) {
-        oc_cuda_mmq_get_row_dev(emb->qtype, emb->data,
-                                (const uint32_t *)ctx->d_fast_state,
-                                ctx->d_x, emb->cols, s);
-    } else {
-        k_f_embed_f32<<<(embd + block - 1) / block, block, 0, s>>>(
-            (const float *)emb->data, st, ctx->d_x, embd);
-    }
-
-    for (uint32_t l = 0; l < ctx->n_layer; l++) {
-        /* attn_norm -> normed. */
-        k_f_rmsnorm<<<dim3(1, 1), block, block * sizeof(float), s>>>(
-            ctx->d_x, ctx->d_attn_norm[l], ctx->d_normed, embd, eps,
-            ctx->norm_scale, 0);
-
-        /* Q/K/V projections: one x-quantize feeds all three matvecs. */
-        fast_qx(ctx, ctx->d_normed, embd, 1u, s);
-        fast_mv(ctx, &ctx->d_attn_q[l], ctx->d_normed, embd,
-                ctx->d_q, 0, 1u, s);
-        fast_mv(ctx, &ctx->d_attn_k[l], ctx->d_normed, embd,
-                ctx->d_k, 0, 1u, s);
-        fast_mv(ctx, &ctx->d_attn_v[l], ctx->d_normed, embd,
-                ctx->d_v, 0, 1u, s);
-
-        /* Per-head [bias ->] [norm ->] RoPE on Q and K in one launch. */
-        {
-            dim3 grid(nh + nkv, 1);
-            k_f_rope_qk<<<grid, block, block * sizeof(float), s>>>(
-                ctx->d_q, ctx->d_k,
-                ctx->d_attn_q_bias ? ctx->d_attn_q_bias[l] : NULL,
-                ctx->d_attn_k_bias ? ctx->d_attn_k_bias[l] : NULL,
-                ctx->d_attn_q_norm ? ctx->d_attn_q_norm[l] : NULL,
-                ctx->d_attn_k_norm ? ctx->d_attn_k_norm[l] : NULL,
-                nh, nkv, hd, ctx->rope_dim, ctx->rope_theta, eps,
-                ctx->yarn_factor, ctx->yarn_orig_ctx,
-                0u, st, 0, 0);
-        }
-
-        /* KV cache write (folds the v bias). */
-        {
-            const uint32_t kv_n = nkv * hd;
-            __half *kkl = (__half *)ctx->d_kv_k
-                        + (size_t)l * ctx->n_ctx * ctx->kv_row;
-            __half *vvl = (__half *)ctx->d_kv_v
-                        + (size_t)l * ctx->n_ctx * ctx->kv_row;
-            dim3 grid((kv_n + block - 1) / block, 1);
-            k_f_kvwrite<<<grid, block, 0, s>>>(
-                kkl, vvl, ctx->d_k, ctx->d_v,
-                ctx->d_attn_v_bias ? ctx->d_attn_v_bias[l] : NULL,
-                ctx->kv_row, kv_n, 0u, st, 0);
-        }
-
-        /* Attention, all heads, n_past from state. */
-        {
-            __half *kkl = (__half *)ctx->d_kv_k
-                        + (size_t)l * ctx->n_ctx * ctx->kv_row;
-            __half *vvl = (__half *)ctx->d_kv_v
-                        + (size_t)l * ctx->n_ctx * ctx->kv_row;
-            const size_t nsc = ctx->n_ctx <= FAST_ATTN_SMEM_SCORE_CAP
-                             ? ctx->n_ctx : 0u;
-            const size_t asmem = ((size_t)hd + FAST_ATTN_THREADS + nsc)
-                               * sizeof(float);
-            dim3 grid(nh, 1);
-            k_f_attention<<<grid, FAST_ATTN_THREADS, asmem, s>>>(
-                ctx->d_q, kkl, vvl, ctx->d_attn_out, ctx->d_attn_scores,
-                ctx->n_ctx, nh, nkv, hd,
-                ctx->attn_scale > 0.0f ? ctx->attn_scale
-                                       : rsqrtf((float)hd),
-                ctx->kv_row, 0u, st, 0, 0);
-        }
-
-        /* O projection (input is the qd-wide attention output), then
-         * residual + pre-FFN norm. */
-        fast_qx(ctx, ctx->d_attn_out, qd, 1u, s);
-        fast_mv(ctx, &ctx->d_attn_output[l], ctx->d_attn_out, qd,
-                ctx->d_normed, 0, 1u, s);
-        k_f_residual_rms<<<dim3(1, 1), block, block * sizeof(float), s>>>(
-            ctx->d_x, ctx->d_normed, ctx->d_ffn_norm[l], ctx->d_normed,
-            embd, eps, ctx->norm_scale, 0);
-
-        /* FFN: gate/up share the normed input, down reads swiglu out. */
-        fast_qx(ctx, ctx->d_normed, embd, 1u, s);
-        fast_mv(ctx, &ctx->d_ffn_gate[l], ctx->d_normed, embd,
-                ctx->d_ffn_gate_buf, 0, 1u, s);
-        fast_mv(ctx, &ctx->d_ffn_up[l], ctx->d_normed, embd,
-                ctx->d_ffn_up_buf, 0, 1u, s);
-        k_f_swiglu<<<(n_ff + block - 1) / block, block, 0, s>>>(
-            ctx->d_ffn_gate_buf, ctx->d_ffn_up_buf, n_ff);
-        fast_qx(ctx, ctx->d_ffn_gate_buf, n_ff, 1u, s);
-        fast_mv(ctx, &ctx->d_ffn_down[l], ctx->d_ffn_gate_buf, n_ff,
-                ctx->d_normed, 0, 1u, s);
-        k_f_resadd<<<(embd + block - 1) / block, block, 0, s>>>(
-            ctx->d_x, ctx->d_normed, embd);
-    }
-}
-
-/* Final norm -> lm_head -> optional argmax. */
-static void fast_submit_head(OcCudaContext *ctx, cudaStream_t s, bool argmax)
+/* Final norm -> lm_head -> scale/softcap -> optional argmax. */
+static void fast_submit_head(OcCudaContext *ctx, cudaStream_t s, bool argmax,
+                             const float *x)
 {
     const uint32_t embd = ctx->n_embd;
     const uint32_t block = FAST_BLOCK;
     k_f_rmsnorm<<<dim3(1, 1), block, block * sizeof(float), s>>>(
-        ctx->d_x, ctx->d_final_norm, ctx->d_normed, embd,
+        x, ctx->d_final_norm, ctx->d_normed, embd,
         ctx->rms_norm_eps, ctx->norm_scale, 0);
     fast_qx(ctx, ctx->d_normed, embd, 1u, s);
     fast_mv(ctx, &ctx->d_output, ctx->d_normed, embd,
             ctx->d_logits, 0, 1u, s);
+    if (ctx->glimmer) {
+        k_f_logits<<<(ctx->vocab_size + block - 1) / block, block, 0, s>>>(
+            ctx->d_logits, ctx->vocab_size, ctx->logit_scale, ctx->logit_softcap);
+    }
     if (argmax) {
         const uint32_t ab = 1024u;
         const size_t smem = ab * (sizeof(float) + sizeof(uint32_t));
@@ -705,12 +607,10 @@ static void fast_submit_head(OcCudaContext *ctx, cudaStream_t s, bool argmax)
     }
 }
 
-/* ─── Batched prefill submission ─────────────────────────────────────────── */
-
-/* One layer over a [n_tok, embd] activation tile. */
-static void fast_submit_batch_layer(OcCudaContext *ctx, uint32_t l,
-                                    uint32_t n_tok, uint32_t pos0,
-                                    cudaStream_t s)
+/* A graph replay reads its position from st. A prompt tile has a host
+ * position and one row per token. Both paths use exactly the same layer. */
+static void fast_layer(OcCudaContext *ctx, uint32_t l, uint32_t n_tok,
+                       uint32_t pos0, const OcFastState *st, cudaStream_t s)
 {
     const uint32_t embd = ctx->n_embd;
     const uint32_t hd = ctx->head_dim;
@@ -732,6 +632,10 @@ static void fast_submit_batch_layer(OcCudaContext *ctx, uint32_t l,
             ctx->d_bk, kd, n_tok, s);
     fast_mv(ctx, &ctx->d_attn_v[l], ctx->d_bnormed, embd,
             ctx->d_bv, kd, n_tok, s);
+    /* Reuse the wider FFN gate buffer until the attention branch ends. */
+    if (ctx->glimmer)
+        fast_mv(ctx, &ctx->d_attn_gate[l], ctx->d_bnormed, embd,
+                ctx->d_bg, qd, n_tok, s);
 
     {
         dim3 grid(nh + nkv, n_tok);
@@ -741,9 +645,9 @@ static void fast_submit_batch_layer(OcCudaContext *ctx, uint32_t l,
             ctx->d_attn_k_bias ? ctx->d_attn_k_bias[l] : NULL,
             ctx->d_attn_q_norm ? ctx->d_attn_q_norm[l] : NULL,
             ctx->d_attn_k_norm ? ctx->d_attn_k_norm[l] : NULL,
-            nh, nkv, hd, ctx->rope_dim, ctx->rope_theta, eps,
-            ctx->yarn_factor, ctx->yarn_orig_ctx,
-            pos0, NULL, qd, kd);
+            nh, nkv, hd, ctx->l_rope_dim ? ctx->l_rope_dim[l] : ctx->rope_dim,
+            ctx->rope_theta, eps, ctx->yarn_factor, ctx->yarn_orig_ctx,
+            pos0, st, qd, kd, ctx->glimmer);
     }
 
     {
@@ -756,7 +660,7 @@ static void fast_submit_batch_layer(OcCudaContext *ctx, uint32_t l,
         k_f_kvwrite<<<grid, block, 0, s>>>(
             kkl, vvl, ctx->d_bk, ctx->d_bv,
             ctx->d_attn_v_bias ? ctx->d_attn_v_bias[l] : NULL,
-            ctx->kv_row, kv_n, pos0, NULL, kd);
+            ctx->kv_row, kv_n, pos0, st, kd);
     }
 
     {
@@ -773,12 +677,18 @@ static void fast_submit_batch_layer(OcCudaContext *ctx, uint32_t l,
             ctx->d_bq, kkl, vvl, ctx->d_battn, ctx->d_bscores,
             ctx->n_ctx, nh, nkv, hd,
             ctx->attn_scale > 0.0f ? ctx->attn_scale : rsqrtf((float)hd),
-            ctx->kv_row, pos0, NULL, qd, qd);
+            ctx->kv_row, pos0, st, qd, qd, ctx->l_sliding ? ctx->l_sliding[l] : 0u);
     }
 
+    if (ctx->glimmer)
+        oc_cuda_sigmoid_gate(ctx->d_battn, ctx->d_bg, (size_t)n_tok * qd, s);
     fast_qx(ctx, ctx->d_battn, qd, n_tok, s);
     fast_mv(ctx, &ctx->d_attn_output[l], ctx->d_battn, qd,
             ctx->d_bnormed, embd, n_tok, s);
+    if (ctx->glimmer)
+        k_f_rmsnorm<<<dim3(1, n_tok), block, block * sizeof(float), s>>>(
+            ctx->d_bnormed, ctx->d_post_attn_norm[l], ctx->d_bnormed, embd,
+            ctx->post_norm_eps, 1.0f, embd);
     k_f_residual_rms<<<dim3(1, n_tok), block, block * sizeof(float), s>>>(
         ctx->d_bx, ctx->d_bnormed, ctx->d_ffn_norm[l], ctx->d_bnormed,
         embd, eps, ctx->norm_scale, embd);
@@ -793,8 +703,38 @@ static void fast_submit_batch_layer(OcCudaContext *ctx, uint32_t l,
     fast_qx(ctx, ctx->d_bg, n_ff, n_tok, s);
     fast_mv(ctx, &ctx->d_ffn_down[l], ctx->d_bg, n_ff,
             ctx->d_bnormed, embd, n_tok, s);
+    if (ctx->glimmer)
+        k_f_rmsnorm<<<dim3(1, n_tok), block, block * sizeof(float), s>>>(
+            ctx->d_bnormed, ctx->d_post_ffw_norm[l], ctx->d_bnormed, embd,
+            ctx->post_norm_eps, 1.0f, embd);
     k_f_resadd<<<(n_tok * embd + block - 1) / block, block, 0, s>>>(
         ctx->d_bx, ctx->d_bnormed, (size_t)n_tok * embd);
+}
+
+static void fast_body(OcCudaContext *ctx, uint32_t n, uint32_t pos0,
+                      const OcFastState *st, cudaStream_t s)
+{
+    if (ctx->glimmer)
+        k_f_rmsnorm<<<dim3(1, n), FAST_BLOCK, FAST_BLOCK * sizeof(float), s>>>(
+            ctx->d_bx, NULL, ctx->d_bx, ctx->n_embd, ctx->rms_norm_eps, 1.0f,
+            ctx->n_embd);
+    for (uint32_t l = 0; l < ctx->n_layer; l++)
+        fast_layer(ctx, l, n, pos0, st, s);
+}
+
+static void fast_submit_step(OcCudaContext *ctx, cudaStream_t s, bool argmax)
+{
+    const OcFastState *st = (const OcFastState *)ctx->d_fast_state;
+    const OcCudaWeight *emb = &ctx->d_tok_embeddings;
+    if (emb->packed) {
+        oc_cuda_mmq_get_row_dev(emb->qtype, emb->data, &st->token,
+                                ctx->d_bx, emb->cols, s);
+    } else {
+        k_f_embed_f32<<<(emb->cols + FAST_BLOCK - 1) / FAST_BLOCK, FAST_BLOCK, 0, s>>>(
+            (const float *)emb->data, st, ctx->d_bx, emb->cols);
+    }
+    fast_body(ctx, 1, 0, st, s);
+    fast_submit_head(ctx, s, argmax, ctx->d_bx);
 }
 
 /* ─── Host API ───────────────────────────────────────────────────────────── */
@@ -849,8 +789,7 @@ extern "C" OcError oc_cuda_fast_step(OcCudaContext *ctx)
 {
     if (!ctx || !ctx->fast_stream) return OC_ERR_INVALID_ARG;
     cudaStream_t s = fast_stream(ctx);
-    fast_submit_body(ctx, s);
-    fast_submit_head(ctx, s, false);
+    fast_submit_step(ctx, s, false);
     return cudaGetLastError() == cudaSuccess ? OC_OK : OC_ERR_BACKEND;
 }
 
@@ -865,8 +804,7 @@ static bool fast_build_graph(OcCudaContext *ctx)
     cudaGraphExec_t exec = NULL;
     if (cudaStreamBeginCapture(s, cudaStreamCaptureModeGlobal) != cudaSuccess)
         return false;
-    fast_submit_body(ctx, s);
-    fast_submit_head(ctx, s, true);
+    fast_submit_step(ctx, s, true);
     if (cudaStreamEndCapture(s, &g) != cudaSuccess || g == NULL)
         return false;
     if (cudaGraphInstantiateWithFlags(&exec, g, 0ull) != cudaSuccess) {
@@ -900,8 +838,7 @@ extern "C" OcError oc_cuda_fast_decode(OcCudaContext *ctx, uint32_t n)
                 return OC_ERR_BACKEND;
     } else {
         for (uint32_t i = 0; i < n; i++) {
-            fast_submit_body(ctx, s);
-            fast_submit_head(ctx, s, true);
+            fast_submit_step(ctx, s, true);
         }
     }
     return cudaGetLastError() == cudaSuccess ? OC_OK : OC_ERR_BACKEND;
@@ -946,8 +883,7 @@ extern "C" OcError oc_cuda_fast_prefill(OcCudaContext *ctx,
                 embd, embd);
         }
 
-        for (uint32_t l = 0; l < ctx->n_layer; l++)
-            fast_submit_batch_layer(ctx, l, tn, p0, s);
+        fast_body(ctx, tn, p0, NULL, s);
     }
 
     /* Seed the decode state: pos = pos0 + n_ids - 1, so the argmax's pos++
@@ -959,24 +895,7 @@ extern "C" OcError oc_cuda_fast_prefill(OcCudaContext *ctx,
             return OC_ERR_BACKEND;
     }
 
-    /* Final norm + lm_head on the last token's residual row. */
-    {
-        float *x_last = ctx->d_bx
-                      + (size_t)((n_ids - 1u) % FAST_BATCH) * embd;
-        k_f_rmsnorm<<<dim3(1, 1), block, block * sizeof(float), s>>>(
-            x_last, ctx->d_final_norm, ctx->d_normed, embd,
-            ctx->rms_norm_eps, ctx->norm_scale, 0);
-        fast_qx(ctx, ctx->d_normed, embd, 1u, s);
-        fast_mv(ctx, &ctx->d_output, ctx->d_normed, embd,
-                ctx->d_logits, 0, 1u, s);
-        if (emit_first) {
-            const uint32_t ab = 1024u;
-            const size_t smem = ab * (sizeof(float) + sizeof(uint32_t));
-            k_f_argmax<<<1, ab, smem, s>>>(ctx->d_logits, ctx->vocab_size,
-                                           ctx->d_fast_ring,
-                                           (OcFastState *)ctx->d_fast_state);
-        }
-    }
+    fast_submit_head(ctx, s, emit_first, ctx->d_bx + ((n_ids - 1u) % T) * embd);
     return cudaGetLastError() == cudaSuccess ? OC_OK : OC_ERR_BACKEND;
 }
 
@@ -984,18 +903,20 @@ extern "C" OcError oc_cuda_fast_prefill(OcCudaContext *ctx,
 
 static bool fast_packed(const OcCudaWeight *w)
 {
-    return w->data != NULL && w->packed && w->qtype != OC_QUANT_BF16;
+    return w->data && w->packed && oc_cuda_mmq_supported(w->qtype, w->cols);
 }
 
 static bool fast_model_ok(const OcCudaContext *ctx)
 {
     /* Architectures the fast forward does not implement. */
     if (ctx->num_experts > 0 || ctx->uses_gemma4 || ctx->is_qwen35 ||
-        ctx->uses_geglu || ctx->logit_softcap > 0.0f || ctx->v_rms_norm)
+        ctx->uses_geglu || ctx->v_rms_norm)
         return false;
-    /* Per-layer geometry (Gemma-4 sliding/global split) unsupported. */
-    if (ctx->l_head_dim || ctx->l_n_head_kv || ctx->l_rope_dim ||
-        ctx->l_rope_theta || ctx->l_sliding)
+    if (ctx->l_head_dim || ctx->l_n_head_kv || ctx->l_rope_theta)
+        return false;
+    if (!ctx->glimmer && (ctx->logit_softcap > 0.0f || ctx->l_rope_dim || ctx->l_sliding))
+        return false;
+    if (ctx->glimmer && ctx->n_ff < ctx->n_head * ctx->head_dim)
         return false;
     if (ctx->kv_row != (size_t)ctx->n_head_kv * ctx->head_dim)
         return false;
@@ -1005,10 +926,16 @@ static bool fast_model_ok(const OcCudaContext *ctx)
         if (ctx->l_out_scale && ctx->l_out_scale[l] != 0.0f &&
             ctx->l_out_scale[l] != 1.0f)
             return false;
-        if (ctx->d_post_attn_norm && ctx->d_post_attn_norm[l])
+        if (ctx->glimmer) {
+            const OcCudaWeight *gate = &ctx->d_attn_gate[l];
+            if (!fast_packed(gate) || gate->rows != ctx->n_head * ctx->head_dim ||
+                gate->cols != ctx->n_embd || !ctx->d_post_attn_norm[l] ||
+                !ctx->d_post_ffw_norm[l] || !ctx->d_attn_q_norm[l] ||
+                !ctx->d_attn_k_norm[l])
+                return false;
+        } else if (ctx->d_post_attn_norm[l] || ctx->d_post_ffw_norm[l]) {
             return false;
-        if (ctx->d_post_ffw_norm && ctx->d_post_ffw_norm[l])
-            return false;
+        }
         if (!ctx->d_attn_norm[l] || !ctx->d_ffn_norm[l]) return false;
         if (!fast_packed(&ctx->d_attn_q[l]) ||
             !fast_packed(&ctx->d_attn_k[l]) ||

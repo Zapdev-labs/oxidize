@@ -109,6 +109,10 @@ typedef struct OcCudaContext {
     uint32_t n_embd, n_head, n_head_kv, n_ff, head_dim, n_layer, vocab_size;
     uint32_t n_ctx, rope_dim;
     float rope_theta, rms_norm_eps, norm_scale;
+    /* Glimmer: weightless embedding RMS, adjacent RoPE pairs only on
+     * local layers, sigmoid attention gate and sandwich norms. */
+    bool glimmer;
+    float post_norm_eps, logit_scale;
     float yarn_factor;
     uint32_t yarn_orig_ctx;
     bool uses_geglu;
@@ -118,8 +122,8 @@ typedef struct OcCudaContext {
      * OcLlamaConfig). The scalar n_head_kv/head_dim/rope_dim/rope_theta above
      * carry the GLOBAL values; these host-side arrays carry the resolved
      * per-layer geometry, mirroring OcLlamaLayer so the forward pass never
-     * re-derives it. Each is n_layer entries, or NULL for non-Gemma-4 models
-     * (in which case the scalars apply to every layer). */
+     * re-derives it. Each is n_layer entries or NULL for uniform geometry.
+     * Glimmer only varies l_sliding and l_rope_dim (zero = NoPE). */
     bool      uses_gemma4;
     uint32_t *l_head_dim;
     uint32_t *l_n_head_kv;
@@ -260,8 +264,7 @@ OcError oc_cuda_selftest(void);
  * at ~one launch per token. Prefill batches up to fast_batch tokens per
  * weight sweep.
  *
- * Gate: dense llama-family only (no MoE/Gemma-4/Qwen3.5/GeGLU/softcap/
- * sliding-window/per-layer geometry), every used weight resident packed.
+ * Gate: dense llama-family or Muse Glimmer, every projection resident packed.
  */
 bool oc_cuda_fast_supported(const OcCudaContext *ctx);
 
