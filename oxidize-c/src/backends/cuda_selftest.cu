@@ -8,6 +8,7 @@
 #include "oxidize/cuda.h"
 #include "oxidize/cuda_kernels.h"
 #include "oxidize/cuda_mmq.h"
+#include "cuda_prefill.h"
 #include "oxidize/quant.h"
 #include "oxidize/qwen35_delta.h"
 
@@ -25,7 +26,7 @@ static bool st_close(const float *a, const float *b, size_t n, float tol)
     for (size_t i = 0; i < n; i++) {
         float d = fabsf(a[i] - b[i]);
         float s = fabsf(a[i]) + fabsf(b[i]) + 1.0f;
-        if (d > tol * s) return false;
+        if (!isfinite(d) || d > tol * s) return false;
     }
     return true;
 }
@@ -393,6 +394,20 @@ OcError oc_cuda_selftest(void)
                 cudaMemcpy(got, d_out, n_tok * rows * sizeof(float),
                            cudaMemcpyDeviceToHost);
             ok = ok && st_close(got, want, n_tok * rows, 3e-3f);
+            /* Wide tiles use the original activation rather than xq. Use
+             * the existing reference's requantized floats as input to
+             * isolate packed-weight expansion, orientation and strides. */
+            OcCudaPrefill *p = oc_prefill_create(rows * cols, NULL);
+            const OcCudaWeight w = {d_w, dev_rb, (uint32_t)qt, rows, cols, true};
+            ok = ok && p &&
+                cudaMemcpy(d_x, xq_s, n_tok * cols * sizeof(float),
+                           cudaMemcpyHostToDevice) == cudaSuccess &&
+                oc_prefill_cast(d_x, d_xh, n_tok * cols, NULL) &&
+                oc_prefill_gemm(p, &w, d_xh, d_out, n_tok - 1) &&
+                cudaMemcpy(got, d_out, (n_tok - 1) * rows * sizeof(float),
+                           cudaMemcpyDeviceToHost) == cudaSuccess &&
+                st_close(got, want, (n_tok - 1) * rows, 1e-3f);
+            oc_prefill_destroy(p);
             cudaFree(d_w); cudaFree(d_x); cudaFree(d_out);
             cudaFree(d_xq); cudaFree(d_xsc); cudaFree(d_xqs); cudaFree(d_xh);
             free(packed); free(dev_packed); free(src);

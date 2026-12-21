@@ -210,6 +210,7 @@ typedef struct OcCudaContext {
     float    *d_bg, *d_bu, *d_bscores;
     uint32_t *d_bprompt;
     uint32_t  fast_batch;
+    struct OcCudaPrefill *prefill; /* wide Q4_K/Q6_K prompt GEMMs only */
     /* int8-activation scratch for the dp4a matvecs (cuda_mmq.h xq path):
      * quantized activations, per-group float2 {scale, exact fp32 sum} pairs,
      * and per-16 int8 sums. One shared scratch, consumed immediately after

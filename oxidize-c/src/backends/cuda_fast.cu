@@ -39,6 +39,7 @@
 #include "oxidize/cuda_mmq.h"
 #include "oxidize/log.h"
 #include "oxidize/quant.h"
+#include "cuda_prefill.h"
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -50,6 +51,8 @@
 #define FAST_ATTN_SMEM_SCORE_CAP 4096u
 #define FAST_RING_CAP      8192u
 #define FAST_BATCH         128u
+#define WIDE_MIN           256u
+#define WIDE_BATCH         4096u
 
 /* Device-resident step state. token/pos are consumed by embed/rope/KV/
  * attention; step indexes the emitted-token ring. Written only by the
@@ -555,35 +558,35 @@ static cudaStream_t fast_stream(OcCudaContext *ctx)
  * consumes this tile must be submitted before the next fast_qx — the
  * scratch is single-buffered, which is safe because stream order is also
  * program order on the fast stream. */
-static void fast_qx(OcCudaContext *ctx, const float *d_x, size_t cols,
+static bool fast_qx(OcCudaContext *ctx, const float *d_x, size_t cols,
                     uint32_t n_tok, cudaStream_t s)
 {
-    oc_cuda_mmq_quantize_x(d_x, ctx->d_xq, ctx->d_xs,
-                           ctx->d_xqsum, ctx->d_xh, n_tok, cols, cols, s);
+    if (ctx->prefill && n_tok >= WIDE_MIN)
+        return oc_prefill_cast(d_x, ctx->d_xh, cols * n_tok, s);
+    return oc_cuda_mmq_quantize_x(d_x, ctx->d_xq, ctx->d_xs,
+                                  ctx->d_xqsum, ctx->d_xh, n_tok, cols, cols, s);
 }
 
 /* One matvec through the dp4a path when the weight type supports it (the
  * activation must already be in the xq scratch), else the f32 mmq path —
  * single-token or batch. d_x is only read by the f32 fallback. */
-static void fast_mv(OcCudaContext *ctx, const OcCudaWeight *w,
-                    const float *d_x, size_t x_stride, float *d_out,
-                    size_t out_stride, uint32_t n_tok, cudaStream_t s)
+static bool fast_mv(OcCudaContext *ctx, const OcCudaWeight *w,
+                    const float *x, float *out, uint32_t n, cudaStream_t s)
 {
-    if (oc_cuda_mmq_xq_supported(w->qtype, w->cols)) {
-        oc_cuda_mmq_matvec_xq(w->qtype, w->data, ctx->d_xq, ctx->d_xs,
-                              ctx->d_xqsum, ctx->d_xh, d_out, n_tok,
-                              out_stride, w->rows, w->cols, s);
-    } else if (n_tok == 1u) {
-        oc_cuda_mmq_matvec(w->qtype, w->data, d_x, d_out,
-                           w->rows, w->cols, s);
-    } else {
-        oc_cuda_mmq_matvec_batch(w->qtype, w->data, d_x, d_out, n_tok,
-                                 x_stride, out_stride, w->rows, w->cols, s);
-    }
+    if (ctx->prefill && n >= WIDE_MIN)
+        return oc_prefill_gemm(ctx->prefill, w, ctx->d_xh, out, n);
+    if (oc_cuda_mmq_xq_supported(w->qtype, w->cols))
+        return oc_cuda_mmq_matvec_xq(w->qtype, w->data, ctx->d_xq, ctx->d_xs,
+                                     ctx->d_xqsum, ctx->d_xh, out, n, w->rows,
+                                     w->rows, w->cols, s);
+    if (n == 1)
+        return oc_cuda_mmq_matvec(w->qtype, w->data, x, out, w->rows, w->cols, s);
+    return oc_cuda_mmq_matvec_batch(w->qtype, w->data, x, out, n,
+                                    w->cols, w->rows, w->rows, w->cols, s);
 }
 
 /* Final norm -> lm_head -> scale/softcap -> optional argmax. */
-static void fast_submit_head(OcCudaContext *ctx, cudaStream_t s, bool argmax,
+static bool fast_submit_head(OcCudaContext *ctx, cudaStream_t s, bool argmax,
                              const float *x)
 {
     const uint32_t embd = ctx->n_embd;
@@ -591,9 +594,9 @@ static void fast_submit_head(OcCudaContext *ctx, cudaStream_t s, bool argmax,
     k_f_rmsnorm<<<dim3(1, 1), block, block * sizeof(float), s>>>(
         x, ctx->d_final_norm, ctx->d_normed, embd,
         ctx->rms_norm_eps, ctx->norm_scale, 0);
-    fast_qx(ctx, ctx->d_normed, embd, 1u, s);
-    fast_mv(ctx, &ctx->d_output, ctx->d_normed, embd,
-            ctx->d_logits, 0, 1u, s);
+    if (!fast_qx(ctx, ctx->d_normed, embd, 1u, s) ||
+        !fast_mv(ctx, &ctx->d_output, ctx->d_normed, ctx->d_logits, 1u, s))
+        return false;
     if (ctx->glimmer) {
         k_f_logits<<<(ctx->vocab_size + block - 1) / block, block, 0, s>>>(
             ctx->d_logits, ctx->vocab_size, ctx->logit_scale, ctx->logit_softcap);
@@ -605,11 +608,12 @@ static void fast_submit_head(OcCudaContext *ctx, cudaStream_t s, bool argmax,
                                        ctx->d_fast_ring,
                                        (OcFastState *)ctx->d_fast_state);
     }
+    return cudaGetLastError() == cudaSuccess;
 }
 
 /* A graph replay reads its position from st. A prompt tile has a host
  * position and one row per token. Both paths use exactly the same layer. */
-static void fast_layer(OcCudaContext *ctx, uint32_t l, uint32_t n_tok,
+static bool fast_layer(OcCudaContext *ctx, uint32_t l, uint32_t n_tok,
                        uint32_t pos0, const OcFastState *st, cudaStream_t s)
 {
     const uint32_t embd = ctx->n_embd;
@@ -625,17 +629,15 @@ static void fast_layer(OcCudaContext *ctx, uint32_t l, uint32_t n_tok,
         ctx->d_bx, ctx->d_attn_norm[l], ctx->d_bnormed, embd, eps,
         ctx->norm_scale, embd);
 
-    fast_qx(ctx, ctx->d_bnormed, embd, n_tok, s);
-    fast_mv(ctx, &ctx->d_attn_q[l], ctx->d_bnormed, embd,
-            ctx->d_bq, qd, n_tok, s);
-    fast_mv(ctx, &ctx->d_attn_k[l], ctx->d_bnormed, embd,
-            ctx->d_bk, kd, n_tok, s);
-    fast_mv(ctx, &ctx->d_attn_v[l], ctx->d_bnormed, embd,
-            ctx->d_bv, kd, n_tok, s);
+    const float *x = ctx->d_bnormed;
+    if (!fast_qx(ctx, x, embd, n_tok, s) ||
+        !fast_mv(ctx, &ctx->d_attn_q[l], x, ctx->d_bq, n_tok, s) ||
+        !fast_mv(ctx, &ctx->d_attn_k[l], x, ctx->d_bk, n_tok, s) ||
+        !fast_mv(ctx, &ctx->d_attn_v[l], x, ctx->d_bv, n_tok, s))
+        return false;
     /* Reuse the wider FFN gate buffer until the attention branch ends. */
-    if (ctx->glimmer)
-        fast_mv(ctx, &ctx->d_attn_gate[l], ctx->d_bnormed, embd,
-                ctx->d_bg, qd, n_tok, s);
+    if (ctx->glimmer && !fast_mv(ctx, &ctx->d_attn_gate[l], x, ctx->d_bg, n_tok, s))
+        return false;
 
     {
         dim3 grid(nh + nkv, n_tok);
@@ -672,19 +674,23 @@ static void fast_layer(OcCudaContext *ctx, uint32_t l, uint32_t n_tok,
                          ? ctx->n_ctx : 0u;
         const size_t asmem = ((size_t)hd + FAST_ATTN_THREADS + nsc)
                            * sizeof(float);
-        dim3 grid(nh, n_tok);
-        k_f_attention<<<grid, FAST_ATTN_THREADS, asmem, s>>>(
-            ctx->d_bq, kkl, vvl, ctx->d_battn, ctx->d_bscores,
-            ctx->n_ctx, nh, nkv, hd,
-            ctx->attn_scale > 0.0f ? ctx->attn_scale : rsqrtf((float)hd),
-            ctx->kv_row, pos0, st, qd, qd, ctx->l_sliding ? ctx->l_sliding[l] : 0u);
+        /* Scores are reused across tiles, independent of the GEMM width. */
+        for (uint32_t t = 0; t < n_tok; t += FAST_BATCH) {
+            const uint32_t rows = min(n_tok - t, FAST_BATCH);
+            k_f_attention<<<dim3(nh, rows), FAST_ATTN_THREADS, asmem, s>>>(
+                ctx->d_bq + t * qd, kkl, vvl, ctx->d_battn + t * qd, ctx->d_bscores,
+                ctx->n_ctx, nh, nkv, hd,
+                ctx->attn_scale > 0.0f ? ctx->attn_scale : rsqrtf((float)hd),
+                ctx->kv_row, pos0 + t, st, qd, qd, ctx->l_sliding ? ctx->l_sliding[l] : 0u);
+        }
     }
 
-    if (ctx->glimmer)
-        oc_cuda_sigmoid_gate(ctx->d_battn, ctx->d_bg, (size_t)n_tok * qd, s);
-    fast_qx(ctx, ctx->d_battn, qd, n_tok, s);
-    fast_mv(ctx, &ctx->d_attn_output[l], ctx->d_battn, qd,
-            ctx->d_bnormed, embd, n_tok, s);
+    if (ctx->glimmer &&
+        !oc_cuda_sigmoid_gate(ctx->d_battn, ctx->d_bg, (size_t)n_tok * qd, s))
+        return false;
+    if (!fast_qx(ctx, ctx->d_battn, qd, n_tok, s) ||
+        !fast_mv(ctx, &ctx->d_attn_output[l], ctx->d_battn, ctx->d_bnormed, n_tok, s))
+        return false;
     if (ctx->glimmer)
         k_f_rmsnorm<<<dim3(1, n_tok), block, block * sizeof(float), s>>>(
             ctx->d_bnormed, ctx->d_post_attn_norm[l], ctx->d_bnormed, embd,
@@ -693,25 +699,25 @@ static void fast_layer(OcCudaContext *ctx, uint32_t l, uint32_t n_tok,
         ctx->d_bx, ctx->d_bnormed, ctx->d_ffn_norm[l], ctx->d_bnormed,
         embd, eps, ctx->norm_scale, embd);
 
-    fast_qx(ctx, ctx->d_bnormed, embd, n_tok, s);
-    fast_mv(ctx, &ctx->d_ffn_gate[l], ctx->d_bnormed, embd,
-            ctx->d_bg, n_ff, n_tok, s);
-    fast_mv(ctx, &ctx->d_ffn_up[l], ctx->d_bnormed, embd,
-            ctx->d_bu, n_ff, n_tok, s);
+    if (!fast_qx(ctx, x, embd, n_tok, s) ||
+        !fast_mv(ctx, &ctx->d_ffn_gate[l], x, ctx->d_bg, n_tok, s) ||
+        !fast_mv(ctx, &ctx->d_ffn_up[l], x, ctx->d_bu, n_tok, s))
+        return false;
     k_f_swiglu<<<(n_tok * n_ff + block - 1) / block, block, 0, s>>>(
         ctx->d_bg, ctx->d_bu, (size_t)n_tok * n_ff);
-    fast_qx(ctx, ctx->d_bg, n_ff, n_tok, s);
-    fast_mv(ctx, &ctx->d_ffn_down[l], ctx->d_bg, n_ff,
-            ctx->d_bnormed, embd, n_tok, s);
+    if (!fast_qx(ctx, ctx->d_bg, n_ff, n_tok, s) ||
+        !fast_mv(ctx, &ctx->d_ffn_down[l], ctx->d_bg, ctx->d_bnormed, n_tok, s))
+        return false;
     if (ctx->glimmer)
         k_f_rmsnorm<<<dim3(1, n_tok), block, block * sizeof(float), s>>>(
             ctx->d_bnormed, ctx->d_post_ffw_norm[l], ctx->d_bnormed, embd,
             ctx->post_norm_eps, 1.0f, embd);
     k_f_resadd<<<(n_tok * embd + block - 1) / block, block, 0, s>>>(
         ctx->d_bx, ctx->d_bnormed, (size_t)n_tok * embd);
+    return cudaGetLastError() == cudaSuccess;
 }
 
-static void fast_body(OcCudaContext *ctx, uint32_t n, uint32_t pos0,
+static bool fast_body(OcCudaContext *ctx, uint32_t n, uint32_t pos0,
                       const OcFastState *st, cudaStream_t s)
 {
     if (ctx->glimmer)
@@ -719,22 +725,23 @@ static void fast_body(OcCudaContext *ctx, uint32_t n, uint32_t pos0,
             ctx->d_bx, NULL, ctx->d_bx, ctx->n_embd, ctx->rms_norm_eps, 1.0f,
             ctx->n_embd);
     for (uint32_t l = 0; l < ctx->n_layer; l++)
-        fast_layer(ctx, l, n, pos0, st, s);
+        if (!fast_layer(ctx, l, n, pos0, st, s)) return false;
+    return true;
 }
 
-static void fast_submit_step(OcCudaContext *ctx, cudaStream_t s, bool argmax)
+static bool fast_submit_step(OcCudaContext *ctx, cudaStream_t s, bool argmax)
 {
     const OcFastState *st = (const OcFastState *)ctx->d_fast_state;
     const OcCudaWeight *emb = &ctx->d_tok_embeddings;
     if (emb->packed) {
-        oc_cuda_mmq_get_row_dev(emb->qtype, emb->data, &st->token,
-                                ctx->d_bx, emb->cols, s);
+        if (!oc_cuda_mmq_get_row_dev(emb->qtype, emb->data, &st->token,
+                                     ctx->d_bx, emb->cols, s))
+            return false;
     } else {
         k_f_embed_f32<<<(emb->cols + FAST_BLOCK - 1) / FAST_BLOCK, FAST_BLOCK, 0, s>>>(
             (const float *)emb->data, st, ctx->d_bx, emb->cols);
     }
-    fast_body(ctx, 1, 0, st, s);
-    fast_submit_head(ctx, s, argmax, ctx->d_bx);
+    return fast_body(ctx, 1, 0, st, s) && fast_submit_head(ctx, s, argmax, ctx->d_bx);
 }
 
 /* ─── Host API ───────────────────────────────────────────────────────────── */
@@ -789,8 +796,7 @@ extern "C" OcError oc_cuda_fast_step(OcCudaContext *ctx)
 {
     if (!ctx || !ctx->fast_stream) return OC_ERR_INVALID_ARG;
     cudaStream_t s = fast_stream(ctx);
-    fast_submit_step(ctx, s, false);
-    return cudaGetLastError() == cudaSuccess ? OC_OK : OC_ERR_BACKEND;
+    return fast_submit_step(ctx, s, false) ? OC_OK : OC_ERR_BACKEND;
 }
 
 /* Capture the single-token decode step (body + head + argmax) into a CUDA
@@ -804,9 +810,13 @@ static bool fast_build_graph(OcCudaContext *ctx)
     cudaGraphExec_t exec = NULL;
     if (cudaStreamBeginCapture(s, cudaStreamCaptureModeGlobal) != cudaSuccess)
         return false;
-    fast_submit_step(ctx, s, true);
+    const bool ok = fast_submit_step(ctx, s, true);
     if (cudaStreamEndCapture(s, &g) != cudaSuccess || g == NULL)
         return false;
+    if (!ok) {
+        cudaGraphDestroy(g);
+        return false;
+    }
     if (cudaGraphInstantiateWithFlags(&exec, g, 0ull) != cudaSuccess) {
         cudaGraphDestroy(g);
         return false;
@@ -838,7 +848,7 @@ extern "C" OcError oc_cuda_fast_decode(OcCudaContext *ctx, uint32_t n)
                 return OC_ERR_BACKEND;
     } else {
         for (uint32_t i = 0; i < n; i++) {
-            fast_submit_step(ctx, s, true);
+            if (!fast_submit_step(ctx, s, true)) return OC_ERR_BACKEND;
         }
     }
     return cudaGetLastError() == cudaSuccess ? OC_OK : OC_ERR_BACKEND;
@@ -883,7 +893,7 @@ extern "C" OcError oc_cuda_fast_prefill(OcCudaContext *ctx,
                 embd, embd);
         }
 
-        fast_body(ctx, tn, p0, NULL, s);
+        if (!fast_body(ctx, tn, p0, NULL, s)) return OC_ERR_BACKEND;
     }
 
     /* Seed the decode state: pos = pos0 + n_ids - 1, so the argmax's pos++
@@ -895,8 +905,8 @@ extern "C" OcError oc_cuda_fast_prefill(OcCudaContext *ctx,
             return OC_ERR_BACKEND;
     }
 
-    fast_submit_head(ctx, s, emit_first, ctx->d_bx + ((n_ids - 1u) % T) * embd);
-    return cudaGetLastError() == cudaSuccess ? OC_OK : OC_ERR_BACKEND;
+    return fast_submit_head(ctx, s, emit_first, ctx->d_bx + ((n_ids - 1u) % T) * embd)
+         ? OC_OK : OC_ERR_BACKEND;
 }
 
 /* ─── Attach / detach ────────────────────────────────────────────────────── */
@@ -960,12 +970,33 @@ static bool fast_model_ok(const OcCudaContext *ctx)
     return true;
 }
 
+/* The head is always a narrow projection. Check all the other weights
+ * before selecting a batch size above the packed kernels' limit. */
+static size_t wide_workspace(const OcCudaContext *ctx)
+{
+    if (!ctx->glimmer || ctx->n_ctx < WIDE_MIN) return 0;
+    size_t largest = 0;
+    for (uint32_t l = 0; l < ctx->n_layer; l++) {
+        const OcCudaWeight *weights[] = {
+            &ctx->d_attn_q[l], &ctx->d_attn_k[l], &ctx->d_attn_v[l],
+            &ctx->d_attn_gate[l], &ctx->d_attn_output[l], &ctx->d_ffn_gate[l],
+            &ctx->d_ffn_up[l], &ctx->d_ffn_down[l],
+        };
+        for (const OcCudaWeight *w : weights) {
+            if (w->qtype != OC_QUANT_Q4_K_S && w->qtype != OC_QUANT_Q4_K_M &&
+                w->qtype != OC_QUANT_Q6_K) return 0;
+            const size_t elements = (size_t)w->rows * w->cols;
+            if (elements > largest) largest = elements;
+        }
+    }
+    return largest;
+}
+
 extern "C" void oc_cuda_fast_attach(OcCudaContext *ctx)
 {
     if (!ctx || !ctx->initialized || ctx->fast_ok) return;
     if (!fast_model_ok(ctx)) return;
 
-    const uint32_t T = FAST_BATCH;
     const uint32_t embd = ctx->n_embd;
     const uint32_t qd = ctx->n_head * ctx->head_dim;
     const uint32_t kd = ctx->n_head_kv * ctx->head_dim;
@@ -974,6 +1005,10 @@ extern "C" void oc_cuda_fast_attach(OcCudaContext *ctx)
     cudaStream_t s = NULL;
     if (cudaStreamCreateWithFlags(&s, cudaStreamNonBlocking) != cudaSuccess)
         return;
+    ctx->fast_stream = (void *)s;
+    const size_t wide = wide_workspace(ctx);
+    if (wide) ctx->prefill = oc_prefill_create(wide, s);
+    const uint32_t T = min(ctx->n_ctx, ctx->prefill ? WIDE_BATCH : FAST_BATCH);
 
 #define FAST_ALLOC(ptr, bytes)                                              \
     do {                                                                    \
@@ -991,7 +1026,7 @@ extern "C" void oc_cuda_fast_attach(OcCudaContext *ctx)
     FAST_ALLOC(ctx->d_battn,   (size_t)T * qd * sizeof(float));
     FAST_ALLOC(ctx->d_bg,      (size_t)T * n_ff * sizeof(float));
     FAST_ALLOC(ctx->d_bu,      (size_t)T * n_ff * sizeof(float));
-    FAST_ALLOC(ctx->d_bscores, (size_t)T * ctx->n_head * ctx->n_ctx
+    FAST_ALLOC(ctx->d_bscores, (size_t)min(T, FAST_BATCH) * ctx->n_head * ctx->n_ctx
                                * sizeof(float));
     FAST_ALLOC(ctx->d_bprompt, T * sizeof(uint32_t));
 
@@ -1003,39 +1038,22 @@ extern "C" void oc_cuda_fast_attach(OcCudaContext *ctx)
         if (qd > max_cols) max_cols = qd;
         const uint32_t mg = max_cols / 32u;
         ctx->xq_max_groups = mg;
-        FAST_ALLOC(ctx->d_xq,    (size_t)T * mg * 32u);
-        FAST_ALLOC(ctx->d_xs,    (size_t)T * mg * 2u * sizeof(float));
-        FAST_ALLOC(ctx->d_xqsum, (size_t)T * mg * 2u * sizeof(int32_t));
+        const size_t groups = (size_t)min(T, WIDE_MIN) * mg;
+        FAST_ALLOC(ctx->d_xq,    groups * 32u);
+        FAST_ALLOC(ctx->d_xs,    groups * 2u * sizeof(float));
+        FAST_ALLOC(ctx->d_xqsum, groups * 2u * sizeof(int32_t));
         FAST_ALLOC(ctx->d_xh,    (size_t)T * mg * 64u);
     }
 #undef FAST_ALLOC
 
-    ctx->fast_stream = (void *)s;
     ctx->fast_ring_cap = FAST_RING_CAP;
     ctx->fast_batch = T;
     ctx->fast_ok = true;
     return;
 
 fail:
-    oc_log(OC_LOG_WARN, "cuda: fast path setup failed (stream or workspace "
-           "allocation); using the standard CUDA path");
-    cudaFree(ctx->d_fast_state); ctx->d_fast_state = NULL;
-    cudaFree(ctx->d_fast_ring);  ctx->d_fast_ring = NULL;
-    cudaFree(ctx->d_bx);      ctx->d_bx = NULL;
-    cudaFree(ctx->d_bnormed); ctx->d_bnormed = NULL;
-    cudaFree(ctx->d_bq);      ctx->d_bq = NULL;
-    cudaFree(ctx->d_bk);      ctx->d_bk = NULL;
-    cudaFree(ctx->d_bv);      ctx->d_bv = NULL;
-    cudaFree(ctx->d_battn);   ctx->d_battn = NULL;
-    cudaFree(ctx->d_bg);      ctx->d_bg = NULL;
-    cudaFree(ctx->d_bu);      ctx->d_bu = NULL;
-    cudaFree(ctx->d_bscores); ctx->d_bscores = NULL;
-    cudaFree(ctx->d_bprompt); ctx->d_bprompt = NULL;
-    cudaFree(ctx->d_xq);     ctx->d_xq = NULL;
-    cudaFree(ctx->d_xs);     ctx->d_xs = NULL;
-    cudaFree(ctx->d_xqsum);  ctx->d_xqsum = NULL;
-    cudaFree(ctx->d_xh);     ctx->d_xh = NULL;
-    cudaStreamDestroy(s);
+    oc_log(OC_LOG_WARN, "cuda: fast path workspace allocation failed");
+    oc_cuda_fast_detach(ctx);
 }
 
 extern "C" void oc_cuda_fast_detach(OcCudaContext *ctx)
@@ -1049,6 +1067,8 @@ extern "C" void oc_cuda_fast_detach(OcCudaContext *ctx)
         cudaGraphDestroy((cudaGraph_t)ctx->fast_graph);
         ctx->fast_graph = NULL;
     }
+    oc_prefill_destroy(ctx->prefill);
+    ctx->prefill = NULL;
     cudaFree(ctx->d_fast_state); ctx->d_fast_state = NULL;
     cudaFree(ctx->d_fast_ring);  ctx->d_fast_ring = NULL;
     cudaFree(ctx->d_bx);      ctx->d_bx = NULL;

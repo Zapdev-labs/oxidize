@@ -20,6 +20,9 @@
  */
 #include "oxidize/cuda_mmq.h"
 #include "oxidize/quant.h"
+#include "cuda_prefill.h"
+
+#include <cublas_v2.h>
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -93,6 +96,118 @@ __device__ __forceinline__ void mq_scale_min_k4(uint32_t j,
         *out_sc = (uint8_t)((scales[j + 4] & 0x0Fu) | ((scales[j - 4] >> 6) << 4));
         *out_m  = (uint8_t)(((scales[j + 4] >> 4) & 0x0Fu) | ((scales[j] >> 6) << 4));
     }
+}
+
+/* Wide prompt tiles are compute-bound. Expand just the current projection
+ * into FP16 for a dense tensor-core GEMM; keep packed weights for decode.
+ * One warp per 256 weights. Each lane writes two 4-half vectors (Q4) or
+ * four half pairs (Q6); all lanes in a warp share the block header. */
+template<bool Q6>
+__global__ void k_expand_k(const uint8_t *packed, __half *out, size_t blocks)
+{
+    const size_t b = ((size_t)blockIdx.x * blockDim.x + threadIdx.x) >> 5;
+    if (b >= blocks) return;
+    const unsigned lane = threadIdx.x & 31u;
+    const uint8_t *src = packed + b * (Q6 ? MQ_DEV_Q6_K_SIZE : MQ_DEV_Q4_K_SIZE);
+    __half *dst = out + b * 256;
+    if (!Q6) {
+        const unsigned pair = lane >> 3, j = (lane & 7u) * 4u;
+        const uint32_t q = *(const uint32_t *)(src + 16 + pair * 32 + j);
+        const float d = mq_f16(src[0], src[1]), m = mq_f16(src[2], src[3]);
+        #pragma unroll
+        for (unsigned h = 0; h < 2; h++) {
+            const unsigned g = pair * 2 + h;
+            uint8_t sc, mn;
+            mq_scale_min_k4(g, src + 4, &sc, &mn);
+            const float a = d * sc, z = m * mn;
+            const unsigned bits = q >> (4 * h);
+            const __half2 lo = __floats2half2_rn(a * (bits & 15) - z,
+                                                a * ((bits >> 8) & 15) - z);
+            const __half2 hi = __floats2half2_rn(a * ((bits >> 16) & 15) - z,
+                                                a * ((bits >> 24) & 15) - z);
+            __half2 *row = (__half2 *)(dst + g * 32 + j);
+            row[0] = lo;
+            row[1] = hi;
+        }
+    } else {
+        const unsigned p = lane >> 4, j = (lane & 15u) * 2u;
+        const unsigned high = *(const uint16_t *)(src + 128 + p * 32 + j);
+        const float d = mq_f16(src[208], src[209]);
+        #pragma unroll
+        for (unsigned g = 0; g < 4; g++) {
+            const unsigned idx = p * 128 + g * 32 + j;
+            const unsigned low = *(const uint16_t *)(src + p * 64 + (g & 1) * 32 + j);
+            const unsigned q = ((low >> (4 * (g >> 1))) & 0x0f0fu)
+                             | (((high >> (2 * g)) & 0x0303u) << 4);
+            const float a = d * (int8_t)src[192 + (idx >> 4)];
+            *(__half2 *)(dst + idx) = __floats2half2_rn(
+                a * ((int)(q & 63) - 32), a * ((int)(q >> 8) - 32));
+        }
+    }
+}
+
+__global__ void k_cast_half(const float2 *x, __half2 *out, size_t pairs)
+{
+    const size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < pairs) out[i] = __float22half2_rn(x[i]);
+}
+
+bool oc_prefill_cast(const float *x, void *half_x, size_t count, cudaStream_t s)
+{
+    k_cast_half<<<(count + 511) / 512, 256, 0, s>>>(
+        (const float2 *)x, (__half2 *)half_x, count / 2);
+    return cudaGetLastError() == cudaSuccess;
+}
+
+struct OcCudaPrefill {
+    cublasHandle_t blas;
+    cudaStream_t stream;
+    __half *w;
+    size_t capacity;
+};
+
+void oc_prefill_destroy(OcCudaPrefill *p)
+{
+    if (!p) return;
+    if (p->blas) cublasDestroy(p->blas);
+    cudaFree(p->w);
+    free(p);
+}
+
+OcCudaPrefill *oc_prefill_create(size_t max_weights, cudaStream_t s)
+{
+    OcCudaPrefill *p = (OcCudaPrefill *)calloc(1, sizeof(*p));
+    if (!p) return NULL;
+    p->stream = s;
+    p->capacity = max_weights;
+    if (cublasCreate(&p->blas) != CUBLAS_STATUS_SUCCESS ||
+        cublasSetStream(p->blas, s) != CUBLAS_STATUS_SUCCESS ||
+        cudaMalloc(&p->w, max_weights * sizeof(__half)) != cudaSuccess) {
+        oc_prefill_destroy(p);
+        return NULL;
+    }
+    return p;
+}
+
+bool oc_prefill_gemm(OcCudaPrefill *p, const OcCudaWeight *w,
+                     const void *half_x, float *out, uint32_t tokens)
+{
+    const size_t elements = (size_t)w->rows * w->cols;
+    if (elements > p->capacity) return false;
+    const size_t blocks = elements / 256;
+    const uint8_t *src = (const uint8_t *)w->data;
+    if (w->qtype == OC_QUANT_Q6_K)
+        k_expand_k<true><<<(blocks + 7) / 8, 256, 0, p->stream>>>(src, p->w, blocks);
+    else
+        k_expand_k<false><<<(blocks + 7) / 8, 256, 0, p->stream>>>(src, p->w, blocks);
+    if (cudaGetLastError() != cudaSuccess) return false;
+    /* Row-major X W^T is column-major W^T X; no explicit transposes. */
+    const float alpha = 1, beta = 0;
+    return cublasGemmEx(p->blas, CUBLAS_OP_T, CUBLAS_OP_N,
+                        w->rows, tokens, w->cols, &alpha,
+                        p->w, CUDA_R_16F, w->cols, half_x, CUDA_R_16F, w->cols,
+                        &beta, out, CUDA_R_32F, w->rows, CUBLAS_COMPUTE_32F,
+                        CUBLAS_GEMM_DEFAULT_TENSOR_OP) == CUBLAS_STATUS_SUCCESS;
 }
 
 /* ── Per-group dot products ───────────────────────────────────────────────

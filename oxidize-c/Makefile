@@ -315,12 +315,14 @@ cuda: NVCC_FLAGS := -O2 -Iinclude -DOC_CUDA $(NVCC_GENCODE) \
 # Linking the executable non-PIE is the right side to fix: it costs only ASLR
 # on the binary itself, whereas rebuilding every C object as -fPIE just to
 # accommodate the device stubs would apply to the CPU build too.
-cuda: LDFLAGS := -lm -lpthread -L$(CUDA_HOME)/lib64 -lcudart -lstdc++ -no-pie
+cuda: LDFLAGS := -lm -lpthread -L$(CUDA_HOME)/lib64 -lcudart -lcublas -lstdc++ -no-pie
 cuda: $(CUDA_LIB_OBJS) $(CUDA_OBJS) $(BIN_OBJS)
 	gcc $(CPPFLAGS) $(CFLAGS) -no-pie -o oxidize-c $(CUDA_LIB_OBJS) $(CUDA_OBJS) $(BIN_OBJS) $(LDFLAGS)
 
 %.cuo: %.cu
-	nvcc $(NVCC_FLAGS) -c -o $@ $<
+	nvcc $(NVCC_FLAGS) -MMD -MP -MF $@.d -c -o $@ $<
+
+-include $(CUDA_OBJS:%=%.d)
 
 # Vulkan build (OC_VULKAN). Compute shaders are compiled by glslc into SPIR-V
 # word arrays (*.spv.h) that the C sources include. VULKAN_INCLUDE names a
@@ -354,7 +356,7 @@ oc-vkbench: scripts/oc_vkbench.c $(VK_LIB_OBJS) | $(VK_SPV)
 clean:
 	rm -f $(LIB_OBJS) $(BIN_OBJS) $(ALL_SAN_OBJS) \
 	      $(TEST_SRCS:.c=.o) $(TEST_SRCS:.c=.d) \
-	      $(CUDA_OBJS) \
+	      $(CUDA_OBJS) $(CUDA_OBJS:%=%.d) \
 	      $(VK_LIB_OBJS) $(VK_LIB_OBJS:.o=.d) $(VK_SPV) oc-vkbench \
 	      $(DEP_FILES) \
 	      oxidize-c oc-tokenize oc-eval test_runner test_runner.* liboxidize-c.a
