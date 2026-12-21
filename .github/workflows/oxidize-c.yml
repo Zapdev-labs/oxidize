@@ -123,6 +123,7 @@ jobs:
           cuda: "12.9.1"
           method: network
           sub-packages: '["nvcc", "cudart-dev"]'
+          non-cuda-sub-packages: '["libcublas-dev"]'
 
       - name: Build with CUDA
         run: |
