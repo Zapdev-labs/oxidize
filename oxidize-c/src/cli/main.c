@@ -145,6 +145,7 @@ static void print_help(void)
 "  --mtp-model PATH       K2-Horizon: load an mtp-*.gguf nextn head sidecar\n"
 "  --backend cpu|cuda     Compute backend (default cpu)\n"
 "  --cuda-selftest        Run CUDA kernel self-test (no GGUF) and exit\n"
+"  --bench --bench-iters N  Time prompt and greedy generation separately\n"
 "  --stream-experts       SSD expert offload (no whole-file readahead/mlock)\n"
 "  --gpu                  Offload to the GPU where the architecture supports it\n"
 "                         (qwen4exp: output head on Vulkan)\n"
@@ -168,6 +169,45 @@ static uint32_t clamp_experts_per_tok(const OcLlamaModel *model, uint32_t k)
     uint32_t max = model->cfg.num_experts + model->cfg.zero_expert_count;
     if (max == 0) return k;
     return k > max ? max : k;
+}
+
+/* Prefill also produces the first token. Each iteration starts at position
+ * zero (no prefix reuse), and the two intervals include device completion. */
+static OcError cuda_bench(OcCudaContext *gpu, const OcTokenizer *tok,
+                          const OcCliArgs *args, const uint32_t *ids, size_t n)
+{
+    if (!oc_cuda_fast_supported(gpu)) return OC_ERR_BACKEND;
+    if (n > gpu->n_ctx) return OC_ERR_INVALID_ARG;
+    printf("benchmark: CUDA, %zu prompt tokens, %d iterations, %u max tokens\n",
+           n, args->bench_iterations, args->n_predict);
+    double best = 0.0, sum = 0.0;
+    for (int iter = 0; iter < args->bench_iterations; iter++) {
+        uint32_t token;
+        double start = oc_clock_mono_sec();
+        OcError e = oc_cuda_fast_prefill(gpu, ids, n, 0, true);
+        if (e == OC_OK) e = oc_cuda_fast_take(gpu, 1, &token);
+        if (e != OC_OK) return e;
+        double first = oc_clock_mono_sec();
+        uint32_t steps = 0;
+        while (steps + 1u < args->n_predict && n + steps < gpu->n_ctx &&
+               !oc_tokenizer_is_eog(tok, token)) {
+            e = oc_cuda_fast_decode(gpu, 1);
+            if (e == OC_OK) e = oc_cuda_fast_take(gpu, 1, &token);
+            if (e != OC_OK) return e;
+            if (oc_tokenizer_is_eog(tok, token)) break;
+            steps++;
+        }
+        double elapsed = oc_clock_mono_sec() - first;
+        double speed = elapsed > 0 ? steps / elapsed : 0;
+        printf("  iter %d: %u decode tokens in %.4fs = %.2f tok/s (prefill: %.2f tok/s)\n",
+               iter + 1, steps, elapsed, speed, n / (first - start));
+        fflush(stdout);
+        sum += speed;
+        if (speed > best) best = speed;
+    }
+    printf("benchmark: best=%.2f tok/s, avg=%.2f tok/s\n",
+           best, sum / args->bench_iterations);
+    return OC_OK;
 }
 
 static OcError run_generation(const OcCliArgs *args)
@@ -195,7 +235,8 @@ static OcError run_generation(const OcCliArgs *args)
         fclose(f);
         prompt = file_prompt;
     }
-    if (prompt == NULL) prompt = "";
+    if (prompt == NULL) prompt = args->bench
+        ? "The quick brown fox jumps over the lazy dog." : "";
 
     oc_log(OC_LOG_INFO, "loading model: %s", args->model_path);
     OcLlamaModel model;
@@ -226,24 +267,7 @@ static OcError run_generation(const OcCliArgs *args)
         }
     }
 
-    /* Clamp the context before anything sizes a KV cache off it. Models now
-     * advertise context lengths far beyond what their cache can occupy:
-     * Gemma 4 reports 262144, which at its 4096-element KV row needs 515 GB
-     * of f32 cache. Never raise it above the model's own value — the RoPE
-     * tables and the cache indexing both assume positions stay in range. */
-    /* Without --ctx, fall back to OC_CLI_DEFAULT_MAX_CTX rather than the
-     * advertised value. Defaulting to the model's own number means an 8B
-     * Llama-3.1 tries to allocate 34 GB of KV cache before emitting a token,
-     * which is the difference between "slow" and "unusable". */
-    {
-        uint32_t want = args->n_ctx > 0 ? args->n_ctx : OC_CLI_DEFAULT_MAX_CTX;
-        if (want < model.cfg.n_ctx) {
-            oc_log(OC_LOG_INFO, "ctx: capping context %u -> %u%s",
-                   model.cfg.n_ctx, want,
-                   args->n_ctx > 0 ? "" : " (default; --ctx N to change)");
-            model.cfg.n_ctx = want;
-        }
-    }
+    cap_model_ctx(&model, args->n_ctx);
     if (args->experts_per_tok > 0 && model.cfg.num_experts > 0) {
         uint32_t k = clamp_experts_per_tok(&model, args->experts_per_tok);
         oc_log(OC_LOG_INFO, "moe: experts-per-tok %u -> %u",
@@ -286,6 +310,12 @@ static OcError run_generation(const OcCliArgs *args)
             return OC_ERR_BACKEND;
         }
         e = oc_cuda_init(&cuda_ctx, &model);
+        if (e != OC_OK && (model.arch == OC_ARCH_MUSE_GLIMMER || args->bench)) {
+            fprintf(stderr, "error: CUDA init failed (%s)\n", oc_error_msg(e));
+            oc_llama_free(&model);
+            free(file_prompt);
+            return e;
+        }
         if (e != OC_OK) {
             fprintf(stderr, "error: CUDA init failed (%s), falling back to CPU\n",
                     oc_error_msg(e));
@@ -302,6 +332,8 @@ static OcError run_generation(const OcCliArgs *args)
                            plan.persistent_decode_kernels ? "yes" : "no");
                 }
             }
+            if (args->prefill_chunk_size && args->prefill_chunk_size < cuda_ctx.fast_batch)
+                cuda_ctx.fast_batch = args->prefill_chunk_size;
             oc_log(OC_LOG_INFO, "cuda: model uploaded to GPU, using CUDA forward");
         }
     }
@@ -347,20 +379,32 @@ static OcError run_generation(const OcCliArgs *args)
     e = oc_tokenizer_load_from_gguf(&model.gguf.unified, &tok);
     if (e != OC_OK) {
         fprintf(stderr, "error: tokenizer load failed (%s)\n", oc_error_msg(e));
+        if (use_cuda) oc_cuda_free(&cuda_ctx);
         oc_llama_free(&model);
         free(file_prompt);
         return e;
     }
 
-    OcLlamaSession sess;
-    OcKvCacheType kv = oc_llama_select_kv_type(model.cfg.n_ctx, args->kv_type);
-    if (!oc_cli_kv_compress_enabled(args->kv_compress) &&
-        args->auto_tune && args->kv_type == NULL && have_plan &&
-        plan.kv_turboquant)
-        kv = plan.kv_cache;
-    e = oc_llama_session_init_with_compress(&model, &sess, kv, args->kv_compress);
+    OcLlamaSession sess = {0};
+    if (use_cuda) {
+        /* Allocate only the host sampling buffer. GPU layers never read a
+         * CPU session's KV cache, even at long context. */
+        if (!args->bench && (args->temperature > 0.0f || args->repeat_penalty != 1.0f ||
+                             !oc_cuda_fast_supported(&cuda_ctx))) {
+            sess.logits = malloc(model.cfg.vocab_size * sizeof(float));
+            if (!sess.logits) e = OC_ERR_OOM;
+        }
+    } else {
+        OcKvCacheType kv = oc_llama_select_kv_type(model.cfg.n_ctx, args->kv_type);
+        if (!oc_cli_kv_compress_enabled(args->kv_compress) &&
+            args->auto_tune && args->kv_type == NULL && have_plan &&
+            plan.kv_turboquant)
+            kv = plan.kv_cache;
+        e = oc_llama_session_init_with_compress(&model, &sess, kv, args->kv_compress);
+    }
     if (e != OC_OK) {
         fprintf(stderr, "error: session init failed (%s)\n", oc_error_msg(e));
+        if (use_cuda) oc_cuda_free(&cuda_ctx);
         oc_tokenizer_free(&tok);
         oc_llama_free(&model);
         free(file_prompt);
@@ -446,11 +490,24 @@ static OcError run_generation(const OcCliArgs *args)
     free(chat_prompt);
     if (e != OC_OK || n_ids == 0) {
         fprintf(stderr, "error: prompt encode failed (%s)\n", oc_error_msg(e));
+        if (use_cuda) oc_cuda_free(&cuda_ctx);
         oc_llama_session_free(&sess);
         oc_tokenizer_free(&tok);
         oc_llama_free(&model);
         free(file_prompt);
         return e != OC_OK ? e : OC_ERR_TOKENIZER;
+    }
+
+    if (args->bench) {
+        e = cuda_bench(&cuda_ctx, &tok, args, ids, n_ids);
+        if (e != OC_OK)
+            fprintf(stderr, "error: CUDA benchmark failed (%s)\n", oc_error_msg(e));
+        free(ids);
+        oc_cuda_free(&cuda_ctx);
+        oc_tokenizer_free(&tok);
+        oc_llama_free(&model);
+        free(file_prompt);
+        return e;
     }
 
     oc_log(OC_LOG_INFO, "prompt: %zu tokens, generating up to %d",
@@ -504,13 +561,11 @@ static OcError run_generation(const OcCliArgs *args)
      * weight matrix together instead of sweeping the whole model once per
      * token. The last token's logits seed the generation loop.
      *
-     * The CUDA path keeps the per-token loop: its forward already uploads the
-     * weights once and the batched CPU scratch would not help it. Hopper
-     * chunked_prefill_tokens is a CPU/OpenAI scheduler knob; there is no
-     * CUDA batched prefill runtime. */
+     * Packed CUDA models use the device tile path; the legacy backend still
+     * submits one token at a time. */
     float *logits = sess.logits;
     uint32_t next_tok = ids[n_ids - 1];
-    const double prefill_start = oc_clock_wall_sec();
+    const double prefill_start = oc_clock_mono_sec();
     if (use_cuda) {
         if (fast_cuda) {
             /* One async submission for the whole prompt: batched weight
@@ -558,7 +613,7 @@ static OcError run_generation(const OcCliArgs *args)
         }
     }
     if (e == OC_OK) {
-        const double pf = oc_clock_wall_sec() - prefill_start;
+        const double pf = oc_clock_mono_sec() - prefill_start;
         if (pf > 0.0) {
             oc_log(OC_LOG_INFO, "prefill: %zu tokens in %.3fs = %.2f tok/s",
                    n_ids, pf, (double)n_ids / pf);
@@ -579,16 +634,11 @@ static OcError run_generation(const OcCliArgs *args)
         bool eos_reached = false;
         OcMtpStats mtp_stats;
         memset(&mtp_stats, 0, sizeof mtp_stats);
-        /* Fast greedy decode pulls finished tokens out of the device ring in
-         * 64-token harvests; the GPU stays several chunks ahead because each
-         * oc_cuda_fast_decode call enqueues its whole sequence async. */
-        uint32_t fast_ring[64];
-        size_t fast_have = 0, fast_idx = 0;
-        if (fast_greedy) {
-            e = oc_cuda_fast_take(&cuda_ctx, 1, fast_ring);
-            if (e == OC_OK) fast_have = 1;
-        }
-        double decode_start = oc_clock_wall_sec();
+        /* Harvest each graph immediately: waiting for a large block here
+         * delays streaming and performs extra forwards beyond EOG. */
+        uint32_t first_token = 0;
+        if (fast_greedy) e = oc_cuda_fast_take(&cuda_ctx, 1, &first_token);
+        double decode_start = oc_clock_mono_sec();
         while (emitted < (size_t)args->n_predict && !eos_reached && e == OC_OK) {
             uint32_t sampled;
             if (k2_mtp) {
@@ -656,36 +706,19 @@ static OcError run_generation(const OcCliArgs *args)
                 continue;
             }
             if (fast_greedy) {
-                /* Harvested tokens arrive from the device ring; submit the
-                 * next chunk as soon as the buffer drains so the GPU never
-                 * waits on the host. */
-                if (fast_idx >= fast_have) {
-                    /* Cap the submission by remaining KV room: the device
-                     * state has no n_ctx bound, so the host (which mirrors
-                     * pos 1:1) must stop the chain before overflow. */
-                    int64_t room = (int64_t)cuda_ctx.n_ctx - sess.pos;
-                    if (room <= 0) {
-                        oc_log(OC_LOG_WARN,
-                               "context window full at position %lld",
-                               (long long)sess.pos);
-                        break;
-                    }
-                    uint32_t want = (uint32_t)args->n_predict -
-                                    (uint32_t)emitted;
-                    if (want > 64u) want = 64u;
-                    if ((int64_t)want > room) want = (uint32_t)room;
-                    e = oc_cuda_fast_decode(&cuda_ctx, want);
+                if (emitted == 0) {
+                    sampled = first_token;
+                } else {
+                    if (sess.pos >= (int64_t)cuda_ctx.n_ctx) break;
+                    e = oc_cuda_fast_decode(&cuda_ctx, 1);
+                    if (e == OC_OK) e = oc_cuda_fast_take(&cuda_ctx, 1, &sampled);
                     if (e != OC_OK) break;
-                    e = oc_cuda_fast_take(&cuda_ctx, want, fast_ring);
-                    if (e != OC_OK) break;
-                    fast_have = want;
-                    fast_idx = 0;
+                    sess.pos++;
                 }
-                sampled = fast_ring[fast_idx++];
             } else {
-            sampled = oc_sample(logits, model.cfg.vocab_size, &scfg,
-                                        recent, recent_len);
-            scfg.seed++;
+                sampled = oc_sample(logits, model.cfg.vocab_size, &scfg,
+                                    recent, recent_len);
+                scfg.seed++;
             }
             if (oc_tokenizer_is_eog(&tok, sampled)) { eos_reached = true; break; }
 
@@ -702,12 +735,9 @@ static OcError run_generation(const OcCliArgs *args)
             if (recent_len < RECENT_CAP) recent[recent_len++] = sampled;
             else recent[emitted % RECENT_CAP] = sampled;
 
-            /* Forward the sampled token to get next logits. */
-            if (fast_greedy) {
-                /* Ring slot 0 is the prefill argmax, which no decode step has
-                 * consumed yet. Later tokens each mirror one device step. */
-                if (emitted > 1) sess.pos++;
-            } else if (fast_cuda) {
+            if (use_cuda && emitted == 1) decode_start = oc_clock_mono_sec();
+            if (fast_greedy || (use_cuda && emitted == args->n_predict)) continue;
+            if (fast_cuda) {
                 if (sess.pos >= (int64_t)cuda_ctx.n_ctx) {
                     oc_log(OC_LOG_WARN,
                            "context window full at position %lld",
@@ -757,12 +787,13 @@ static OcError run_generation(const OcCliArgs *args)
                        (1024.0 * 1024.0),
                    oc_expert_stream_fault_ms(model.expert_stream));
         }
-        if (decode_start > 0 && emitted > 0) {
-            double elapsed = oc_clock_wall_sec() - decode_start;
+        const size_t timed = use_cuda && emitted ? emitted - 1 : emitted;
+        if (decode_start > 0 && timed > 0) {
+            double elapsed = oc_clock_mono_sec() - decode_start;
             if (elapsed > 0) {
-                double tps = (double)emitted / elapsed;
+                double tps = (double)timed / elapsed;
                 fprintf(stderr, "\n%.2f tok/s (%zu tokens in %.3fs)\n",
-                        tps, emitted, elapsed);
+                        tps, timed, elapsed);
                 oc_log(OC_LOG_INFO, "speed: %.2f tok/s", tps);
             }
         }
@@ -1205,6 +1236,8 @@ int main(int argc, char **argv)
             fprintf(stderr, "error: --bench-iters must be greater than zero\n");
             return 1;
         }
+        if (args.backend && !strcmp(args.backend, "cuda"))
+            return run_generation(&args) == OC_OK ? 0 : 1;
         /* Benchmark mode: run N iterations and report tok/s. */
         OcLlamaModel model;
         OcError e = oc_llama_load(args.model_path, &model);
