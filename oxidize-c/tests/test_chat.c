@@ -8,6 +8,54 @@
 #include <stdint.h>
 #include <string.h>
 
+Test(chat, glimmer_stream_only_shows_complete_user_messages)
+{
+    OcGlimmerReply r = {0};
+    const char *hidden[] = {
+        " to", "=self", "<|message|>", "not an answer", " to=user", "<|message|>",
+        "still private", "<|eom|>", "<|start|>", "assistant", " to=commentary",
+        "<|message|>", "progress", "<|eom|>", "<|start|>", "assistant", " to", "=user",
+        "<|message|>"
+    };
+    for (size_t i = 0; i < sizeof hidden / sizeof *hidden; i++)
+        cr_assert_not(oc_glimmer_reply_visible(&r, hidden[i]), "piece %zu", i);
+    cr_assert(oc_glimmer_reply_visible(&r, "Ottawa"));
+    cr_assert(oc_glimmer_reply_visible(&r, "."));
+    cr_assert_not(oc_glimmer_reply_visible(&r, "<|eom|>"));
+    cr_assert_not(oc_glimmer_reply_visible(&r, "trailing data"));
+}
+
+Test(chat, glimmer_conversation_has_one_system_header_and_one_open_reply)
+{
+    const char *roles[] = {"user", "assistant", "user"};
+    const char *texts[] = {"Pick a city.", "Lima", "Which country?"};
+    char prompt[8192];
+    OcChatTemplate kind = oc_chat_detect("muse-glimmer");
+    cr_assert_eq(kind, OC_CHAT_GLIMMER);
+    cr_assert_gt(oc_chat_render_messages(kind, roles, texts, 3, prompt, sizeof prompt), 0);
+    const char *sys = strstr(prompt, "<|start|>system<|message|>");
+    cr_assert_not_null(sys);
+    cr_assert_null(strstr(sys+1, "<|start|>system<|message|>"));
+    cr_assert_not_null(strstr(prompt, "<|start|>assistant to=user<|message|>Lima<|eot|>"));
+    const char *tail = strstr(prompt, "Which country?");
+    cr_assert_not_null(tail);
+    cr_assert_str_eq(tail, "Which country?<|eot|><|start|>assistant");
+    cr_assert_eq(oc_chat_render_messages(kind, roles, texts, 3, prompt, 12), 0);
+}
+
+Test(chat, glimmer_direct_reply_and_invalid_recipient)
+{
+    OcGlimmerReply r = {0};
+    cr_assert_not(oc_glimmer_reply_visible(&r, " to=user"));
+    cr_assert_not(oc_glimmer_reply_visible(&r, "<|message|>"));
+    cr_assert(oc_glimmer_reply_visible(&r, "42"));
+    cr_assert_not(oc_glimmer_reply_visible(&r, "<|start|>"));
+    cr_assert_not(oc_glimmer_reply_visible(&r, "assistant to=user"));
+    cr_assert_not(oc_glimmer_reply_visible(&r, "-defined-tool"));
+    cr_assert_not(oc_glimmer_reply_visible(&r, "<|message|>"));
+    cr_assert_not(oc_glimmer_reply_visible(&r, "tool argument"));
+}
+
 Test(chat, chatml_user_message)
 {
     char out[1024];

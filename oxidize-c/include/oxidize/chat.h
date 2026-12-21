@@ -24,6 +24,7 @@ typedef enum {
     OC_CHAT_GEMMA,              /* Gemma: <start_of_turn>role\n...        */
     OC_CHAT_PLAIN,              /* Plain text concatenation              */
     OC_CHAT_K2,                 /* K2-Horizon: <|ifm|im_start|>role\n...  */
+    OC_CHAT_GLIMMER,            /* full conversation, including system    */
 } OcChatTemplate;
 
 /* Render a single message into the template buffer.
@@ -61,6 +62,15 @@ size_t oc_chat_render_messages(OcChatTemplate template,
                                const char * const *contents,
                                size_t n_msgs,
                                char *out, size_t out_cap);
+
+/* Zero-initialize after pre-filling Glimmer's open assistant header.
+ * Feed every decoded token, including the message delimiters. */
+typedef struct {
+    char header[sizeof("assistant to=user")];
+    size_t length;
+    bool in_body, visible;
+} OcGlimmerReply;
+bool oc_glimmer_reply_visible(OcGlimmerReply *reply, const char *piece);
 
 /* Auto-detect chat template from architecture string. */
 OcChatTemplate oc_chat_detect(const char *arch_str);
