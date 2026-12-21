@@ -1,5 +1,6 @@
 #pragma once
 
+#include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
 #include "oxidize/error.h"
@@ -31,6 +32,29 @@ typedef struct {
 OcError oc_nemochonk_parse_layout(const char *pattern, size_t expected_sublayers,
                                 OcNemoChonkBlock *blocks, size_t capacity,
                                 size_t *block_count);
+
+enum { OC_NEMOCHONK_RESIDUAL_STREAMS = 3 };
+
+typedef struct {
+    float read[OC_NEMOCHONK_RESIDUAL_STREAMS];
+    float write[OC_NEMOCHONK_RESIDUAL_STREAMS];
+    float retain[OC_NEMOCHONK_RESIDUAL_STREAMS];
+    bool has_writer;
+} OcNemoChonkResidual;
+
+/* Precompute static coefficients once per site at model load. Pass both
+ * writer logits as NULL for the read-only shortcut or final readout. */
+OcError oc_nemochonk_residual_init(OcNemoChonkResidual *site, const float *read_logit,
+                                 const float *write_logit, const float *retention_logit,
+                                 float max_forget);
+
+/* One token, stream-major FP32 state [3][width]. Arrays do not overlap.
+ * Read performs the mix before the caller's RMSNorm. Write injects the
+ * computed branch output while retaining the original wide state in place. */
+OcError oc_nemochonk_residual_read(const OcNemoChonkResidual *site, const float *state,
+                                 size_t width, float *mixed);
+OcError oc_nemochonk_residual_write(const OcNemoChonkResidual *site, float *state,
+                                  size_t width, const float *branch);
 
 /* One token, one GDP head. Arrays must not overlap. state[dv][dk] is
  * zero-initialized for a new sequence and updated in place. q[dk] and

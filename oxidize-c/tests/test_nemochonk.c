@@ -1,4 +1,5 @@
 #include <criterion/criterion.h>
+#include <math.h>
 #include <stdint.h>
 #include <string.h>
 
@@ -52,6 +53,38 @@ Test(nemochonk, rejects_invalid_layout_without_partial_output)
     cr_assert_eq(oc_nemochonk_parse_layout("M*", 2, &block, 1, &n), OC_ERR_INVALID_ARG);
     cr_assert_eq(block.mixer_index, 99);
     cr_assert_eq(n, 99);
+}
+
+Test(nemochonk, wide_residual_read_and_write)
+{
+    const float read[] = {0.0f, logf(3.0f), -logf(3.0f)};
+    const float write[] = {-logf(3.0f), 0.0f, logf(3.0f)};
+    const float retain[] = {0.0f, logf(3.0f), -logf(3.0f)};
+    float state[] = {4, 8, 10, 20, -8, -16}, mixed[2];
+    const float branch[] = {2, -2};
+    OcNemoChonkResidual site;
+    cr_assert_eq(oc_nemochonk_residual_init(&site, read, write, retain, 0.1f), OC_OK);
+    cr_assert_eq(oc_nemochonk_residual_read(&site, state, 2, mixed), OC_OK);
+    cr_assert_float_eq(mixed[0], 7.5f, 1e-6f);
+    cr_assert_float_eq(mixed[1], 15.0f, 1e-6f);
+    cr_assert_eq(oc_nemochonk_residual_write(&site, state, 2, branch), OC_OK);
+    const float expected[] = {4.8f, 6.6f, 11.75f, 17.5f, -4.4f, -17.8f};
+    for (size_t j = 0; j < 6; ++j) cr_assert_float_eq(state[j], expected[j], 2e-6f);
+}
+
+Test(nemochonk, wide_residual_readout_and_invalid_writer)
+{
+    const float logits[] = {-100.0f, 0.0f, 100.0f};
+    float state[] = {4, 8, 16}, mixed = 0;
+    OcNemoChonkResidual site;
+    cr_assert_eq(oc_nemochonk_residual_init(&site, logits, NULL, NULL, 0), OC_OK);
+    cr_assert_eq(oc_nemochonk_residual_read(&site, state, 1, &mixed), OC_OK);
+    cr_assert_float_eq(mixed, 20.0f, 1e-6f);
+    cr_assert_eq(oc_nemochonk_residual_write(&site, state, 1, &mixed), OC_ERR_INVALID_ARG);
+    cr_assert_eq(oc_nemochonk_residual_init(&site, logits, logits, NULL, 0.1f), OC_ERR_INVALID_ARG);
+    cr_assert_eq(oc_nemochonk_residual_init(&site, logits, logits, logits, NAN), OC_ERR_INVALID_ARG);
+    cr_assert_eq(oc_nemochonk_residual_read(&site, state, SIZE_MAX, &mixed), OC_ERR_INVALID_ARG);
+    cr_assert_float_eq(state[1], 8.0f, 1e-6f);
 }
 
 static void reference_step(float *state, const float *q, const float *keys,

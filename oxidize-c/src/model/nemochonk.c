@@ -1,5 +1,6 @@
 #include "oxidize/nemochonk.h"
 
+#include <math.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <string.h>
@@ -54,6 +55,70 @@ OcError oc_nemochonk_parse_layout(const char *pattern, size_t expected_sublayers
         }
     }
     *block_count = count;
+    return OC_OK;
+}
+
+static float sigmoid(float x)
+{
+    const float z = expf(-fabsf(x));
+    return x < 0 ? z / (1.0f + z) : 1.0f / (1.0f + z);
+}
+
+OcError oc_nemochonk_residual_init(OcNemoChonkResidual *site, const float *read_logit,
+                                 const float *write_logit, const float *retention_logit,
+                                 float max_forget)
+{
+    if (!site || !read_logit || (!!write_logit != !!retention_logit) ||
+        !isfinite(max_forget) || max_forget < 0.0f || max_forget > 1.0f)
+        return OC_ERR_INVALID_ARG;
+    OcNemoChonkResidual next = {.has_writer = write_logit != NULL};
+    for (size_t i = 0; i < OC_NEMOCHONK_RESIDUAL_STREAMS; ++i) {
+        if (!isfinite(read_logit[i])) return OC_ERR_INVALID_ARG;
+        next.read[i] = sigmoid(read_logit[i]);
+        if (next.has_writer) {
+            if (!isfinite(write_logit[i]) || !isfinite(retention_logit[i]))
+                return OC_ERR_INVALID_ARG;
+            next.write[i] = 2.0f * sigmoid(write_logit[i]);
+            next.retain[i] = 1.0f - max_forget * sigmoid(-retention_logit[i]);
+        }
+    }
+    *site = next;
+    return OC_OK;
+}
+
+static bool residual_width_valid(size_t width)
+{
+    return width && width <= SIZE_MAX / sizeof(float) / OC_NEMOCHONK_RESIDUAL_STREAMS;
+}
+
+OcError oc_nemochonk_residual_read(const OcNemoChonkResidual *restrict site,
+                                 const float *restrict state, size_t width,
+                                 float *restrict mixed)
+{
+    if (!site || !state || !mixed || !residual_width_valid(width))
+        return OC_ERR_INVALID_ARG;
+    const float *s0 = state, *s1 = state + width, *s2 = state + 2 * width;
+    const float a0 = site->read[0], a1 = site->read[1], a2 = site->read[2];
+    for (size_t i = 0; i < width; ++i)
+        mixed[i] = (a0 * s0[i] + a1 * s1[i]) + a2 * s2[i];
+    return OC_OK;
+}
+
+OcError oc_nemochonk_residual_write(const OcNemoChonkResidual *restrict site,
+                                  float *restrict state, size_t width,
+                                  const float *restrict branch)
+{
+    if (!site || !site->has_writer || !state || !branch || !residual_width_valid(width))
+        return OC_ERR_INVALID_ARG;
+    float *s0 = state, *s1 = state + width, *s2 = state + 2 * width;
+    const float w0 = site->write[0], w1 = site->write[1], w2 = site->write[2];
+    const float r0 = site->retain[0], r1 = site->retain[1], r2 = site->retain[2];
+    for (size_t i = 0; i < width; ++i) {
+        float y = branch[i];
+        s0[i] = r0 * s0[i] + w0 * y;
+        s1[i] = r1 * s1[i] + w1 * y;
+        s2[i] = r2 * s2[i] + w2 * y;
+    }
     return OC_OK;
 }
 
