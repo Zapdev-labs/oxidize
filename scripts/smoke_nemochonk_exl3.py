@@ -25,6 +25,9 @@ def main():
     parser.add_argument("model_dir", type=Path)
     parser.add_argument("--prompt-tokens", type=int, default=8192)
     parser.add_argument("--decode-tokens", type=int, default=128)
+    parser.add_argument("--mtp-tokens", type=int, choices=(0, 1, 2, 3), default=0)
+    parser.add_argument("--warm-jit", action="store_true",
+                        help="exercise the benchmark shapes on a different, uncached prompt first")
     parser.add_argument("--output", type=Path)
     parser.add_argument("--corpus", type=Path,
                         help="optional input corpus; required for tests beyond 8192 tokens")
@@ -37,10 +40,18 @@ def main():
     model = Model.from_config(config)
     tokenizer = Tokenizer.from_config(config)
     cache_tokens = ((args.prompt_tokens + args.decode_tokens + 511) // 256) * 256
-    cache = Cache(model, max_num_tokens=cache_tokens, layer_type=CacheLayer_quant,
-                  k_bits=4, v_bits=4, max_batch_size=1)
+    draft = Model.from_config(config, component="mtp") if args.mtp_tokens else None
+    cache_args = dict(max_num_tokens=cache_tokens, layer_type=CacheLayer_quant,
+                      k_bits=4, v_bits=4, max_batch_size=1, max_history=args.mtp_tokens)
+    cache = Cache(model, **cache_args)
+    draft_cache = Cache(draft, **cache_args) if draft else None
+    print("Loading model on CUDA", flush=True)
     model.load(progressbar=True, device="cuda:0")
-    generator = Generator(model=model, cache=cache, tokenizer=tokenizer, max_batch_size=1)
+    if draft:
+        draft.load(progressbar=True, device="cuda:0")
+    generator = Generator(model=model, cache=cache, tokenizer=tokenizer, max_batch_size=1,
+                          draft_model=draft, draft_cache=draft_cache,
+                          num_draft_tokens=args.mtp_tokens or None)
     smoke = run(generator, tokenizer.encode("The capital city of France is", add_bos=True), 16)
     text = smoke["full_completion"]
     if not re.search(r"\bParis\b", text, flags=re.IGNORECASE):
@@ -54,6 +65,15 @@ def main():
     ids = tokenizer.encode(corpus, add_bos=True)[:, :args.prompt_tokens]
     if ids.shape[-1] != args.prompt_tokens:
         raise RuntimeError("tokenized corpus is shorter than the requested prompt")
+    if args.warm_jit:
+        prefix = tokenizer.encode(
+            "These notes concern an entirely separate astronomy log with no connection to "
+            "the evaluation prompt.\n" * 80, add_bos=True
+        )
+        warm_ids = torch.cat((prefix, ids), dim=1)[:, :args.prompt_tokens]
+        print("Warming CUDA at the benchmark shape with a distinct prefix", flush=True)
+        run(generator, warm_ids, args.decode_tokens)
+    print(f"Measuring {args.prompt_tokens} uncached input tokens", flush=True)
     result = run(generator, ids, args.decode_tokens)
     generated = result["new_tokens"]
     cached = result["cached_tokens"]
@@ -69,11 +89,16 @@ def main():
         "cached_tokens": cached,
         "generated_tokens": generated,
         "cache_bits": 4,
-        "mtp": False,
+        "mtp": bool(draft),
+        "mtp_tokens": args.mtp_tokens,
+        "warm_jit": args.warm_jit,
         "ttft_s": result["time_prefill"],
         "cold_prompt_tokens_per_second_including_first_token": args.prompt_tokens / result["time_prefill"],
         "decode_tokens_per_second_after_first": (generated - 1) / result["time_generate"],
     }
+    if draft:
+        stats["accepted_draft_tokens"] = result.get("accepted_draft_tokens")
+        stats["rejected_draft_tokens"] = result.get("rejected_draft_tokens")
     report = json.dumps(stats, indent=2) + "\n"
     if args.output:
         args.output.write_text(report, encoding="utf-8")

@@ -42,7 +42,9 @@ overrides. The stock EXL3 MTP and vision tensors remain present.
 ## Run
 
 Use [ExLlamaV3 v1.7.5](https://github.com/turboderp-org/exllamav3/releases/tag/v1.7.5)
-or a compatible newer build with NemoChonk support. Download the whole repo,
+or a compatible newer build with NemoChonk support. The v1.7.5 smoke test used
+`tokenizers==0.23.3`; the unmodified v1.7.5 code did not load with 1.0.0.
+Download the whole repo,
 including the index, tokenizer, configuration, and all SafeTensors shards, and
 point ExLlamaV3 at that directory.
 
@@ -51,8 +53,9 @@ point ExLlamaV3 at that directory.
 Text generation passed a short known-answer smoke test on **{report['gpu']}**.
 In a single-stream test, ExLlamaV3 processed **{report['prompt_tokens']:,}** cold
 prompt tokens (zero cache hits) and generated **{report['generated_tokens']}**
-tokens with {report['cache_bits']}-bit KV and MTP disabled. Effective prefill
-including time to the first output token was
+tokens with {report['cache_bits']}-bit KV and MTP disabled. This cold-shape run
+may include initial CUDA kernel compilation. Effective prefill including time to
+the first output token was
 **{report['cold_prompt_tokens_per_second_including_first_token']:.1f} tok/s**;
 decode after the first token was
 **{report['decode_tokens_per_second_after_first']:.1f} tok/s**.
