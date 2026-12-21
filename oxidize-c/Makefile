@@ -322,6 +322,15 @@ cuda: $(CUDA_LIB_OBJS) $(CUDA_OBJS) $(BIN_OBJS)
 %.cuo: %.cu
 	nvcc $(NVCC_FLAGS) -c -o $@ $<
 
+# Run the standalone NemoChonk recurrence parity test without building the
+# full CUDA inference backend.
+test-nemochonk-cuda: test_nemochonk_cuda
+	./test_nemochonk_cuda
+
+test_nemochonk_cuda: src/model/nemochonk.o src/backends/nemochonk_cuda.cu tests/test_nemochonk_cuda.cu include/oxidize/nemochonk_cuda.h
+	$(CUDA_HOME)/bin/nvcc $(CPPFLAGS) -std=c++17 -O2 $(NVCC_GENCODE) \
+		-o $@ $(filter %.o %.cu,$^)
+
 # Vulkan build (OC_VULKAN). Compute shaders are compiled by glslc into SPIR-V
 # word arrays (*.spv.h) that the C sources include. VULKAN_INCLUDE names a
 # header prefix when the Vulkan headers are not installed system-wide, e.g.
@@ -357,6 +366,6 @@ clean:
 	      $(CUDA_OBJS) \
 	      $(VK_LIB_OBJS) $(VK_LIB_OBJS:.o=.d) $(VK_SPV) oc-vkbench \
 	      $(DEP_FILES) \
-	      oxidize-c oc-tokenize oc-eval test_runner test_runner.* liboxidize-c.a
+	      oxidize-c oc-tokenize oc-eval test_runner test_runner.* liboxidize-c.a test_nemochonk_cuda
 
-.PHONY: build lib test lint clean avx512 cuda vulkan manual-tests
+.PHONY: build lib test lint clean avx512 cuda vulkan manual-tests test-nemochonk-cuda
