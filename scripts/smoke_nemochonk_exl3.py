@@ -10,13 +10,19 @@ from exllamav3 import Cache, CacheLayer_quant, Config, Generator, Job, Model, To
 import torch
 
 
-def run(generator, ids, tokens):
+def run(generator, ids, tokens, progress=False):
     job = Job(input_ids=ids, max_new_tokens=tokens)
     generator.enqueue(job)
+    next_progress = 65536
     while generator.num_remaining_jobs():
         for result in generator.iterate():
             if result["stage"] == "streaming" and result["eos"]:
                 return result
+            if progress and result["stage"] == "prefill":
+                done = result["curr_progress"]
+                if done >= next_progress:
+                    print(f"Prefilled {done:,}/{result['max_progress']:,} tokens", flush=True)
+                    next_progress = ((done // 65536) + 1) * 65536
     raise RuntimeError("generation ended without a final result")
 
 
@@ -31,6 +37,8 @@ def main():
     parser.add_argument("--output", type=Path)
     parser.add_argument("--corpus", type=Path,
                         help="optional input corpus; required for tests beyond 8192 tokens")
+    parser.add_argument("--needle", action="store_true",
+                        help="insert and verify an exact retrieval phrase at half context")
     args = parser.parse_args()
     if args.prompt_tokens > 8192 and not args.corpus:
         parser.error("provide a real corpus for prompts beyond 8192 tokens")
@@ -65,6 +73,18 @@ def main():
     ids = tokenizer.encode(corpus, add_bos=True)[:, :args.prompt_tokens]
     if ids.shape[-1] != args.prompt_tokens:
         raise RuntimeError("tokenized corpus is shorter than the requested prompt")
+    phrase = "FROSTGLASS-72853"
+    if args.needle:
+        sentence = tokenizer.encode(f"\nThe observatory's archive phrase is {phrase}.\n")
+        qna = tokenizer.encode(
+            "\nQuestion: What was the observatory's archive phrase? "
+            "Give the phrase exactly, with all letters and digits.\nAnswer:"
+        )
+        middle = args.prompt_tokens // 2
+        end = args.prompt_tokens - sentence.shape[-1] - qna.shape[-1]
+        if end <= middle or args.warm_jit:
+            parser.error("the retrieval test needs room for a midpoint needle and doesn't allow --warm-jit")
+        ids = torch.cat((ids[:, :middle], sentence, ids[:, middle:end], qna), dim=1)
     if args.warm_jit:
         prefix = tokenizer.encode(
             "These notes concern an entirely separate astronomy log with no connection to "
@@ -74,7 +94,7 @@ def main():
         print("Warming CUDA at the benchmark shape with a distinct prefix", flush=True)
         run(generator, warm_ids, args.decode_tokens)
     print(f"Measuring {args.prompt_tokens} uncached input tokens", flush=True)
-    result = run(generator, ids, args.decode_tokens)
+    result = run(generator, ids, args.decode_tokens, progress=True)
     generated = result["new_tokens"]
     cached = result["cached_tokens"]
     if cached or result["prompt_tokens"] != args.prompt_tokens or generated != args.decode_tokens:
@@ -99,6 +119,8 @@ def main():
     if draft:
         stats["accepted_draft_tokens"] = result.get("accepted_draft_tokens")
         stats["rejected_draft_tokens"] = result.get("rejected_draft_tokens")
+    if args.needle:
+        stats["retrieval_phrase_found"] = phrase in result["full_completion"]
     report = json.dumps(stats, indent=2) + "\n"
     if args.output:
         args.output.write_text(report, encoding="utf-8")

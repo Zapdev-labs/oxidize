@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Build an experimental mixed EXL3 variant without recalibrating every expert.
 
-Start with the pinned stock 3.12-bpw artifact, remove its packed representations
+Start with a pinned stock 3.12- or 2.12-bpw artifact, remove its packed representations
 for every published edited matrix, and insert the staged Derisked weights at
 their native effective precision. This reuses stock calibration for unchanged
 matrices; it is not the result of a fresh whole-model Derisked calibration.
@@ -19,6 +19,7 @@ from nemochonk_tensor_map import NANO_PATTERN, NATIVE_REVISION, plan_tensor
 
 HF_INDEX = "model.safetensors.index.json"
 STOCK_REVISION = "055d6a47dde637ea07d7debb9c35d49fe718ce53"
+STOCK_LOW_REVISION = "df4cf9ec9e3922fc3b4ec87c92054971679649f3"
 EDIT_COUNTS = {
     "dsa_wo_mxfp8": 6, "gdp_wo_bf16": 20,
     "routed_up_bf16": 21, "shared_w2_mxfp8": 21,
@@ -109,12 +110,13 @@ def export_patch(staged_dir, receipt_path, patch_dir):
         shutil.copyfile(staged_dir / name, patch_dir / name)
 
 
-def build(native, receipt_path, staged_dir, stock_dir, output_dir):
+def build(native, receipt_path, staged_dir, stock_dir, output_dir, quality_donor=None):
     sources = load_json(staged_dir / "config.json")
     stock_config = load_json(stock_dir / "config.json")
     qconfig = stock_config["quantization_config"]
-    if qconfig["quant_method"] != "exl3" or qconfig["bits"] != 3.12:
-        raise ValueError("requires the pinned stock 3.12-bpw EXL3 artifact")
+    bits = qconfig["bits"]
+    if qconfig["quant_method"] != "exl3" or bits not in (2.12, 3.12):
+        raise ValueError("requires a pinned stock 2.12- or 3.12-bpw EXL3 artifact")
     stock_config.pop("quantization_config")
     stock_config.pop("auto_map", None)
     if stock_config != sources:
@@ -123,6 +125,32 @@ def build(native, receipt_path, staged_dir, stock_dir, output_dir):
     staged = read_checkpoint(staged_dir, HF_INDEX)
     stock = read_checkpoint(stock_dir, HF_INDEX)
     drop, additions = replacements(source_keys(load_json(receipt_path)), staged, stock)
+    donor = {}
+    donor_all = {}
+    if quality_donor:
+        if bits != 2.12:
+            raise ValueError("the higher-precision head donor is for the 2.12-bpw trunk only")
+        donor_config = load_json(quality_donor / "config.json")
+        donor_quant = donor_config.pop("quantization_config")
+        donor_config.pop("auto_map", None)
+        if (donor_config != sources or donor_quant["quant_method"] != "exl3"
+                or donor_quant["bits"] != 3.12 or donor_quant["codebook"] != qconfig["codebook"]):
+            raise ValueError("head donor must use the matching 3.12-bpw architecture and codebook")
+        donor_all = read_checkpoint(quality_donor, HF_INDEX)
+        keep = {name for name in stock if name.startswith(("lm_head.", "mtp."))}
+        donor = {name: t for name, t in donor_all.items() if name.startswith(("lm_head.", "mtp."))}
+        if not keep or set(donor) != keep:
+            raise ValueError("shape-compatible head donor needs identical head and MTP tensor keys")
+        for name, tensor in donor.items():
+            original = stock[name]
+            # The code width changes on the final trellis dimension only.
+            if tensor.dtype != original.dtype or (
+                tensor.shape[:-1] != original.shape[:-1] if name.endswith(".trellis")
+                else tensor.shape != original.shape
+            ):
+                raise ValueError(f"{name}: incompatible head donor tensor geometry")
+        qconfig["head_bits"] = donor_quant["head_bits"]
+        qconfig["mtp_bits"] = donor_quant["mtp_bits"]
 
     # Prefix the stream table rather than moving or sharing either input's files.
     # stage() requires all source paths to resolve beneath one input directory.
@@ -136,12 +164,15 @@ def build(native, receipt_path, staged_dir, stock_dir, output_dir):
     outputs = {}
     for name, t in stock.items():
         if name not in drop:
-            outputs.setdefault(t.shard, []).append(output(name, t, "stock"))
+            group = outputs.setdefault(t.shard, [])
+            group.append(output(name, donor[name], "donor") if name in donor
+                         else output(name, t, "stock"))
     for shard, tensors in additions.items():
         outputs.setdefault(shard, []).extend(output(name, t, "edited") for name, t in tensors.items())
     with tempfile.TemporaryDirectory(dir=output_dir.parent, prefix=".nemochonk-inputs-") as directory:
         stream_root = Path(directory)
-        for label, root, weight_map in (("stock", stock_dir, stock), ("edited", staged_dir, staged)):
+        for label, root, weight_map in (("stock", stock_dir, stock), ("edited", staged_dir, staged),
+                                        ("donor", quality_donor, donor)):
             for shard in {t.shard for t in weight_map.values()}:
                 (stream_root / f"{label}-{shard}").symlink_to((root / shard).resolve())
         for name in ("tekken.json", "LICENSE.md"):
@@ -150,7 +181,11 @@ def build(native, receipt_path, staged_dir, stock_dir, output_dir):
         stage(stream_root, stock_dir, output_dir, sources, outputs, never_pack)
     provenance = {
         "native_revision": NATIVE_REVISION,
-        "stock_exl3_revision": STOCK_REVISION,
+        "stock_exl3_revision": STOCK_LOW_REVISION if bits == 2.12 else STOCK_REVISION,
+        "stock_trunk_bpw": bits,
+        "head_bits": qconfig["head_bits"],
+        "mtp_bits": qconfig["mtp_bits"],
+        "head_and_mtp_donor_exl3_revision": STOCK_REVISION if donor else None,
         "method": "stock EXL3 calibration for unchanged matrices; native precision for DWM edited matrices",
         "replaced_matrices": sorted(source_keys(load_json(receipt_path))),
         "fresh_derisked_calibration": False,
@@ -165,6 +200,8 @@ def main():
     commands = parser.add_subparsers(dest="command", required=True)
     patch = commands.add_parser("export-edits", help="extract the edited matrices for transfer")
     assemble = commands.add_parser("assemble", help="assemble the experimental mixed weights")
+    assemble.add_argument("--quality-donor", type=Path,
+                          help="keep the matching 3.12-bpw variant's higher-bit output head and MTP")
     for cmd, names in ((patch, ("staged", "receipt", "output")),
                        (assemble, ("native", "receipt", "staged", "stock", "output"))):
         for key in names:
@@ -174,7 +211,7 @@ def main():
         if args.command == "export-edits":
             export_patch(args.staged, args.receipt, args.output)
         else:
-            build(args.native, args.receipt, args.staged, args.stock, args.output)
+            build(args.native, args.receipt, args.staged, args.stock, args.output, args.quality_donor)
     except (OSError, ValueError, KeyError, TypeError) as error:
         parser.exit(1, f"Mixed EXL3 export failed: {error}\n")
 
