@@ -124,6 +124,12 @@ question='Write a concise Python function for binary search on a sorted list of 
   time the target alone. CUDA `bench` is greedy. Prefill runs through the
   first output token; decode counts subsequent target tokens, not guesses.
   Speed depends on the prompt and how many proposed tokens the target accepts.
+  With 16 draft slots and greedy decoding on Ampere, the verifier can also
+  propose spans from the current prompt or earlier output. It checks up to
+  128 positions at once and stops at the first difference. Editing a file
+  with long unchanged spans can be much faster than writing new code.
+  This works without caching between requests. Narrow assistant projections
+  are packed to four bits at load; the target stays in its original Q4/Q6.
 - Glimmer chat defaults to `low` effort. The token budget includes reasoning
   before the visible answer; raise it if the response ends early. Use
   `--temperature 0.7 --top-k 0 --top-p 0.95 --seed 42` for sampled generation.
@@ -149,7 +155,9 @@ Open http://127.0.0.1:18986/ (`PORT` overrides the port). The console uses
 `stream: true, timings: true` on `/v1/chat/completions`. It shows model TTFT
 from the start of generation on the server and measures first visible text
 separately in the browser. Decode includes private reasoning, not rejected
-guesses. Prefix reuse is off by default in the console (`cache_prompt: false`);
+guesses. Compare **Binary search** (new code) with **Edit HTML** or **Edit
+JavaScript** (full-file edits of this console). The retrieval presets test
+long prompts. Prefix reuse is off by default in the console (`cache_prompt: false`);
 enable it only with a trusted `--cache-prompt` server. JSON exports contain
 the prompts and answers. For an authenticated server set `OXIDIZE_API_KEY`
 on the Bun process, not in the browser.

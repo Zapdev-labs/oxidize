@@ -8,6 +8,19 @@ const prompts = {
   custom: '',
 };
 
+// Read static files on demand. Never serialize the live DOM, which may
+// contain previous prompts and answers.
+const edits = {
+  html: {
+    path: '/',
+    task: 'Apply these two copy edits in this HTML: change the main heading to "Model performance" and the Run prompt label to "Generate answer". Output the complete updated file in one HTML code block. Keep all other markup intact.',
+  },
+  javascript: {
+    path: '/bench.js',
+    task: 'Modify this JavaScript file: keep only the last 10 runs instead of 20, and rename the JSON download file to model-bench.json. Return the full edited file in a single JavaScript code block without any other changes.',
+  },
+};
+
 // Vary records without changing the prompt between trials. Only the server's
 // tokenizer can supply the actual input length. Never derive rates from bytes.
 function archive(k) {
@@ -75,8 +88,23 @@ function notice(text, error = false) {
 function promptInfo() {
   $('promptInfo').textContent = `${number(editor.value.length)} characters`;
 }
-function preset() {
+async function preset() {
   const key = $('example').value;
+  const edit = edits[key];
+  if (edit && !prompts[key]) {
+    editor.value = '';
+    promptInfo();
+    try {
+      const response = await fetch(edit.path);
+      if (!response.ok) throw new Error(`HTTP ${response.status}`);
+      const source = (await response.text()).trim();
+      prompts[key] = `${edit.task}\n\n\`\`\`${key}\n${source}\n\`\`\``;
+    } catch (error) {
+      if ($('example').value === key) notice(`Could not load ${edit.path}: ${error.message}`, true);
+      return;
+    }
+    if ($('example').value !== key) return;
+  }
   editor.value = prompts[key] ?? archive(Number(key));
   editor.scrollTop = 0;
   promptInfo();
