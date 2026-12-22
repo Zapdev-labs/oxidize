@@ -1,7 +1,7 @@
 /* Wide Gemm for a single prompt, not a batch of independent requests.
  * Keep the target in its original K-quants and expand one matrix at a time.
- * Shorter prompts use half inputs and FP32 accumulation. On long tiles,
- * balance the input channels before using signed int8 tensor cores. */
+ * Balance input channels for signed int8 tensor cores on Glimmer; keep
+ * half inputs and FP32 accumulation for K/V and non-integer paths. */
 #include "cuda_prefill.h"
 #include "cuda_verify.h"
 #include <cublas_v2.h>
@@ -9,6 +9,8 @@
 #include <stdlib.h>
 
 namespace {
+/* Smaller tiles give less reliable channel statistics. Keep the half
+ * path there, independently of the minimum size for a wide GEMM. */
 constexpr unsigned Int8Min = 1024, RowThreads = 512, MaxCols = OC_VERIFY_INT8_MAX_COLS;
 
 __global__ void cast_half(const float2 *x, __half2 *out, size_t pairs)
@@ -26,9 +28,11 @@ struct Gated {
     const float *dg, *du, *dx;
 };
 
-template<bool SwiGLU>
+enum class Input { Plain, SwiGLU, Attention };
+
+template<Input Kind>
 __global__ void balance(const float *x, __half *out, float *s, unsigned n, unsigned k,
-                         Gated ffn = {})
+                         Gated gate = {})
 {
     const unsigned lane = threadIdx.x % 32, warp = threadIdx.x / 32;
     const unsigned col = blockIdx.x * 32 + lane;
@@ -37,13 +41,18 @@ __global__ void balance(const float *x, __half *out, float *s, unsigned n, unsig
     for (unsigned t = warp; t < n; t += 16) {
         const unsigned i = t * k + col;
         float value;
-        if constexpr (SwiGLU) {
-            const float dx = ffn.dx[t];
-            const float g = dx * ffn.dg[col] * ffn.gate[i];
-            const float u = dx * ffn.du[col] * ffn.up[i];
-            value = g * (1.f / (1.f + expf(-g))) * u;
-        } else {
+        if constexpr (Kind == Input::Plain) {
             value = x[i];
+        } else {
+            const float dx = gate.dx[t];
+            const float g = dx * gate.dg[col] * gate.gate[i];
+            if constexpr (Kind == Input::SwiGLU) {
+                const float u = dx * gate.du[col] * gate.up[i];
+                value = g * (1.f / (1.f + expf(-g))) * u;
+            } else {
+                const float e = expf(-fabsf(g));
+                value = x[i] * (g >= 0.f ? 1.f / (1.f + e) : e / (1.f + e));
+            }
         }
         const __half v = __float2half_rn(value);
         out[i] = v;
@@ -182,7 +191,8 @@ bool oc_prefill_cast(OcCudaPrefill *p, const float *x, void *half_x,
                      unsigned n, unsigned k)
 {
     if (oc_prefill_int8(p, n)) {
-        balance<false><<<k / 32, 512, 0, p->stream>>>(x, (__half *)half_x, p->smooth, n, k);
+        balance<Input::Plain><<<k / 32, 512, 0, p->stream>>>(
+            x, (__half *)half_x, p->smooth, n, k);
         pack<false>((__half *)half_x, p->smooth, p->qx, p->dx, n, k, p->stream);
     } else {
         const size_t count = (size_t)n * k;
@@ -218,17 +228,35 @@ bool oc_prefill_swiglu(OcCudaPrefill *p, const OcCudaWeight *gate, const OcCudaW
         return false;
     const unsigned k = gate->rows;
     const Gated ffn = {(const int *)g, (const int *)u, p->dw, p->du, p->dx};
-    balance<true><<<k / 32, 512, 0, p->stream>>>(nullptr, (__half *)half_x, p->smooth, n, k, ffn);
+    balance<Input::SwiGLU><<<k / 32, 512, 0, p->stream>>>(
+        nullptr, (__half *)half_x, p->smooth, n, k, ffn);
+    pack<false>((__half *)half_x, p->smooth, p->qx, p->dx, n, k, p->stream);
+    return cudaGetLastError() == cudaSuccess;
+}
+
+bool oc_prefill_gate(OcCudaPrefill *p, const OcCudaWeight *gate, const float *attn,
+                     float *g, void *half_x, unsigned n)
+{
+    if (!project_int8(p, gate, p->dw, g, n)) return false;
+    const unsigned k = gate->rows;
+    const Gated input = {(const int *)g, nullptr, p->dw, nullptr, p->dx};
+    balance<Input::Attention><<<k / 32, 512, 0, p->stream>>>(
+        attn, (__half *)half_x, p->smooth, n, k, input);
     pack<false>((__half *)half_x, p->smooth, p->qx, p->dx, n, k, p->stream);
     return cudaGetLastError() == cudaSuccess;
 }
 
 bool oc_prefill_gemm(OcCudaPrefill *p, const OcCudaWeight *w,
-                     const void *half_x, float *out, unsigned n)
+                     const void *half_x, float *out, unsigned n, OcPrefillScales *defer)
 {
     const unsigned m = w->rows, k = w->cols;
+    if (defer) *defer = {};
     if (oc_prefill_int8(p, n) && m > 256) {
         if (!project_int8(p, w, p->dw, out, n)) return false;
+        if (defer) {
+            *defer = {p->dx, p->dw};
+            return true;
+        }
         rescale<<<dim3((m + 1023) / 1024, n), 256, 0, p->stream>>>(
             (float4 *)out, (float4 *)p->dw, p->dx, m / 4);
         return cudaGetLastError() == cudaSuccess;

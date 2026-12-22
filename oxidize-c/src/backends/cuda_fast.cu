@@ -57,7 +57,6 @@
 #define FAST_ATTN_SMEM_SCORE_CAP 4096u
 #define FAST_RING_CAP      8192u
 #define FAST_BATCH         128u
-#define WIDE_MIN           256u
 
 /* Device-resident step state. token/pos are consumed by embed/rope/KV/
  * attention; step indexes the emitted-token ring. Written only by the
@@ -238,7 +237,7 @@ __global__ void k_f_residual_rms(float *x, const float *add, const float *w,
  * unnormalized residual stays available for the assistant's feature taps. */
 constexpr unsigned GLIMMER_DIM = 6656;
 __global__ void k_glimmer_post(float *x, float *y, const float *post, const float *next,
-                               float post_eps, float eps, float scale)
+                               float post_eps, float eps, float scale, OcPrefillScales scales)
 {
     constexpr unsigned count = GLIMMER_DIM / FAST_BLOCK;
     static_assert(count * FAST_BLOCK == GLIMMER_DIM);
@@ -246,11 +245,17 @@ __global__ void k_glimmer_post(float *x, float *y, const float *post, const floa
     const unsigned lane = threadIdx.x;
     const unsigned base = blockIdx.x * GLIMMER_DIM + lane;
     float row[count], ss = 0.f;
-    #pragma unroll
-    for (unsigned i = 0; i < count; i++) {
-        row[i] = y[base + i * FAST_BLOCK];
-        ss += row[i] * row[i];
+    if (scales.x) {
+        const float dx = scales.x[blockIdx.x];
+        #pragma unroll
+        for (unsigned i = 0; i < count; i++)
+            row[i] = dx * scales.w[lane + i * FAST_BLOCK] * ((const int *)y)[base + i * FAST_BLOCK];
+    } else {
+        #pragma unroll
+        for (unsigned i = 0; i < count; i++) row[i] = y[base + i * FAST_BLOCK];
     }
+    #pragma unroll
+    for (unsigned i = 0; i < count; i++) ss += row[i] * row[i];
     const float r = rsqrtf(f_block_sum(ss, sums[0]) / GLIMMER_DIM + post_eps);
     ss = 0.f;
     #pragma unroll
@@ -689,7 +694,7 @@ static cudaStream_t fast_stream(OcCudaContext *ctx)
 static bool fast_qx(OcCudaContext *ctx, const float *d_x, size_t cols,
                     uint32_t n_tok, cudaStream_t s)
 {
-    if (ctx->prefill && n_tok >= WIDE_MIN)
+    if (ctx->prefill && n_tok >= OC_PREFILL_MIN)
         return oc_prefill_cast(ctx->prefill, d_x, ctx->d_xh, n_tok, cols);
     if (ctx->d_output.tiled)
         return oc_verify_inputs(d_x, ctx->d_xh, n_tok, cols, s);
@@ -701,10 +706,11 @@ static bool fast_qx(OcCudaContext *ctx, const float *d_x, size_t cols,
  * activation must already be in the xq scratch), else the f32 mmq path —
  * single-token or batch. d_x is only read by the f32 fallback. */
 static bool fast_mv(OcCudaContext *ctx, const OcCudaWeight *w,
-                    const float *x, float *out, uint32_t n, cudaStream_t s)
+                    const float *x, float *out, uint32_t n, cudaStream_t s,
+                    OcPrefillScales *defer = nullptr)
 {
-    if (ctx->prefill && n >= WIDE_MIN)
-        return oc_prefill_gemm(ctx->prefill, w, ctx->d_xh, out, n);
+    if (ctx->prefill && n >= OC_PREFILL_MIN)
+        return oc_prefill_gemm(ctx->prefill, w, ctx->d_xh, out, n, defer);
     if (w->tiled)
         return oc_verify_project(w, ctx->d_xh, out, n, s);
     if (oc_cuda_mmq_xq_supported(w->qtype, w->cols))
@@ -770,10 +776,6 @@ static bool fast_layer(OcCudaContext *ctx, uint32_t l, uint32_t n_tok,
         !fast_mv(ctx, &ctx->d_attn_k[l], x, ctx->d_bk, n_tok, s) ||
         !fast_mv(ctx, &ctx->d_attn_v[l], x, ctx->d_bv, n_tok, s))
         return false;
-    /* Reuse the wider FFN gate buffer until the attention branch ends. */
-    if (ctx->glimmer && !fast_mv(ctx, &ctx->d_attn_gate[l], x, ctx->d_bg, n_tok, s))
-        return false;
-
     {
         dim3 grid(nh + nkv, n_tok);
         k_f_rope_qk<<<grid, block, block * sizeof(float), s>>>(
@@ -820,16 +822,28 @@ static bool fast_layer(OcCudaContext *ctx, uint32_t l, uint32_t n_tok,
         }
     }
 
-    if (ctx->glimmer &&
-        !oc_cuda_sigmoid_gate(ctx->d_battn, ctx->d_bg, (size_t)n_tok * qd, s))
-        return false;
-    if (!fast_qx(ctx, ctx->d_battn, qd, n_tok, s) ||
-        !fast_mv(ctx, &ctx->d_attn_output[l], ctx->d_battn, ctx->d_bnormed, n_tok, s))
+    /* QKV's packed activation is still live. Reuse the FFN gate buffer,
+     * and for INT8 combine the gate epilogue with packing the attention. */
+    const bool integer = oc_prefill_int8(ctx->prefill, n_tok);
+    if (integer) {
+        if (!oc_prefill_gate(ctx->prefill, &ctx->d_attn_gate[l], ctx->d_battn,
+                              ctx->d_bg, ctx->d_xh, n_tok))
+            return false;
+    } else {
+        if (ctx->glimmer &&
+            (!fast_mv(ctx, &ctx->d_attn_gate[l], x, ctx->d_bg, n_tok, s) ||
+             !oc_cuda_sigmoid_gate(ctx->d_battn, ctx->d_bg, (size_t)n_tok * qd, s)))
+            return false;
+        if (!fast_qx(ctx, ctx->d_battn, qd, n_tok, s)) return false;
+    }
+    OcPrefillScales scales = {};
+    if (!fast_mv(ctx, &ctx->d_attn_output[l], ctx->d_battn, ctx->d_bnormed, n_tok, s,
+                 fused ? &scales : nullptr))
         return false;
     if (fused) {
         k_glimmer_post<<<n_tok, block, 0, s>>>(
             ctx->d_bx, ctx->d_bnormed, ctx->d_post_attn_norm[l], ctx->d_ffn_norm[l],
-            ctx->post_norm_eps, eps, ctx->norm_scale);
+            ctx->post_norm_eps, eps, ctx->norm_scale, scales);
     } else {
         if (ctx->glimmer)
             k_f_rmsnorm<<<dim3(1, n_tok), block, block * sizeof(float), s>>>(
@@ -841,7 +855,7 @@ static bool fast_layer(OcCudaContext *ctx, uint32_t l, uint32_t n_tok,
     }
 
     if (!fast_qx(ctx, x, embd, n_tok, s)) return false;
-    if (oc_prefill_int8(ctx->prefill, n_tok)) {
+    if (integer) {
         if (!oc_prefill_swiglu(ctx->prefill, &ctx->d_ffn_gate[l], &ctx->d_ffn_up[l],
                                 ctx->d_bg, ctx->d_bu, ctx->d_xh, n_tok))
             return false;
@@ -853,13 +867,14 @@ static bool fast_layer(OcCudaContext *ctx, uint32_t l, uint32_t n_tok,
             ctx->d_bg, ctx->d_bu, (size_t)n_tok * n_ff);
         if (!fast_qx(ctx, ctx->d_bg, n_ff, n_tok, s)) return false;
     }
-    if (!fast_mv(ctx, &ctx->d_ffn_down[l], ctx->d_bg, ctx->d_bnormed, n_tok, s))
+    if (!fast_mv(ctx, &ctx->d_ffn_down[l], ctx->d_bg, ctx->d_bnormed, n_tok, s,
+                 fused ? &scales : nullptr))
         return false;
     if (fused) {
         const float *next = l + 1 < ctx->n_layer ? ctx->d_attn_norm[l + 1] : NULL;
         k_glimmer_post<<<n_tok, block, 0, s>>>(
             ctx->d_bx, ctx->d_bnormed, ctx->d_post_ffw_norm[l], next,
-            ctx->post_norm_eps, eps, ctx->norm_scale);
+            ctx->post_norm_eps, eps, ctx->norm_scale, scales);
     } else {
         if (ctx->glimmer)
             k_f_rmsnorm<<<dim3(1, n_tok), block, block * sizeof(float), s>>>(
@@ -1373,7 +1388,7 @@ static bool fast_model_ok(const OcCudaContext *ctx)
  * before selecting a batch size above the packed kernels' limit. */
 static size_t wide_workspace(const OcCudaContext *ctx)
 {
-    if (!ctx->glimmer || ctx->n_ctx < WIDE_MIN) return 0;
+    if (!ctx->glimmer || ctx->n_ctx < OC_PREFILL_MIN) return 0;
     size_t largest = 0;
     for (uint32_t l = 0; l < ctx->n_layer; l++) {
         const OcCudaWeight *weights[] = {
@@ -1444,7 +1459,7 @@ extern "C" void oc_cuda_fast_attach(OcCudaContext *ctx)
         if (qd > max_cols) max_cols = qd;
         const uint32_t mg = max_cols / 32u;
         ctx->xq_max_groups = mg;
-        const size_t groups = (size_t)min(T, WIDE_MIN) * mg;
+        const size_t groups = (size_t)min(T, OC_PREFILL_MIN) * mg;
         if (!ctx->d_output.tiled) {
             FAST_ALLOC(ctx->d_xq,    groups * 32u);
             FAST_ALLOC(ctx->d_xs,    groups * 2u * sizeof(float));
