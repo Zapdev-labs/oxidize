@@ -9,6 +9,10 @@
  * resident target. All functions use the target's ordered CUDA stream. */
 bool oc_verify_supported(void);
 bool oc_verify_repack(OcCudaWeight *w, cudaStream_t stream);
+/* Only for assistant weights. Quantize a device BF16 matrix into fresh
+ * Q6_K tiles; the caller still owns the source. */
+bool oc_verify_quantize_draft(OcCudaWeight *out, const void *bf16,
+                              uint32_t rows, uint32_t cols, cudaStream_t stream);
 bool oc_verify_expand(const OcCudaWeight *w, void *out, cudaStream_t stream);
 /* Reuse the half-activation arena: each group of 8 x 32 inputs packs into
  * 320 bytes, versus 512 as half. Round token capacity up to 16. */

@@ -3,9 +3,9 @@
  *
  * Implemented in cuda_dflash2.cu and consumed by cuda_fast.cu, which drives
  * the target's verify loop around it. Everything here is device-resident:
- * the BF16 draft checkpoint lives in GPU memory, the draft KV is a
- * sliding-window ring per layer, and every matrix is device contiguous
- * row-major FP32 unless a function says otherwise.
+ * Q/O and MLP projections use Q6_K, other weights stay BF16 or FP32.
+ * Each layer has a sliding-window KV ring. Inputs and outputs are
+ * contiguous row-major FP32 unless a function says otherwise.
  *
  * The math mirrors the CPU reference in src/model/dflash2.c (itself a port
  * of z-lab/dflash DFlash2DraftModel), so a CPU-vs-GPU comparison of the

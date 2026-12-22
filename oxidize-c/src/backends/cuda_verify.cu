@@ -7,6 +7,7 @@
 #include "cuda_verify.h"
 #include "oxidize/quant.h"
 #include <cuda_fp16.h>
+#include <cuda_bf16.h>
 
 namespace {
 /* Keep the superblock multipliers once per 256 columns. Storing FP32
@@ -198,6 +199,65 @@ __device__ __forceinline__ uint32_t pack6(const uint8_t *p, unsigned g, unsigned
          | (((h >> ((g & 3)*2)) & 0x03030303u) << 4);
 }
 
+__device__ __forceinline__ void store6(Q6Tile &dst, unsigned k, unsigned lane,
+                                        unsigned x, unsigned y, unsigned u, unsigned v)
+{
+    const unsigned lo = 0x0f0f0f0fu, hi = 0x30303030u;
+    dst.lo[k][lane] = make_uint2((x & lo) | ((u & lo) << 4),
+                                 (y & lo) | ((v & lo) << 4));
+    dst.hi[k][lane] = ((x & hi) >> 4) | ((y & hi) >> 2) | (u & hi) | ((v & hi) << 2);
+}
+
+/* Warp per pair of 256-element superblocks. Each four-lane subgroup
+ * computes two independent 16-column scales in the native MMA order.
+ * Only the assistant uses this lossy conversion, never the target. */
+__global__ void quantize_draft(const __nv_bfloat16 *src, Q6Tile *out, unsigned cols)
+{
+    const unsigned i = threadIdx.x / 32, lane = threadIdx.x % 32;
+    const unsigned g = lane / 4, j = lane % 4, blocks = cols / 256;
+    const unsigned base = blockIdx.x / blocks * 16 + i;
+    Q6Tile &tile = out[blockIdx.x];
+    unsigned codes[2][2] = {};
+    #pragma unroll
+    for (unsigned r = 0; r < 2; r++) {
+        const unsigned row = i + 8 * r;
+        const __nv_bfloat16 *p = src + (size_t)(base + 8 * r) * cols
+                                   + blockIdx.x % blocks * 256 + g * 32 + j * 4;
+        float x[2][4], peak[2] = {};
+        #pragma unroll
+        for (unsigned h = 0; h < 2; h++) {
+            #pragma unroll
+            for (unsigned t = 0; t < 4; t++) {
+                x[h][t] = __bfloat162float(p[16 * h + t]);
+                peak[h] = fmaxf(peak[h], fabsf(x[h][t]));
+            }
+            #pragma unroll
+            for (unsigned d = 2; d; d >>= 1)
+                peak[h] = fmaxf(peak[h], __shfl_xor_sync(~0u, peak[h], d));
+        }
+        float top = fmaxf(peak[0], peak[1]);
+        #pragma unroll
+        for (unsigned d = 16; d >= 4; d >>= 1)
+            top = fmaxf(top, __shfl_xor_sync(~0u, top, d));
+        const __half factor = __float2half_rn(top / (31.f * 127.f));
+        const float f = __half2float(factor);
+        if (!lane) tile.d[row] = factor;
+        int sc[2];
+        #pragma unroll
+        for (unsigned h = 0; h < 2; h++) {
+            sc[h] = f > 0 ? max(1, min(127, __float2int_rn(peak[h] / (31.f * f)))) : 0;
+            const float inv = sc[h] ? 1.f / (f * sc[h]) : 0.f;
+            #pragma unroll
+            for (unsigned t = 0; t < 4; t++) {
+                const int q = max(-32, min(31, __float2int_rn(x[h][t] * inv)));
+                codes[r][h] |= unsigned(q + 32) << (8 * t);
+            }
+        }
+        if (!j) tile.scale[g][row] = make_char2(sc[0], sc[1]);
+    }
+    store6(tile, g, 4 * i + j, codes[0][0], codes[1][0], codes[0][1], codes[1][1]);
+}
+
 /* Warp per tile. The device block stride for Q6_K includes alignment pad. */
 __global__ void pack_weights(const uint8_t *src, size_t stride, void *out,
                              unsigned groups, unsigned count, bool q6)
@@ -213,10 +273,7 @@ __global__ void pack_weights(const uint8_t *src, size_t stride, void *out,
         Q6Tile &dst = ((Q6Tile *)out)[tile / 8];
         const unsigned x = pack6(a,k,j), y = pack6(b,k,j);
         const unsigned u = pack6(a,k,j+4), v = pack6(b,k,j+4);
-        const unsigned lo = 0x0f0f0f0fu, hi = 0x30303030u;
-        dst.lo[k][lane] = make_uint2((x & lo) | ((u & lo) << 4),
-                                     (y & lo) | ((v & lo) << 4));
-        dst.hi[k][lane] = ((x & hi) >> 4) | ((y & hi) >> 2) | (u & hi) | ((v & hi) << 2);
+        store6(dst, k, lane, x, y, u, v);
         if (j == 0) {
             dst.scale[k][i] = *(const char2 *)(a + 192 + k*2);
             dst.scale[k][i+8] = *(const char2 *)(b + 192 + k*2);
@@ -311,6 +368,22 @@ bool oc_verify_repack(OcCudaWeight *w, cudaStream_t s)
     w->data = dst;
     w->row_bytes = bytes / w->rows;
     w->tiled = true;
+    return true;
+}
+
+bool oc_verify_quantize_draft(OcCudaWeight *out, const void *bf16,
+                              uint32_t rows, uint32_t cols, cudaStream_t s)
+{
+    if (rows % 16 || cols % 256) return false;
+    const size_t count = (size_t)(rows / 16) * (cols / 256);
+    Q6Tile *dst;
+    if (cudaMalloc(&dst, count * sizeof(Q6Tile)) != cudaSuccess) return false;
+    quantize_draft<<<count, 256, 0, s>>>((const __nv_bfloat16 *)bf16, dst, cols);
+    if (cudaGetLastError() != cudaSuccess || cudaStreamSynchronize(s) != cudaSuccess) {
+        cudaFree(dst);
+        return false;
+    }
+    *out = {dst, count * sizeof(Q6Tile) / rows, OC_QUANT_Q6_K, rows, cols, true, true};
     return true;
 }
 
