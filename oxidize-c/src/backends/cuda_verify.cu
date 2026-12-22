@@ -338,7 +338,9 @@ bool oc_verify_project(const OcCudaWeight *w, const void *x, float *out,
 {
     const Inputs *b = (const Inputs *)x;
     if (w->qtype == OC_QUANT_Q6_K) {
-        if (w->rows < 1024 || tokens <= 8) launch<Q6Tile,16>(w,b,out,tokens,s);
+        /* The floating-point reduction tree must not change when a draft
+         * is truncated or a single token is decoded without speculation. */
+        if (w->rows < 1024) launch<Q6Tile,16>(w,b,out,tokens,s);
         else launch<Q6Tile,4>(w,b,out,tokens,s);
     } else if (w->rows < 1024 || w->rows >= 16384 || w->cols >= 16384) {
         launch<Q4Tile,16>(w,b,out,tokens,s);

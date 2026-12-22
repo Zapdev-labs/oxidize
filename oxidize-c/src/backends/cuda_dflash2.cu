@@ -56,14 +56,14 @@
         }                                                                   \
     } while (0)
 
-/* Cap on selector_top_k: the walk kernel runs 32*k threads (<= 1024) and the
- * top-k scan keeps k entries per thread in local arrays. */
-#define D2_MAX_K 32
+/* At most one warp per candidate in the walk and one 1024-logit partition
+ * per thread in the merge. */
 #define D2_TOPK_THREADS 256
+#define D2_VOCAB_TILE (4 * D2_TOPK_THREADS)
 #define D2_NORM_THREADS 256
 #define D2_CONV_THREADS 256
 #define D2_ATTN_WARPS 4
-#define D2_APPEND_CHUNK 128
+#define D2_APPEND_CHUNK 512
 
 /* ─── Small device helpers ─────────────────────────────────────────────── */
 
@@ -317,73 +317,73 @@ __global__ void k_d2_attn(const float *__restrict__ q,
 
 /* ─── Selector ────────────────────────────────────────────────────────── */
 
-/* Sorted-insert `val`/`id` into the descending k-best list, keeping the
- * earlier entry on ties (the argmax convention). K is the list length: a
- * compile-time K lets the compiler keep the list in registers. */
-template <int K>
-__device__ __forceinline__ void d2_topk_insert(float *bv, uint32_t *bi,
-                                                uint32_t k, float val,
-                                                uint32_t id)
+/* Extract sorted local lists in parallel, then merge only their heads.
+ * Ties choose the lower token id in both stages. All 256 threads see the
+ * same winner so only its owner must advance. */
+struct D2Best { float score; uint32_t token; };
+
+__device__ __forceinline__ D2Best better(D2Best a, D2Best b)
 {
-    if (!(val > bv[k - 1] || (val == bv[k - 1] && id < bi[k - 1]))) return;
-    uint32_t j = k - 1;
-    while (j > 0 && (bv[j - 1] < val || (bv[j - 1] == val && bi[j - 1] > id))) {
-        bv[j] = bv[j - 1];
-        bi[j] = bi[j - 1];
-        j--;
-    }
-    bv[j] = val;
-    bi[j] = id;
+    return b.score > a.score || (b.score == a.score && b.token < a.token) ? b : a;
 }
 
-/* Per-row top-k over the vocabulary. Phase 1 keeps a sorted k-best per
- * thread (ties: smaller id wins, matching the argmax convention); the merge
- * then folds blockDim.x lists serially on thread 0 (k*blockDim.x entries,
- * negligible next to the vocab scan).
- *
- * K is the compile-time list length (0 = use the runtime k, which forces the
- * lists into local memory). The official checkpoint uses 16, instantiated
- * explicitly below. */
-template <int K>
-__global__ void k_d2_topk(const float *__restrict__ logits, uint32_t vocab,
-                          uint32_t k_in, uint32_t rows,
-                          uint32_t *__restrict__ cand,
-                          float *__restrict__ unary, float *scr,
-                          uint32_t *scrid)
+__device__ __forceinline__ D2Best d2_winner(D2Best v)
 {
-    const uint32_t k = K ? (uint32_t)K : k_in;
-    const uint32_t row = blockIdx.x;
-    if (row >= rows) return;
-    const uint32_t tid = threadIdx.x;
-    const float *lg = logits + (size_t)row * vocab;
-
-    float bv[D2_MAX_K];
-    uint32_t bi[D2_MAX_K];
-    for (uint32_t j = 0; j < k; j++) { bv[j] = -INFINITY; bi[j] = 0u; }
-    for (uint32_t v = tid; v < vocab; v += blockDim.x)
-        d2_topk_insert<K>(bv, bi, k, lg[v], v);
-    float *sv = scr + (size_t)row * blockDim.x * k;
-    uint32_t *si = scrid + (size_t)row * blockDim.x * k;
-    for (uint32_t j = 0; j < k; j++) {
-        sv[tid * k + j] = bv[j];
-        si[tid * k + j] = bi[j];
-    }
+    __shared__ D2Best shared[8];
+    const unsigned lane = threadIdx.x & 31;
+    #pragma unroll
+    for (unsigned d = 16; d; d >>= 1)
+        v = better(v, {__shfl_down_sync(~0u, v.score, d),
+                       __shfl_down_sync(~0u, v.token, d)});
+    if (!lane) shared[threadIdx.x / 32] = v;
     __syncthreads();
-    if (tid != 0) return;
+    v = shared[lane % 8];
+    #pragma unroll
+    for (unsigned d = 4; d; d >>= 1)
+        v = better(v, {__shfl_xor_sync(~0u, v.score, d),
+                       __shfl_xor_sync(~0u, v.token, d)});
+    __syncthreads();
+    return v;
+}
 
-    float tv[D2_MAX_K];
-    uint32_t ti[D2_MAX_K];
-    for (uint32_t j = 0; j < k; j++) { tv[j] = -INFINITY; ti[j] = 0u; }
-    for (uint32_t t = 0; t < blockDim.x; t++) {
-        for (uint32_t j = 0; j < k; j++) {
-            const float val = sv[t * k + j];
-            if (val == -INFINITY) continue;
-            d2_topk_insert<K>(tv, ti, k, val, si[t * k + j]);
-        }
+__global__ void k_d2_candidates(const float *logits, unsigned vocab, unsigned k,
+                                 float *values, unsigned *ids)
+{
+    const unsigned start = blockIdx.x * D2_VOCAB_TILE + threadIdx.x;
+    const float *src = logits + blockIdx.y * vocab;
+    D2Best a[4];
+    #pragma unroll
+    for (unsigned i = 0; i < 4; i++) {
+        const unsigned t = start + blockDim.x * i;
+        a[i] = t < vocab ? D2Best{src[t], t} : D2Best{-INFINITY, ~0u};
     }
-    for (uint32_t j = 0; j < k; j++) {
-        unary[row * k + j] = tv[j];
-        cand[row * k + j] = ti[j];
+    const unsigned dest = (blockIdx.y * gridDim.x + blockIdx.x) * k;
+    for (unsigned r = 0; r < k; r++) {
+        const D2Best win = d2_winner(better(better(a[0], a[1]), better(a[2], a[3])));
+        if (threadIdx.x == r) {
+            values[dest + r] = win.score;
+            ids[dest + r] = win.token;
+        }
+        #pragma unroll
+        for (unsigned i = 0; i < 4; i++)
+            if (a[i].token == win.token) a[i] = {-INFINITY, ~0u};
+    }
+}
+
+__global__ void k_d2_merge(const float *values, const unsigned *ids,
+                            unsigned blocks, unsigned k, unsigned *cand, float *unary)
+{
+    const unsigned start = (blockIdx.x * blocks + threadIdx.x) * k;
+    unsigned i = 0;
+    D2Best top = threadIdx.x < blocks ? D2Best{values[start], ids[start]}
+                                      : D2Best{-INFINITY, ~0u};
+    for (unsigned r = 0; r < k; r++) {
+        const D2Best win = d2_winner(top);
+        if (threadIdx.x == r) {
+            cand[blockIdx.x * k + r] = win.token;
+            unary[blockIdx.x * k + r] = win.score;
+        }
+        if (top.token == win.token && ++i < k) top = {values[start + i], ids[start + i]};
     }
 }
 
@@ -781,7 +781,7 @@ static OcError d2_validate_config(OcCudaDraft *d)
         c->num_hidden_layers > OC_DFLASH2_MAX_LAYERS ||
         c->num_attention_heads == 0 || c->num_key_value_heads == 0 ||
         c->num_attention_heads % c->num_key_value_heads != 0 ||
-        c->head_dim == 0 || c->head_dim > 256 ||
+        c->head_dim == 0 || c->head_dim > 256 || c->head_dim % 32 ||
         !((c->head_dim / 32) == 1 || (c->head_dim / 32) == 2 ||
           (c->head_dim / 32) == 4 || (c->head_dim / 32) == 8) ||
         c->n_target_layer_ids == 0 ||
@@ -789,9 +789,10 @@ static OcError d2_validate_config(OcCudaDraft *d)
         c->conv_kernel_size == 0 || c->conv_group_size == 0 ||
         H % c->conv_group_size != 0 ||
         c->block_size == 0 || c->block_size > OC_DFLASH2_MAX_BLOCK ||
-        c->selector_top_k == 0 || c->selector_top_k > D2_MAX_K ||
-        c->selector_top_k > 32 || c->sliding_window == 0 ||
-        c->vocab_size == 0 || c->selector_rank == 0 ||
+        c->selector_top_k == 0 || c->selector_top_k > OC_DFLASH2_MAX_TOP_K ||
+        c->vocab_size < c->selector_top_k || c->vocab_size > D2_TOPK_THREADS * D2_VOCAB_TILE ||
+        c->sliding_window < c->block_size || c->sliding_window > INT32_MAX ||
+        c->selector_rank == 0 || c->selector_rank > OC_DFLASH2_RANK ||
         !(c->rms_norm_eps > 0.0f) || !(c->rope_theta > 0.0f)) {
         oc_log_error("cuda_dflash2: invalid draft config");
         return OC_ERR_FORMAT;
@@ -826,7 +827,7 @@ static OcError d2_validate_config(OcCudaDraft *d)
 
 static OcError d2_alloc(OcCudaDraft *d)
 {
-    const size_t B = OC_DFLASH2_MAX_BLOCK;
+    const size_t B = d->block;
     const size_t H = d->H, vec = d->nkv * d->hd, qd = d->nh * d->hd;
     const size_t inter = d->inter, k = d->top_k;
 
@@ -1215,14 +1216,11 @@ OcError oc_draft_select(OcCudaDraft *d, const float *d_logits, uint32_t anchor,
     if (!xb) return OC_ERR_INVALID_ARG;
     OcError e = d2_gemm(d, d->sel_proj, rank, H, xb, rows, d->w_proj_h);
     if (e != OC_OK) return e;
-    if (k == 16)
-        k_d2_topk<16><<<(uint32_t)rows, D2_TOPK_THREADS, 0, d->stream>>>(
-            d_logits + d->vocab, (uint32_t)d->vocab, (uint32_t)k, (uint32_t)rows,
-            d->w_cand, d->w_unary, d->w_tkv, d->w_tki);
-    else
-        k_d2_topk<0><<<(uint32_t)rows, D2_TOPK_THREADS, 0, d->stream>>>(
-            d_logits + d->vocab, (uint32_t)d->vocab, (uint32_t)k, (uint32_t)rows,
-            d->w_cand, d->w_unary, d->w_tkv, d->w_tki);
+    const unsigned partitions = (d->vocab + D2_VOCAB_TILE - 1) / D2_VOCAB_TILE;
+    k_d2_candidates<<<dim3(partitions, rows), D2_TOPK_THREADS, 0, d->stream>>>(
+        d_logits + d->vocab, d->vocab, k, d->w_tkv, d->w_tki);
+    k_d2_merge<<<rows, D2_TOPK_THREADS, 0, d->stream>>>(
+        d->w_tkv, d->w_tki, partitions, k, d->w_cand, d->w_unary);
     const uint32_t threads = 32u * (uint32_t)k;
     const size_t smem = (2 * rank + k + 1) * sizeof(float);
     k_d2_walk<<<1, threads, smem, d->stream>>>(
