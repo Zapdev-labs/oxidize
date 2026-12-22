@@ -956,13 +956,14 @@ static bool parse_config_json(OcDFlash2Config *cfg, const char *json)
     return true;
 }
 
-OcError oc_dflash2_model_load(OcDFlash2Model *m, const char *st_path,
-                              const char *config_json_path)
+/* Load config.json into cfg (defaults for absent fields). Shared by the CPU
+ * model loader and the CUDA draft, which needs the same parse without the
+ * CPU weights. */
+OcError oc_dflash2_config_load(OcDFlash2Config *cfg, const char *config_json_path)
 {
-    if (!m || !st_path) return OC_ERR_INVALID_ARG;
-    memset(m, 0, sizeof(*m));
-    oc_dflash2_config_init(&m->cfg);
-    if (config_json_path) {
+    if (!cfg || !config_json_path) return OC_ERR_INVALID_ARG;
+    oc_dflash2_config_init(cfg);
+    {
         /* An explicitly supplied config must actually read. A missing or
          * unreadable file silently fell back to the GLM defaults before,
          * which would misinterpret every tensor below. */
@@ -984,7 +985,7 @@ OcError oc_dflash2_model_load(OcDFlash2Model *m, const char *st_path,
             return io_err ? OC_ERR_IO : OC_ERR_FORMAT;
         }
         buf[got] = '\0';
-        bool parsed = parse_config_json(&m->cfg, buf);
+        bool parsed = parse_config_json(cfg, buf);
         /* Sanity: a config that yields no hidden_size at all was not a
          * DFlash2 config.json — garbage JSON would otherwise keep the
          * GLM defaults and load the checkpoint with wrong dimensions. */
@@ -996,6 +997,20 @@ OcError oc_dflash2_model_load(OcDFlash2Model *m, const char *st_path,
                     config_json_path);
             return OC_ERR_FORMAT;
         }
+    }
+    return OC_OK;
+}
+
+OcError oc_dflash2_model_load(OcDFlash2Model *m, const char *st_path,
+                              const char *config_json_path)
+{
+    if (!m || !st_path) return OC_ERR_INVALID_ARG;
+    memset(m, 0, sizeof(*m));
+    if (config_json_path) {
+        OcError ce = oc_dflash2_config_load(&m->cfg, config_json_path);
+        if (ce != OC_OK) return ce;
+    } else {
+        oc_dflash2_config_init(&m->cfg);
     }
 
     /* oc_dflash2_selector_scores is specialized to OC_DFLASH2_RANK (the

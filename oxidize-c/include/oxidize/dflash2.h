@@ -76,6 +76,12 @@ typedef struct OcDFlash2Config {
 /* GLM-5.3-Flash-DFlash2 defaults. */
 void oc_dflash2_config_init(OcDFlash2Config *cfg);
 
+/* Parse a DFlash2 config.json into cfg (absent fields keep the defaults
+ * from oc_dflash2_config_init). Returns OC_ERR_IO when the file cannot be
+ * read, OC_ERR_FORMAT when it is empty, malformed, or carries no
+ * hidden_size. Validates nothing else; loaders check the derived shapes. */
+OcError oc_dflash2_config_load(OcDFlash2Config *cfg, const char *config_json_path);
+
 /* Hugepage-aware allocation for the big per-step working sets (weights,
  * lm_head): anonymous mmap + MADV_HUGEPAGE on Linux, malloc elsewhere.
  * Allocations of at least 1 MiB are mmap-backed and return NULL on
