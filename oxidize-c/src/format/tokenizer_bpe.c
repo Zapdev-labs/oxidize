@@ -207,6 +207,9 @@ struct OcBpeTokenizer {
     uint32_t  separator_id; bool has_separator;
     uint32_t  cls_id;      bool has_cls;
     uint32_t  mask_id;     bool has_mask;
+    /* `tokenizer.ggml.eot_token_id`: the end-of-turn id (Muse-Glimmer's
+     * <|eot|>). EOG, unlike <|eom|> which only ends a message. */
+    uint32_t  eot_id;      bool has_eot;
     /* Whether to map input bytes through the GPT-2 byte_to_unicode table
      * (true for Qwen/GPT2 GGUF-loaded tokenizers; false for the toy
      * `oc_bpe_train` constructor). */
@@ -1323,6 +1326,198 @@ static void render_k2_assistant(OcStrBuf *b, const char *content)
     sb_append(b, "<|ifm|im_end|>");
 }
 
+/* ─── Glimmer (Muse-Glimmer / Llama-4 style) text chat template ──────── */
+
+static bool glimmer_is(const char *s, const char *lit)
+{
+    return s && strcmp(s, lit) == 0;
+}
+
+/* esc(): break "<|" (every special token looks like "<|...|>") and the bare
+ * media placeholders (the multimodal processor rewrites them positionally). */
+static void glimmer_append_escaped(OcStrBuf *b, const char *value)
+{
+    if (!value) return;
+    const char *p = value;
+    while (*p) {
+        if (p[0] == '<' && p[1] == '|') {
+            sb_append(b, "< |");
+            p += 2;
+        } else if (strncmp(p, "<image>", 7) == 0) {
+            sb_append(b, "< image>");
+            p += 7;
+        } else if (strncmp(p, "<video>", 7) == 0) {
+            sb_append(b, "< video>");
+            p += 7;
+        } else {
+            sb_append_n(b, p, 1);
+            p++;
+        }
+    }
+}
+
+/* Case-insensitive search for `needle` (lowercase) in `hay`. */
+static bool glimmer_contains_ci(const char *hay, const char *needle)
+{
+    if (!hay) return false;
+    size_t nl = strlen(needle);
+    for (const char *p = hay; *p; ++p) {
+        size_t i = 0;
+        while (i < nl && p[i]
+               && (p[i] >= 'A' && p[i] <= 'Z' ? p[i] - 'A' + 'a' : p[i]) == needle[i])
+            i++;
+        if (i == nl) return true;
+    }
+    return false;
+}
+
+/* The template rewrites "Reasoning effort" (any of four spellings) to
+ * "Reasoning strength" inside the instructions and adds its own
+ * "Reasoning strength: 512." line only when none is present after that. */
+static void glimmer_append_instructions(OcStrBuf *b, const char *instructions)
+{
+    static const char *const from[] = { "Reasoning effort", "Reasoning Effort",
+                                       "reasoning effort", "REASONING EFFORT" };
+    static const char *const to[]   = { "Reasoning strength", "Reasoning Strength",
+                                       "reasoning strength", "REASONING STRENGTH" };
+    const char *p = instructions;
+    while (*p) {
+        size_t k = 0;
+        for (; k < 4; ++k) {
+            size_t n = strlen(from[k]);
+            if (strncmp(p, from[k], n) == 0) {
+                sb_append(b, to[k]);
+                p += n;
+                break;
+            }
+        }
+        if (k == 4) { sb_append_n(b, p, 1); p++; }
+    }
+}
+
+/* Official reasoning_effort → "Reasoning strength: N." map. "xhigh" is the
+ * template default; NULL means "use the default". Returns false for an
+ * unsupported name. */
+static bool glimmer_reasoning_strength(const char *effort, unsigned *out)
+{
+    static const struct { const char *name; unsigned strength; } k_map[] = {
+        { "low", 8 }, { "medium", 32 }, { "high", 256 }, { "xhigh", 512 },
+    };
+    if (!effort) { *out = 512; return true; }
+    for (size_t i = 0; i < sizeof(k_map) / sizeof(k_map[0]); ++i) {
+        if (strcmp(effort, k_map[i].name) == 0) {
+            *out = k_map[i].strength;
+            return true;
+        }
+    }
+    return false;
+}
+
+/* The system header the official template emits first. A leading
+ * system/developer message is appended as another paragraph. An explicit
+ * "reasoning strength/effort:" in the instructions wins over `effort`.
+ * The template also inserts "Current date: <today>." when strftime_now is
+ * available (the HF processor always provides it); a C renderer has no
+ * portable date source, so no current date is emitted. */
+static void render_glimmer_system(OcStrBuf *b, const char *instructions,
+                                 const char *effort)
+{
+    unsigned strength = 512;
+    (void)glimmer_reasoning_strength(effort, &strength);  /* validated by caller */
+    sb_append(b, "<|start|>system<|message|>"
+                 "You are an open source large language model trained by Meta Superintelligence Labs"
+                 "\n\nKnowledge cutoff: 2026-02-28.");
+    if (instructions) {
+        sb_append(b, "\n\n");
+        glimmer_append_instructions(b, instructions);
+    }
+    if (!glimmer_contains_ci(instructions, "reasoning strength:")
+        && !glimmer_contains_ci(instructions, "reasoning effort")) {
+        char line[48];
+        int n = snprintf(line, sizeof(line), "\n\nReasoning strength: %u.", strength);
+        if (n > 0) sb_append_n(b, line, (size_t)n);
+    }
+    sb_append(b, "\n\nUse the appropriate recipient for each message:"
+                 "\n\n- \"self\": private reasoning and tool planning."
+                 "\n- \"commentary\": user-visible intermediate updates while the assistant will continue working, including messages sent to the user before or between tool calls."
+                 "\n- \"user\": messages that end the assistant turn, such as a completed response or clarification question that waits for the user's reply; do not use for pre-tool updates or partial responses."
+                 "\n\n# Valid recipients: \"self\", \"commentary\", \"user\"."
+                 "<|eot|>");
+}
+
+/* One Glimmer message. OcChatMessage carries only role + content, so an
+ * assistant message is always addressed to the user (the recipient that
+ * ends the turn, <|eot|>); private reasoning and tool turns are not
+ * expressible. */
+static void render_glimmer_message(OcStrBuf *b, const OcChatMessage *m)
+{
+    const char *role = m->role;
+    const char *content = m->content;
+
+    if (glimmer_is(role, "system") || glimmer_is(role, "developer")) {
+        sb_append(b, "<|start|>");
+        sb_append(b, role);
+        sb_append(b, "<|message|>");
+        glimmer_append_escaped(b, content);
+        sb_append(b, "<|eot|>");
+    } else if (glimmer_is(role, "user")) {
+        sb_append(b, "<|start|>user<|message|>");
+        glimmer_append_escaped(b, content);
+        sb_append(b, "<|eot|>");
+    } else if (glimmer_is(role, "tool")) {
+        /* No tool name is carried by OcChatMessage; render the template's
+         * tool_output wrapper with an empty name. */
+        sb_append(b, "<|start|>tool <|message|><tool_output name=\"\">\n");
+        glimmer_append_escaped(b, content);
+        sb_append(b, "\n</tool_output><|eot|>");
+    } else if (glimmer_is(role, "assistant")) {
+        sb_append(b, "<|start|>assistant to=user<|message|>");
+        glimmer_append_escaped(b, content);
+        sb_append(b, "<|eot|>");
+    }
+    /* Other roles are dropped, as by the Jinja template. */
+}
+
+OcError oc_tokenizer_apply_glimmer_template(const OcChatMessage *messages,
+                                           size_t n_messages,
+                                           bool add_generation_prompt,
+                                           const char *effort,
+                                           char **out_text)
+{
+    if (!out_text || (n_messages > 0 && !messages)) return OC_ERR_INVALID_ARG;
+    *out_text = NULL;
+    unsigned strength;
+    if (!glimmer_reasoning_strength(effort, &strength)) return OC_ERR_INVALID_ARG;
+    for (size_t i = 0; i < n_messages; ++i) {
+        if (!messages[i].role || !messages[i].content) return OC_ERR_INVALID_ARG;
+    }
+
+    OcStrBuf b = { NULL, 0, 0, false };
+    sb_append_n(&b, "", 0);
+    size_t first = 0;
+    const char *instructions = NULL;
+    if (n_messages > 0 && (glimmer_is(messages[0].role, "system")
+                          || glimmer_is(messages[0].role, "developer"))) {
+        instructions = messages[0].content;
+        first = 1;
+    }
+    render_glimmer_system(&b, instructions, effort);
+    for (size_t i = first; i < n_messages; ++i)
+        render_glimmer_message(&b, &messages[i]);
+    if (add_generation_prompt) sb_append(&b, "<|start|>assistant");
+
+    if (!b.p && !b.oom) {
+        b.p = (char *)calloc(1, 1);
+        if (!b.p) b.oom = true;
+    }
+    if (b.oom) {
+        free(b.p);
+        return OC_ERR_OOM;
+    }
+    *out_text = b.p;
+    return OC_OK;
+}
+
 OcError oc_tokenizer_apply_chat_template(const OcChatMessage *messages,
                                          size_t n_messages,
                                          OcTemplateKind kind,
@@ -1331,7 +1526,8 @@ OcError oc_tokenizer_apply_chat_template(const OcChatMessage *messages,
 {
     if (!out_text || (n_messages > 0 && !messages)) return OC_ERR_INVALID_ARG;
     if (kind != OC_TEMPLATE_CHATML && kind != OC_TEMPLATE_K2
-        && kind != OC_TEMPLATE_K2_NO_THINK) {
+        && kind != OC_TEMPLATE_K2_NO_THINK
+        && kind != OC_TEMPLATE_GLIMMER) {
         return OC_ERR_INVALID_ARG;
     }
     *out_text = NULL;
@@ -1339,6 +1535,11 @@ OcError oc_tokenizer_apply_chat_template(const OcChatMessage *messages,
         if (!messages[i].role || !messages[i].content) return OC_ERR_INVALID_ARG;
     }
 
+    if (kind == OC_TEMPLATE_GLIMMER) {
+        return oc_tokenizer_apply_glimmer_template(messages, n_messages,
+                                                   add_generation_prompt, NULL,
+                                                   out_text);
+    }
     OcStrBuf b = { NULL, 0, 0, false };
     sb_append_n(&b, "", 0);
     if (kind == OC_TEMPLATE_CHATML) {
@@ -1390,6 +1591,19 @@ OcTemplateKind oc_tokenizer_detect_template(const OcGgufFile *gguf)
     if (gguf && oc_gguf_metadata_get_str(gguf, "tokenizer.chat_template", &tmpl, &len)
         && tmpl && find_bytes(tmpl, len, "<|ifm|im_start|>", 16)) {
         return OC_TEMPLATE_K2;
+    }
+    /* Muse-Glimmer / Llama-4 style: <|start|>role[ to=recipient]<|message|>.
+     * The architecture alone is enough when the GGUF has no template. */
+    const char *arch = NULL;
+    size_t arch_len = 0;
+    bool is_muse = gguf && oc_gguf_metadata_get_str(gguf, "general.architecture",
+                                                    &arch, &arch_len)
+        && arch && (strcmp(arch, "muse-glimmer") == 0
+                    || strcmp(arch, "muse_glimmer") == 0);
+    if (is_muse
+        || (tmpl && find_bytes(tmpl, len, "<|start|>", 9)
+            && find_bytes(tmpl, len, "<|message|>", 11))) {
+        return OC_TEMPLATE_GLIMMER;
     }
     return OC_TEMPLATE_CHATML;
 }
@@ -1605,6 +1819,9 @@ OcError oc_bpe_load_from_gguf(const OcGgufFile *gguf, OcArena *arena,
     if (oc_gguf_metadata_get_u32(gguf, "tokenizer.ggml.cls_token_id", &v)) {
         bpe->has_cls = true; bpe->cls_id = v;
     }
+    if (oc_gguf_metadata_get_u32(gguf, "tokenizer.ggml.eot_token_id", &v)) {
+        bpe->has_eot = true; bpe->eot_id = v;
+    }
     if (oc_gguf_metadata_get_u32(gguf, "tokenizer.ggml.mask_token_id", &v)) {
         bpe->has_mask = true; bpe->mask_id = v;
     }
@@ -1640,6 +1857,17 @@ void oc_bpe_fill_special_tokens(const OcBpeTokenizer *bpe, OcTokenizer *out)
                 out->eog_ids[out->n_eog++] = id;
             }
         }
+    }
+    /* Muse-Glimmer (Llama-4 style): <|eot|> ends the turn and is EOG;
+     * <|eom|> only ends a message inside a turn, so generation must
+     * continue. The GGUF's eot_token_id is authoritative; the spelling is
+     * the fallback. eos is already in the list via is_eog(). */
+    if (bpe->has_eot) {
+        bool dup = (out->has_eos && out->eos_id == bpe->eot_id);
+        for (size_t i = 0; !dup && i < out->n_eog; ++i)
+            dup = out->eog_ids[i] == bpe->eot_id;
+        if (!dup && out->n_eog < OC_TOK_MAX_EOG)
+            out->eog_ids[out->n_eog++] = bpe->eot_id;
     }
 }
 

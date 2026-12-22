@@ -30,7 +30,7 @@ The only requirements for the default build are a C11 compiler (`gcc` or
 |---------|--------|
 | `make` / `make build` | CPU-only binary `oxidize-c` (libc + libm + libpthread) |
 | `make avx512` | AVX-512 BW/VNNI build for Cascade Lake class CPUs |
-| `make cuda` | CUDA backend (`OC_CUDA`), needs `nvcc` and `CUDA_HOME` |
+| `make cuda` | CUDA backend (`OC_CUDA`), needs `nvcc`, cuBLAS and `CUDA_HOME` |
 | `make vulkan` | Vulkan compute backend (`OC_VULKAN`), needs `glslc` and `libvulkan` |
 | `make lib` | Static library `liboxidize-c.a` |
 | `make oc-eval` | Token-id eval / llama-bench style timing driver |
@@ -96,6 +96,72 @@ for per-command options.
 ./oxidize-c/oxidize-c --model model.gguf --backend cuda --prompt "hello"
 ```
 
+### Muse Glimmer 1.5 BRISK on one A40
+
+Use the [BRISK Q4_K_M checkpoint](https://huggingface.co/Zapdev-Labs/Muse-Glimmer-1.5-30B-DERISKED-BRISK-GGUF)
+with the [Glimmer 1.5 DFlash2 assistant](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-assistant).
+From the repo root, with Bash, CUDA 12.8 and the Hugging Face CLI:
+
+```bash
+make -C oxidize-c cuda CUDA_ARCHS=86
+./oxidize-c/oxidize-c --cuda-selftest
+hf download Zapdev-Labs/Muse-Glimmer-1.5-30B-DERISKED-BRISK-GGUF \
+  Q4_K_M/brisk-Q4_K_M.gguf --revision b07d05550ba5da099f700b5ae77e923345a4f42d --local-dir brisk
+hf download meta-models/Muse-Glimmer-1.5-30B-assistant \
+  config.json model.safetensors --revision f8417c127ef82fd30337acd210ea2a89c9f9f65c --local-dir assistant
+
+shared=(--model brisk/Q4_K_M/brisk-Q4_K_M.gguf --backend cuda --ctx 65536
+        --spec-type dflash2 --draft-model assistant --draft-tokens 16)
+question='Write a concise Python function for binary search on a sorted list of integers. Return -1 when not found. Include two tests.'
+./oxidize-c/oxidize-c prompt "${shared[@]}" --chat --prompt "$question" \
+  --temperature 0 --repeat-penalty 1 --reasoning-effort low --n-predict 3072
+./oxidize-c/oxidize-c bench "${shared[@]}" --chat --prompt "$question" \
+  --bench-warmup 1 --bench-iters 3 --bench-decode-tokens 3071 --json
+./oxidize-c/oxidize-c serve "${shared[@]}" --host 127.0.0.1 --port 8080
+```
+
+- `--draft-tokens` includes the anchor (2–16). Remove all three draft flags to
+  time the target alone. CUDA `bench` is greedy. Prefill runs through the
+  first output token; decode counts subsequent target tokens, not guesses.
+  Speed depends on the prompt and how many proposed tokens the target accepts.
+  With 16 draft slots and greedy decoding on Ampere, the verifier can also
+  propose spans from the current prompt or earlier output. It checks up to
+  128 positions at once and stops at the first difference. Editing a file
+  with long unchanged spans can be much faster than writing new code.
+  This works without caching between requests. Narrow assistant projections
+  are packed to four bits at load; the target stays in its original Q4/Q6.
+- Glimmer chat defaults to `low` effort. The token budget includes reasoning
+  before the visible answer; raise it if the response ends early. Use
+  `--temperature 0.7 --top-k 0 --top-p 0.95 --seed 42` for sampled generation.
+  DFlash2 samples on the GPU and uses a repeat penalty of 1.
+- `serve --cache-prompt` can reuse matching prefixes on greedy CUDA requests.
+  Short DFlash2 prompts reuse individual rows; large prompts reuse whole
+  tiles. An identical DFlash2 prompt can reuse all input rows and first-token
+  logits if the KV window is intact. The answer is still generated anew.
+  **Use only with a trusted single user**: the server retains
+  the last prompt and does not separate cache entries by client. Check
+  `usage.prompt_tokens_details.cached_tokens` on non-streaming chat responses.
+  Leave it off to measure uncached prompts.
+
+To time a prompt in the browser, keep `serve` running and start the local
+console in another terminal:
+
+```bash
+# Set OXIDIZE_URL to the local end of an SSH tunnel for a remote GPU.
+OXIDIZE_URL=http://127.0.0.1:8080 bun scripts/bench-web/server.ts
+```
+
+Open http://127.0.0.1:18986/ (`PORT` overrides the port). The console uses
+`stream: true, timings: true` on `/v1/chat/completions`. It shows model TTFT
+from the start of generation on the server and measures first visible text
+separately in the browser. Decode includes private reasoning, not rejected
+guesses. Compare **Binary search** (new code) with **Edit HTML** or **Edit
+JavaScript** (full-file edits of this console). The retrieval presets test
+long prompts. Prefix reuse is off by default in the console (`cache_prompt: false`);
+enable it only with a trusted `--cache-prompt` server. JSON exports contain
+the prompts and answers. For an authenticated server set `OXIDIZE_API_KEY`
+on the Bun process, not in the browser.
+
 ### Server
 
 ```bash
@@ -121,7 +187,7 @@ curl -N http://127.0.0.1:8080/v1/chat/completions \
   SentencePiece, WordPiece, BPE and Tiktoken tokenizers.
 - **Architectures:** Llama, Mistral, Qwen2/Qwen3/Qwen3.5/Qwen3.6 (dense, MoE,
   DeltaNet hybrids), `qwen4exp`, Gemma 1–4, Phi, GLM (incl. MoE/DSA), DeepSeek
-  V2/V3, LongCat-Flash, MiniMax, LFM2, K2-Horizon, Inkling-2.
+  V2/V3, LongCat-Flash, MiniMax, LFM2, K2-Horizon, Inkling-2, Muse Glimmer 1.5.
 - **Quantization:** F32/F16/BF16, `Q4_0`–`Q8_0`, k-quants, i-quants
   (`IQ1`–`IQ4`), NVFP4, the custom `AL5`/`AL5_XS`/`AL6`/`AL8` family, and
   `IQ2_VQ`. CPU matmuls run on the OXK kernels (AVX2, AVX-512, NEON).

@@ -1,0 +1,114 @@
+:root {
+  color-scheme: dark;
+  --ground: #171719;
+  --surface: #131217;
+  --raised: #212023;
+  --rule: #303034;
+  --control: #414145;
+  --text: #fff;
+  --muted: #aeafb6;
+  --accent: #4a8ad6;
+  --mono: 'IBM Plex Mono', 'JetBrains Mono', ui-monospace, monospace;
+  font: 13px/1.5 'Public Sans', Inter, system-ui, sans-serif;
+  font-variant-numeric: tabular-nums;
+  background: var(--ground);
+  color: var(--muted);
+}
+* { box-sizing: border-box }
+body, h1, h2, p, pre, dd { margin: 0 }
+.wrap { width: min(1208px, 100% - 64px); margin: auto }
+.row, .brand, button, .actions label { display: flex; align-items: center; gap: 10px }
+.row { justify-content: space-between }
+header { border-bottom: 1px solid var(--rule) }
+header > div { min-height: 54px }
+.brand, h1, h2, dt { color: var(--text); font-weight: 600 }
+.brand, h2 { font-size: 16px }
+#model, #expires { color: var(--muted); font-size: 12px; font-weight: 400; overflow-wrap: anywhere }
+#model:not(:empty)::before { content: '/'; margin-right: 10px }
+#connect { border: none; padding: 0; font-size: 12px }
+#connect::before { content: ''; border-radius: 50%; background: var(--muted); width: 7px; height: 7px }
+#connect[data-state=ready]::before { background: #5fc39c }
+#connect[data-state=offline]::before { background: #e5566f }
+#connect:hover, .text:hover { text-decoration: underline; background: transparent }
+.title { margin: 26px 0 }
+h1 { font-size: 26px; letter-spacing: -.02em; line-height: 1.35; margin-bottom: 4px }
+.metrics { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 16px; padding-bottom: 22px; border-bottom: 1px solid var(--rule) }
+.metrics > div > div { white-space: nowrap }
+b, pre, input[type=number], td:not(:first-child), #stats { font-family: var(--mono) }
+b { font-size: 29px; line-height: 1.35; color: var(--text); font-weight: 500; letter-spacing: -.02em }
+.metrics b { display: inline-block; margin-top: 6px }
+.panes { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1.2fr); gap: 24px; margin: 24px 0 }
+.heading { margin-bottom: 14px }
+button, select, textarea, input { background: transparent; border: 1px solid var(--control); color: var(--text); font: inherit; border-radius: 6px; padding: 0 11px; min-width: 0 }
+button, select, input[type=number] { height: 34px }
+button, select, input[type=checkbox] { cursor: pointer }
+button { font-weight: 500; white-space: nowrap; justify-content: center; border-radius: 99px; padding: 0 14px }
+button:disabled { color: var(--muted); cursor: default }
+button:enabled:hover, select:hover { background: var(--raised) }
+:focus-visible { outline: 1px solid var(--accent); outline-offset: 2px }
+select { padding: 0 6px; background: var(--ground) }
+textarea, #stream { width: 100%; display: block; background: var(--surface); font-size: 14px; line-height: 1.65; padding: 16px; border-radius: 6px }
+textarea { resize: none; height: 175px; border-color: var(--control) }
+textarea:focus { border-bottom-color: var(--accent) }
+.meta, #counts { font-size: 12px }
+.meta { min-height: 34px }
+.text { padding: 0; height: auto; background: none; border: none; border-radius: 0; color: var(--muted) }
+.settings { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 12px; margin: 8px 0 20px }
+.settings input, .settings select { display: block; width: 100%; margin-top: 6px }
+.settings label { font-size: 12px; white-space: nowrap }
+.settings select, .settings input { font-size: 13px }
+.actions label { gap: 7px; cursor: pointer }
+input[type=checkbox] { margin: 0; accent-color: #fff; width: 15px; height: 15px }
+#run { padding: 0 16px; height: 36px }
+#run:enabled { background: var(--text); color: var(--surface); border-color: var(--text) }
+#run:enabled:hover { background: #dedee0 }
+.response { display: flex; flex-direction: column; min-width: 0 }
+#stream { flex: 1 1 0; min-height: 160px; contain: size; overflow: auto; overflow-wrap: anywhere }
+pre { white-space: pre-wrap; margin: 0; font-size: 13px; color: var(--text) }
+.note { font-size: 13px }
+.note.error { color: #f48188; margin-bottom: 6px }
+#counts { border-top: 1px solid var(--rule); padding-top: 12px }
+#counts b { display: block; font-size: 17px; margin-top: 3px }
+#stats { text-align: right }
+.history { border-top: 1px solid var(--rule); padding: 23px 0 36px }
+.scroll { overflow-x: auto }
+table { border-collapse: collapse; width: 100%; font-size: 12px; white-space: nowrap }
+th { font-weight: 400; height: 34px }
+th, td { text-align: right; padding: 0 8px }
+th:first-child, td:first-child { text-align: left; width: 100%; padding-left: 0 }
+th:last-child, td:last-child { padding-right: 0 }
+td { height: 42px; border-top: 1px solid var(--rule) }
+td button.text { max-width: min(340px, 32vw); overflow: hidden; text-overflow: ellipsis; font-size: 13px; display: block; color: var(--text) }
+td button[aria-current=true] { border-bottom: 1px solid var(--accent) }
+dialog { color: var(--muted); background: var(--ground); border: 1px solid var(--control); padding: 24px; width: min(520px, 94vw); border-radius: 6px }
+dialog::backdrop { background: rgb(0 0 0 / .65) }
+dt { margin: 14px 0 4px }
+@media(max-width: 1000px) {
+  .wrap { width: calc(100% - 40px) }
+  .panes { grid-template-columns: repeat(2, minmax(0, 1fr)) }
+  .settings { grid-template-columns: 1fr 1fr }
+  b { font-size: 22px }
+  #counts, .metrics { font-size: 12px }
+}
+@media(max-width: 760px) {
+  .wrap { width: calc(100% - 32px) }
+  .brand { flex-wrap: wrap; gap: 4px 7px; padding: 7px 0 }
+  #model { width: 100% }
+  #model:not(:empty)::before { display: none }
+  .connection { flex-direction: column-reverse; gap: 0; align-items: end; flex-shrink: 0 }
+  #connect { height: 24px }
+  .title { margin: 18px 0 }
+  h1 { font-size: 22px }
+  .panes { grid-template-columns: minmax(0, 1fr) }
+  .metrics { grid-template-columns: 1fr 1fr; gap: 12px; padding-bottom: 16px }
+  .metrics > div:last-child { grid-column: 1 / -1; display: flex; gap: 8px; align-items: center }
+  .metrics > div:last-child b { font-size: 14px; margin-top: 0 }
+  .metrics b { margin-top: 2px }
+  textarea { height: 145px }
+  #stream { flex: auto; height: 235px }
+  #counts { flex-wrap: wrap }
+  td button.text { max-width: 42vw }
+  .meta { flex-wrap: wrap; gap: 4px }
+  .actions { flex-wrap: wrap }
+  .actions label { font-size: 12px }
+}

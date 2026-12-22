@@ -4,7 +4,6 @@
  * Renders OpenAI-style messages into model-specific prompt strings.
  */
 #include "oxidize/chat.h"
-
 #include "oxidize/tokenizer.h"
 
 #include <stdarg.h>
@@ -35,9 +34,42 @@ static size_t append_fmt(char *out, size_t *pos, size_t cap, const char *fmt, ..
     return (size_t)n;
 }
 
+/* The template ends in "<|start|>assistant", but a later message starts
+ * with a full header. Only a complete to=user header opens the output.
+ * An unknown or oversized recipient stays hidden until another start. */
+bool oc_glimmer_reply_visible(OcGlimmerReply *reply, const char *piece)
+{
+    if (!strcmp(piece, "<|start|>")) {
+        *reply = (OcGlimmerReply){0};
+        return false;
+    }
+    if (!strcmp(piece, "<|eom|>") || !strcmp(piece, "<|eot|>")) {
+        reply->in_body = true;
+        reply->visible = false;
+        return false;
+    }
+    if (!strcmp(piece, "<|message|>")) {
+        reply->visible = !reply->in_body &&
+            (!strcmp(reply->header, " to=user") ||
+             !strcmp(reply->header, "assistant to=user"));
+        reply->in_body = true;
+        return false;
+    }
+    if (reply->in_body) return reply->visible;
+    size_t n = strlen(piece);
+    if (n >= sizeof(reply->header) - reply->length) {
+        reply->in_body = true;
+        return false;
+    }
+    memcpy(reply->header + reply->length, piece, n + 1);
+    reply->length += n;
+    return false;
+}
+
 OcChatTemplate oc_chat_detect(const char *arch_str)
 {
     if (!arch_str) return OC_CHAT_CHATML;
+    if (!strcmp(arch_str, "muse-glimmer")) return OC_CHAT_GLIMMER;
     if (strcmp(arch_str, "k2-horizon") == 0 ||
         strcmp(arch_str, "k2_horizon") == 0)
         return OC_CHAT_K2;
@@ -76,6 +108,8 @@ OcChatTemplate oc_chat_detect_full(const char *arch_str, const char *name,
                                     const char *chat_template)
 {
     if (chat_template && *chat_template) {
+        if (strstr(chat_template, "<|start|>") && strstr(chat_template, "<|message|>"))
+            return OC_CHAT_GLIMMER;
         const int k2 = strstr(chat_template, "<|ifm|im_start|>") != NULL;
         const int llama2 = strstr(chat_template, "[INST]") != NULL;
         const int llama3 = strstr(chat_template, "<|start_header_id|>") != NULL;
@@ -112,6 +146,16 @@ size_t oc_chat_render_message(OcChatTemplate template,
     out[0] = '\0';
 
     switch (template) {
+    case OC_CHAT_GLIMMER: {
+        if (!is_first) return 0;
+        OcChatMessage msg = {role, content};
+        char *rendered = NULL;
+        if (oc_tokenizer_apply_chat_template(&msg, 1, OC_TEMPLATE_GLIMMER,
+                                             is_last, &rendered) != OC_OK) return 0;
+        ok = append_str(out, &pos, out_cap, rendered) != 0;
+        free(rendered);
+        break;
+    }
     case OC_CHAT_CHATML:
         /* <|im_start|>role\ncontent<|im_end|>\n */
         ok = append_fmt(out, &pos, out_cap, "<|im_start|>%s\n%s<|im_end|>\n",
@@ -189,6 +233,22 @@ size_t oc_chat_render_messages(OcChatTemplate template,
 {
     size_t total = 0;
     out[0] = '\0';
+    if (template == OC_CHAT_GLIMMER) {
+        if (!n_msgs || n_msgs > SIZE_MAX / sizeof(OcChatMessage)) return 0;
+        OcChatMessage *messages = malloc(n_msgs * sizeof(*messages));
+        if (!messages) return 0;
+        for (size_t i = 0; i < n_msgs; i++)
+            messages[i] = (OcChatMessage){roles[i], contents[i]};
+        char *rendered = NULL;
+        OcError e = oc_tokenizer_apply_chat_template(messages, n_msgs,
+            OC_TEMPLATE_GLIMMER, true, &rendered);
+        free(messages);
+        if (e != OC_OK) return 0;
+        size_t n = strlen(rendered);
+        if (n < out_cap) memcpy(out, rendered, n+1);
+        free(rendered);
+        return n < out_cap ? n : 0;
+    }
 
     for (size_t i = 0; i < n_msgs; i++) {
         char msg[8192];

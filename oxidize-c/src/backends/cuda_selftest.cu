@@ -1,5 +1,5 @@
 /*
- * cuda_selftest.cu — device-side checks for Qwen3.5 kernels and Q4_0 GEMV.
+ * cuda_selftest.cu — device checks for attention, recurrent and quantized kernels.
  *
  * Invoked by `oxidize-c --cuda-selftest`. No GGUF required; compares GPU
  * results against the CPU reference (activation.c / qwen35_delta.c / quant).
@@ -8,6 +8,13 @@
 #include "oxidize/cuda.h"
 #include "oxidize/cuda_kernels.h"
 #include "oxidize/cuda_mmq.h"
+#include "cuda_glimmer_attn.h"
+#include "cuda_dflash2.h"
+#include "cuda_target_sample.h"
+#include <cuda_fp16.h>
+#include <cuda_bf16.h>
+#include "cuda_prefill.h"
+#include "cuda_verify.h"
 #include "oxidize/quant.h"
 #include "oxidize/qwen35_delta.h"
 
@@ -25,7 +32,7 @@ static bool st_close(const float *a, const float *b, size_t n, float tol)
     for (size_t i = 0; i < n; i++) {
         float d = fabsf(a[i] - b[i]);
         float s = fabsf(a[i]) + fabsf(b[i]) + 1.0f;
-        if (d > tol * s) return false;
+        if (!isfinite(d) || d > tol * s) return false;
     }
     return true;
 }
@@ -36,9 +43,225 @@ static OcError st_fail(const char *msg)
     return OC_ERR_BACKEND;
 }
 
+/* Check native MMA row/column order and reconstruction across both halves
+ * of a tile. Include zero, constant, one-sided and mixed-sign groups. */
+static bool st_draft_quantization()
+{
+    constexpr unsigned rows = 32, cols = 512, count = rows * cols;
+    __nv_bfloat16 src[count], *input = nullptr;
+    __half got[count], *decoded = nullptr;
+    OcCudaWeight w = {};
+    for (unsigned i = 0; i < count; i++) {
+        const int v = int((i * 37 + i / cols * 11) % 127) - 63;
+        const float x = i < cols ? 0.f : i < 2 * cols ? -0.5f :
+                        (i / 32) % 3 == 0 ? fabsf(float(v)) / 128.f : float(v) / 64.f;
+        src[i] = __float2bfloat16(x);
+    }
+    bool ok = cudaMalloc(&input, sizeof(src)) == cudaSuccess &&
+              cudaMalloc(&decoded, sizeof(got)) == cudaSuccess &&
+              cudaMemcpy(input, src, sizeof(src), cudaMemcpyHostToDevice) == cudaSuccess &&
+              oc_verify_quantize_draft(&w, input, rows, cols, nullptr) &&
+              oc_verify_expand(&w, decoded, nullptr) &&
+              cudaMemcpy(got, decoded, sizeof(got), cudaMemcpyDeviceToHost) == cudaSuccess;
+    for (unsigned i = 0; ok && i < count; i++) {
+        const float error = __half2float(got[i]) - __bfloat162float(src[i]);
+        ok = isfinite(error) && fabsf(error) <= (i < 2 * cols ? .001f : .10f);
+    }
+    cudaFree(input); cudaFree(decoded); cudaFree(w.data);
+    return ok;
+}
+
+/* Check head-to-KV grouping, causal/window boundaries and the split
+ * reduction. Include a device position just like captured decode. */
+static bool st_glimmer_attention()
+{
+    constexpr unsigned capacity = 545, width = 32 * 128, stride = 2 * 128;
+    const size_t qbytes = 17 * width * sizeof(float);
+    const size_t cache = capacity * stride * sizeof(__half);
+    float *q = (float *)malloc(qbytes), *got = (float *)malloc(qbytes);
+    __half *k = (__half *)malloc(cache), *v = (__half *)malloc(cache);
+    float *dq = NULL, *out = NULL;
+    __half *dk = NULL, *dv = NULL;
+    unsigned *pos = NULL;
+    OcDraftTree tree = {}, *dt = NULL;
+    /* Root, two siblings, then one descendant on each branch. */
+    const unsigned parents[] = {0, 0, 0, 1, 2};
+    for (unsigned i = 1; i < 5; i++) {
+        tree.depth[i] = tree.depth[parents[i]] + 1;
+        memcpy(tree.path[i], tree.path[parents[i]], tree.depth[i]);
+        tree.path[i][tree.depth[i]] = i;
+    }
+    void *scratch = NULL;
+    bool ok = q && got && k && v &&
+        cudaMalloc(&dq, qbytes) == cudaSuccess && cudaMalloc(&out, qbytes) == cudaSuccess &&
+        cudaMalloc(&dk, cache) == cudaSuccess && cudaMalloc(&dv, cache) == cudaSuccess &&
+        cudaMalloc(&pos, sizeof(*pos)) == cudaSuccess &&
+        cudaMalloc(&dt, sizeof(tree)) == cudaSuccess &&
+        cudaMemcpy(dt, &tree, sizeof(tree), cudaMemcpyHostToDevice) == cudaSuccess &&
+        cudaMalloc(&scratch, oc_glimmer_attn_scratch(capacity)) == cudaSuccess;
+    if (ok) {
+        for (unsigned i = 0; i < 17 * width; i++) q[i] = (int(i % 79) - 39) / 32.f;
+        for (unsigned i = 0; i < capacity * stride; i++) {
+            k[i] = __float2half((int(i % 83) - 41) / 32.f);
+            v[i] = __float2half((int(i % 101) - 50) / 64.f);
+        }
+        ok = cudaMemcpy(dq, q, qbytes, cudaMemcpyHostToDevice) == cudaSuccess &&
+             cudaMemcpy(dk, k, cache, cudaMemcpyHostToDevice) == cudaSuccess &&
+             cudaMemcpy(dv, v, cache, cudaMemcpyHostToDevice) == cudaSuccess;
+    }
+    const struct { unsigned n, start, window; } cases[] = {
+        {17, 0, 0}, {7, 279, 33}, {16, capacity - 16, 0}, {1, capacity - 1, 0},
+        {5, 255, 0}, {5, 275, 3}, {5, 510, 16}, {5, 512, 0}, {17, 504, 73}, {1, 529, 81},
+    };
+    for (const auto &c : cases) {
+        if (!ok) break;
+        const bool graph = c.n == 1;
+        if (graph && cudaMemcpy(pos, &c.start, sizeof(c.start),
+                                cudaMemcpyHostToDevice) != cudaSuccess) {
+            ok = false;
+            break;
+        }
+        const bool branch = c.n == 5;
+        const unsigned mask = c.window ? 511u : UINT32_MAX;
+        oc_glimmer_attn(dq, dk, dv, out, c.n, graph ? 0 : c.start,
+                         graph ? pos : NULL, c.window, mask, branch ? dt : NULL, scratch, NULL);
+        ok = cudaMemcpy(got, out, c.n * width * sizeof(float),
+                        cudaMemcpyDeviceToHost) == cudaSuccess;
+        for (unsigned t = 0; ok && t < c.n; t++) {
+            const unsigned end = c.start + (branch ? tree.depth[t] : t) + 1;
+            const unsigned first = c.window && end > c.window ? end - c.window : 0;
+            for (unsigned h = 0; ok && h < 32; h++) {
+                const unsigned base = t * width + h * 128;
+                float expected[128] = {}, denom = 0;
+                for (unsigned p = first; p < end; p++) {
+                    const unsigned key = branch && p >= c.start ?
+                        c.start + tree.path[t][p - c.start] : p;
+                    const unsigned idx = (key & mask) * stride + (h / 16) * 128;
+                    float dot = 0;
+                    for (unsigned d = 0; d < 128; d++)
+                        dot += q[base + d] * __half2float(k[idx + d]);
+                    const float a = expf(dot / sqrtf(128.f));
+                    denom += a;
+                    for (unsigned d = 0; d < 128; d++)
+                        expected[d] += a * __half2float(v[idx + d]);
+                }
+                for (float &y : expected) y /= denom;
+                ok = st_close(expected, got + base, 128, 1e-3f);
+            }
+        }
+    }
+    cudaFree(dq); cudaFree(out); cudaFree(dk); cudaFree(dv);
+    cudaFree(pos); cudaFree(scratch); cudaFree(dt);
+    free(q); free(got); free(k); free(v);
+    return ok;
+}
+
+/* Include a zero row, an outlier channel and a non-tile-aligned prompt.
+ * Compare the actual quantized GEMM to dequantized CPU dot products. */
+static bool st_wide_int8(const OcCudaWeight &w, const uint8_t *packed, size_t row_bytes)
+{
+    const unsigned n = 1027, m = w.rows, k = w.cols;
+    const size_t elements = (size_t)n * k;
+    float *x = (float *)malloc(elements * sizeof(float));
+    float *ref = (float *)malloc(k * sizeof(float)), *got = (float *)malloc(m * sizeof(float));
+    float *dx = NULL, *out = NULL;
+    __half *hx = NULL;
+    OcCudaPrefill *p = oc_prefill_create((size_t)m * k, max(m, k), n, NULL);
+    bool ok = p && ref && got && x && cudaMalloc(&dx, elements * sizeof(float)) == cudaSuccess &&
+              cudaMalloc(&hx, elements * sizeof(__half)) == cudaSuccess &&
+              cudaMalloc(&out, n * m * sizeof(float)) == cudaSuccess;
+    if (ok) {
+        for (unsigned t = 0; t < n; t++)
+            for (unsigned j = 0; j < k; j++)
+                x[t * k + j] = t ? (int((t * 19 + j * 7) % 41) - 20) *
+                                  (j == 17 ? 0.25f : 0.0078125f) : 0.f;
+        ok = cudaMemcpy(dx, x, elements * sizeof(float), cudaMemcpyHostToDevice) == cudaSuccess &&
+             oc_prefill_cast(p, dx, hx, n, k) && oc_prefill_gemm(p, &w, hx, out, n);
+    }
+    const unsigned sample[] = {0, 73, 1023, n - 1};
+    for (unsigned t : sample) {
+        if (!ok) break;
+        ok = cudaMemcpy(got, out + t * m, m * sizeof(float), cudaMemcpyDeviceToHost) == cudaSuccess;
+        double error = 0, norm = 0;
+        for (unsigned r = 0; ok && r < m; r++) {
+            ok = oc_quant_dequant_row_scalar((OcGgufQuantizationType)w.qtype,
+                    packed + r * row_bytes, row_bytes, ref, k) == OC_OK;
+            if (!ok) break;
+            double sum = 0;
+            for (unsigned j = 0; j < k; j++) sum += ref[j] * x[t * k + j];
+            error += (sum - got[r]) * (sum - got[r]);
+            norm += sum * sum;
+        }
+        ok = ok && error <= norm * 0.0025;
+    }
+    oc_prefill_destroy(p);
+    cudaFree(dx); cudaFree(out); cudaFree(hx);
+    free(x); free(ref); free(got);
+    return ok;
+}
+
+/* Temperature 1/2 gives masses 4:3:2:1 in descending token order.
+ * Seed 0 draws 0.88331 at depth 0 and 0.43153 at depth 1. The siblings
+ * must agree regardless of physical slot. The flat last row exercises
+ * stable ties and renormalization across a partial final CDF chunk. */
+static bool st_target_sample()
+{
+    constexpr unsigned V = 2051, rows = 4;
+    float logits[rows * V] = {}, *d_logits = nullptr;
+    for (unsigned row = 0; row < 3; row++) {
+        for (unsigned i = 0; i < V; i++)
+            logits[row * V + i] = i < V - 4 ? -120.f : 0.5f * logf(float(i - (V - 5)));
+    }
+    unsigned *tokens = nullptr, got[rows];
+    OcDraftTree tree = {}, *d_tree = nullptr;
+    tree.depth[1] = tree.depth[2] = 1;
+    OcTargetSampler *sampler = nullptr;
+    bool ok = cudaMalloc(&d_logits, sizeof(logits)) == cudaSuccess &&
+        cudaMalloc(&tokens, sizeof(got)) == cudaSuccess &&
+        cudaMalloc(&d_tree, sizeof(tree)) == cudaSuccess &&
+        cudaMemcpy(d_tree, &tree, sizeof(tree), cudaMemcpyHostToDevice) == cudaSuccess &&
+        cudaMemcpy(d_logits, logits, sizeof(logits), cudaMemcpyHostToDevice) == cudaSuccess &&
+        oc_target_sampler_create(&sampler, V, rows, nullptr) == OC_OK;
+    const struct {
+        unsigned k;
+        float p;
+        unsigned expected[rows];
+    } cases[] = {
+        {0, 1.f, {V - 3, V - 2, V - 2, 1811}},
+        {0, .65f, {V - 2, V - 1, V - 1, 1178}},
+        {2, 1.f, {V - 2, V - 1, V - 1, 1}},
+        {2, .5f, {V - 1, V - 1, V - 1, 0}},
+    };
+    for (const auto &test : cases) {
+        ok = ok && oc_target_sample(sampler, d_logits, rows, d_tree, 0, .5f,
+                                     test.k, test.p, 0, tokens) == OC_OK &&
+            cudaMemcpy(got, tokens, sizeof(got), cudaMemcpyDeviceToHost) == cudaSuccess &&
+            memcmp(got, test.expected, sizeof(got)) == 0;
+    }
+    /* One token left: no tree, but stream position must not reset. */
+    ok = ok && oc_target_sample(sampler, d_logits, 1, nullptr, 2, .5f, 0, 1.f, 0, tokens) == OC_OK &&
+        cudaMemcpy(got, tokens, sizeof(*got), cudaMemcpyDeviceToHost) == cudaSuccess &&
+        got[0] == V - 1;
+    oc_target_sampler_free(sampler);
+    cudaFree(d_logits);
+    cudaFree(tokens);
+    cudaFree(d_tree);
+    return ok;
+}
+
 OcError oc_cuda_selftest(void)
 {
     if (!oc_cuda_available()) return OC_ERR_BACKEND;
+    if (oc_verify_supported()) {
+        if (!st_draft_quantization()) return st_fail("four-bit draft weights");
+        fprintf(stderr, "cuda-selftest: BF16 to four-bit assistant tiles OK\n");
+        if (!oc_draft_lookup_selftest()) return st_fail("continuation verification");
+        fprintf(stderr, "cuda-selftest: history lookup, correction and final bonus token OK\n");
+        if (!st_target_sample()) return st_fail("target sampling");
+        fprintf(stderr, "cuda-selftest: target top-k + nucleus, partial CDF and tree RNG OK\n");
+        if (!st_glimmer_attention()) return st_fail("Glimmer attention");
+        fprintf(stderr, "cuda-selftest: Glimmer GQA causal, window and split KV OK\n");
+    }
 
     /* ── unpack Q/gate ──────────────────────────────────────────────── */
     {
@@ -304,7 +527,7 @@ OcError oc_cuda_selftest(void)
 
     /* ── Q4_K + Q6_K int8-mma batched GEMM (prefill path) ──────────── */
     {
-        const size_t rows = 512, cols = 512, n_tok = 128, ng = cols / 32;
+        const size_t rows = 1024, cols = 512, n_tok = 128, ng = cols / 32;
         float *x = (float *)malloc(n_tok * cols * sizeof(float));
         float *want = (float *)malloc(n_tok * rows * sizeof(float));
         float *got = (float *)malloc(n_tok * rows * sizeof(float));
@@ -393,12 +616,54 @@ OcError oc_cuda_selftest(void)
                 cudaMemcpy(got, d_out, n_tok * rows * sizeof(float),
                            cudaMemcpyDeviceToHost);
             ok = ok && st_close(got, want, n_tok * rows, 3e-3f);
+            /* Wide tiles use the original activation rather than xq. Use
+             * the existing reference's requantized floats as input to
+             * isolate packed-weight expansion, orientation and strides. */
+            OcCudaPrefill *p = oc_prefill_create(rows * cols, max(rows, cols), 0, NULL);
+            OcCudaWeight w = {d_w, dev_rb, (uint32_t)qt, rows, cols, true, false};
+            ok = ok && p &&
+                cudaMemcpy(d_x, xq_s, n_tok * cols * sizeof(float),
+                           cudaMemcpyHostToDevice) == cudaSuccess &&
+                oc_prefill_cast(p, d_x, d_xh, n_tok, cols) &&
+                oc_prefill_gemm(p, &w, d_xh, d_out, n_tok - 1) &&
+                cudaMemcpy(got, d_out, (n_tok - 1) * rows * sizeof(float),
+                           cudaMemcpyDeviceToHost) == cudaSuccess &&
+                st_close(got, want, (n_tok - 1) * rows, 1e-3f);
+            if (ok && oc_verify_supported()) {
+                /* Compare both integer MMA fragment sizes, a partial final
+                 * tile and the wide re-expansion of the very same weights. */
+                ok = oc_verify_repack(&w, NULL);
+                d_w = (uint8_t *)w.data;
+                ok = ok && cudaMemcpy(d_x, x, n_tok * cols * sizeof(float),
+                                       cudaMemcpyHostToDevice) == cudaSuccess;
+                const uint32_t sizes[] = {1, 7, 8, 15, 16, 17, 48, 49, 64, 65, 127};
+                for (uint32_t len : sizes) {
+                    if (!ok) break;
+                    ok = oc_verify_inputs(d_x, d_xh, len, cols, NULL) &&
+                         oc_verify_project(&w, d_xh, d_out, len, NULL) &&
+                         cudaMemcpy(got, d_out, len * rows * sizeof(float),
+                                    cudaMemcpyDeviceToHost) == cudaSuccess &&
+                         st_close(got, want, len * rows, 3e-3f);
+                }
+                ok = ok && cudaMemcpy(d_x, xq_s, n_tok * cols * sizeof(float),
+                                       cudaMemcpyHostToDevice) == cudaSuccess &&
+                     oc_prefill_cast(p, d_x, d_xh, n_tok, cols) &&
+                     oc_prefill_gemm(p, &w, d_xh, d_out, n_tok) &&
+                     cudaMemcpy(got, d_out, n_tok * rows * sizeof(float),
+                                cudaMemcpyDeviceToHost) == cudaSuccess &&
+                     st_close(got, want, n_tok * rows, 1e-3f);
+                if (ok) ok = st_wide_int8(w, packed, row_bytes);
+                if (ok)
+                    fprintf(stderr, "cuda-selftest: %s integer MMA verify + FP16/INT8 prefill OK\n",
+                            ty == 0 ? "Q4_K" : "Q6_K");
+            }
+            oc_prefill_destroy(p);
             cudaFree(d_w); cudaFree(d_x); cudaFree(d_out);
             cudaFree(d_xq); cudaFree(d_xsc); cudaFree(d_xqs); cudaFree(d_xh);
             free(packed); free(dev_packed); free(src);
             if (!ok)
                 return st_fail(ty == 0 ? "gemm_xq q4_k" : "gemm_xq q6_k");
-            fprintf(stderr, "cuda-selftest: %s MMA GEMM 128x512x512 OK\n",
+            fprintf(stderr, "cuda-selftest: %s MMA GEMM 128x1024x512 OK\n",
                     ty == 0 ? "Q4_K" : "Q6_K");
         }
         free(x); free(want); free(got); free(deq); free(xq_s);

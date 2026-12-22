@@ -472,11 +472,8 @@ static OcError parse_config(const OcGgufFile *f, const char *arch_str,
             snprintf(key, sizeof(key), "%sattention.sliding_window", prefix);
             cfg->sliding_window = cfg_u32(f, key, 0);
 
-            /* Per-layer sliding/global pattern. The metadata carries the
-             * period (4), and llama.cpp's set_swa_pattern makes layer il
-             * sliding when il % period < period - 1 — i.e. three local layers
-             * then one global, repeating. Materialize it per layer so the
-             * forward passes never re-derive it. */
+            /* Glimmer 1.5 exports a bool per layer. Older GGUFs store the
+             * period (three local layers then one global, by default). */
             snprintf(key, sizeof(key), "%sattention.sliding_window_pattern",
                      prefix);
             uint32_t period = cfg_u32(f, key, 4);
@@ -484,8 +481,10 @@ static OcError parse_config(const OcGgufFile *f, const char *arch_str,
             cfg->sliding_window_pattern = period;
             cfg->layer_is_swa = xcalloc(cfg->n_layer, sizeof(uint8_t));
             if (cfg->layer_is_swa == NULL) return OC_ERR_OOM;
-            for (uint32_t l = 0; l < cfg->n_layer; l++)
-                cfg->layer_is_swa[l] = (uint8_t)((l % period) < (period - 1));
+            for (uint32_t l = 0; l < cfg->n_layer; l++) {
+                const bool local = (l % period) < (period - 1);
+                cfg->layer_is_swa[l] = cfg_u32_at(f, key, l, local) != 0;
+            }
 
         } else if (oc_k2_arch_match(arch_str)) {
             /* K2-Horizon: grouped norms, MoVA values, softplus gate. The MoE

@@ -91,11 +91,32 @@ typedef enum {
  * `enable_thinking=false` variant whose generation prompt closes the think
  * block (`...<ifm|think>\n</ifm|think>\n`). The template's leading
  * `bos_token` is NOT rendered — encode with OC_TOK_ADD_BOS (the K2 GGUF sets
- * `tokenizer.ggml.add_bos_token`). */
+ * `tokenizer.ggml.add_bos_token`).
+ *
+ * `OC_TEMPLATE_GLIMMER` renders the Muse-Glimmer (Llama-4 style) text chat
+ * template (selected when `tokenizer.chat_template` contains `<|start|>`
+ * and `<|message|>`, or `general.architecture` is "muse-glimmer"):
+ *
+ *   <|start|>system<|message|>{system text}<|eot|>
+ *   <|start|>user<|message|>{content}<|eot|>
+ *   <|start|>assistant to=user<|message|>{content}<|eot|>
+ *   <|start|>tool {name}<|message|><tool_output name="{name}">
+ *       {content}</tool_output><|eot|>
+ *   <|start|>assistant                                       (generation prompt)
+ *
+ * The system header always comes first (the template folds a leading
+ * system/developer message into it), with "Reasoning strength: 512." for the
+ * template's default "xhigh" effort (see oc_tokenizer_apply_glimmer_template
+ * for the other efforts). User-supplied text is escaped (`<|` → `< |`, bare
+ * media placeholders → `< image>` / `< video>`) so it cannot be read as
+ * structure. The generation prompt is the bare `<|start|>assistant` anchor:
+ * the model emits ` to=user<|message|>` itself. No BOS is rendered (encode
+ * with OC_TOK_ADD_BOS, as `tokenizer.ggml.add_bos_token` requests). */
 typedef enum {
     OC_TEMPLATE_CHATML       = 0,
     OC_TEMPLATE_K2           = 1,
     OC_TEMPLATE_K2_NO_THINK  = 2,
+    OC_TEMPLATE_GLIMMER      = 3,
 } OcTemplateKind;
 
 /* Max extra end-of-generation ids tracked per tokenizer. */
@@ -220,6 +241,23 @@ OcError oc_tokenizer_apply_chat_template(const OcChatMessage *messages,
                                          OcTemplateKind kind,
                                          bool add_generation_prompt,
                                          char **out_text);
+
+/* Render the Glimmer text chat template with an explicit reasoning effort.
+ * `effort` is "low" (8), "medium" (32), "high" (256) or "xhigh" (512), the
+ * values of the official template's reasoning_effort; NULL means the
+ * default "xhigh". Any other value returns OC_ERR_INVALID_ARG. An explicit
+ * "reasoning strength:" / "reasoning effort:" in a leading system message
+ * is left as written and suppresses the generated strength line.
+ *
+ * This is the text-only entry point used by `--chat`; the generic
+ * `oc_tokenizer_apply_chat_template(..., OC_TEMPLATE_GLIMMER, ...)`
+ * delegates here with NULL. On success `*out_text` is a freshly malloc'd
+ * NUL-terminated string owned by the caller. */
+OcError oc_tokenizer_apply_glimmer_template(const OcChatMessage *messages,
+                                            size_t n_messages,
+                                            bool add_generation_prompt,
+                                            const char *effort,
+                                            char **out_text);
 
 /* Pick the chat template for a GGUF from `tokenizer.chat_template`:
  * OC_TEMPLATE_K2 when it contains `<|ifm|im_start|>`, else OC_TEMPLATE_CHATML

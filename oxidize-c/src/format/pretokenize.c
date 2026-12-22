@@ -25,7 +25,11 @@ OcPretokType oc_pretok_type_from_name(const char *pre)
         return OC_PRETOK_LLAMA3;
     if (pre && strcmp(pre, "qwen2") == 0) return OC_PRETOK_QWEN2;
     if (pre && strcmp(pre, "qwen_m") == 0) return OC_PRETOK_QWEN2_M;
-    if (pre && (strcmp(pre, "gpt-4o") == 0 || strcmp(pre, "o200k") == 0)) return OC_PRETOK_O200K;
+    /* llama.cpp maps "gpt-4o", "llama4", "kanana2" and "talkie" to the same
+     * LLAMA_VOCAB_PRE_TYPE_GPT4O splitter (Muse-Glimmer GGUFs say "llama4"). */
+    if (pre && (strcmp(pre, "gpt-4o") == 0 || strcmp(pre, "o200k") == 0
+                || strcmp(pre, "llama4") == 0))
+        return OC_PRETOK_O200K;
     return OC_PRETOK_NONE;
 }
 

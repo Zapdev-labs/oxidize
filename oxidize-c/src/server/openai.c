@@ -5,9 +5,8 @@
  * on top of the server-http-core. JSON parsing is minimal (substring search
  * for the fields we need) — robust for the OpenAI request shape, no JSON dep.
  *
- * Generation drives oc_llama_forward + oc_sample. Each request gets a fresh
- * OcLlamaSession (correct, not optimal — concurrent-request pooling is a
- * later feature). When no model is loaded, /v1/models returns a placeholder
+ * Requests use a fresh CPU session or reset the resident CUDA context.
+ * When no model is loaded, /v1/models returns a placeholder
  * and completions return 503.
  */
 #define _POSIX_C_SOURCE 200809L   /* strdup */
@@ -16,6 +15,7 @@
 #include "oxidize/autotune.h"
 #include "oxidize/error.h"
 #include "oxidize/chat.h"
+#include "oxidize/cuda.h"
 #include "oxidize/gguf.h"
 #include "oxidize/llama.h"
 #include "oxidize/log.h"
@@ -24,6 +24,7 @@
 #include "oxidize/scheduler.h"
 #include "oxidize/version.h"
 #include "oxidize/tokenizer.h"
+#include "oxidize/util/clock.h"
 
 #include <ctype.h>
 #include <math.h>
@@ -300,6 +301,9 @@ static bool extract_messages_content(const char *json, OcChatTemplate template,
                                      char *out, size_t out_cap,
                                      size_t *system_prefix_chars)
 {
+    const bool glimmer = template == OC_CHAT_GLIMMER;
+    OcChatMessage *turns = NULL;
+    size_t turn_cap = 0;
     size_t out_i = 0;
     size_t message_count = 0;
     if (system_prefix_chars != NULL) *system_prefix_chars = 0;
@@ -315,18 +319,30 @@ static bool extract_messages_content(const char *json, OcChatTemplate template,
     while (next_message_object(&p, &object_start, &object_end)) {
         size_t object_len = (size_t)(object_end - object_start);
         char *object = malloc(object_len + 1);
-        if (!object) {
-            free(content);
-            return false;
-        }
+        if (!object) goto invalid;
         memcpy(object, object_start, object_len);
         object[object_len] = '\0';
         bool parsed = find_json_string_field(object, "role", role, sizeof(role)) &&
                       find_message_content(object, content, out_cap);
         free(object);
-        if (!parsed) {
-            free(content);
-            return false;
+        if (!parsed) goto invalid;
+        if (glimmer) {
+            /* The system preamble and turn separators depend on the full
+             * conversation. Store the fields in the caller's prompt buffer
+             * until the tokenizer has rendered it, with no per-turn copies. */
+            const size_t a = strlen(role) + 1, b = strlen(content) + 1;
+            if (a + b > out_cap - out_i) goto invalid;
+            if (message_count == turn_cap) {
+                turn_cap = turn_cap ? 2*turn_cap : 8;
+                OcChatMessage *grown = realloc(turns, turn_cap * sizeof(*turns));
+                if (!grown) goto invalid;
+                turns = grown;
+            }
+            turns[message_count++] = (OcChatMessage){out+out_i, out+out_i+a};
+            memcpy(out+out_i, role, a);
+            memcpy(out+out_i+a, content, b);
+            out_i += a+b;
+            continue;
         }
         const char *lookahead = p;
         const char *next_start;
@@ -337,18 +353,33 @@ static bool extract_messages_content(const char *json, OcChatTemplate template,
                                                 message_count == 0,
                                                 is_last);
         if (written == OC_CHAT_RENDER_SKIP) continue;
-        if (written == 0) {
-            free(content);
-            return false;
-        }
+        if (written == 0) goto invalid;
         out_i += written;
         if (!is_last && system_prefix_chars != NULL)
             *system_prefix_chars = out_i;
         message_count++;
     }
-    out[out_i] = '\0';
+    if (!message_count) goto invalid;
+    if (glimmer) {
+        char *rendered = NULL;
+        char setting[16];
+        const char *effort = find_json_string_field(json, "reasoning_effort", setting, sizeof setting);
+        if (oc_tokenizer_apply_glimmer_template(turns, message_count, true,
+                effort ? effort : OC_GLIMMER_CHAT_EFFORT, &rendered) != OC_OK) goto invalid;
+        const size_t len = strlen(rendered);
+        if (len < out_cap) memcpy(out, rendered, len + 1);
+        free(rendered);
+        if (len >= out_cap) goto invalid;
+    } else {
+        out[out_i] = '\0';
+    }
+    free(turns);
     free(content);
-    return message_count > 0;
+    return true;
+invalid:
+    free(turns);
+    free(content);
+    return false;
 }
 
 /* ─── Helpers ──────────────────────────────────────────────────────────── */
@@ -442,7 +473,36 @@ typedef struct OcCompletionStream {
     bool chat;
     bool sent_role;
     bool connected;
+    size_t prompt_tokens, completion_tokens, cached_tokens;
+    bool stopped, timings;
+    double submitted, prefill_start, first, last_update;
 } OcCompletionStream;
+
+/* Only for stream:true, timings:true. Count model IDs, not SSE deltas:
+ * reasoning can be hidden and a single verification can emit many IDs.
+ * Neither the handshake nor a heartbeat signals the first model token. */
+static bool send_timing(OcCompletionStream *stream, const OcCudaContext *gpu,
+                        const char *phase, double now)
+{
+    const size_t prompt = stream->prompt_tokens, count = stream->completion_tokens;
+    const size_t uncached = prompt - stream->cached_tokens;
+    const double prefill = stream->first - stream->prefill_start;
+    const double decode = count > 1 ? now - stream->first : 0;
+    char event[768];
+    int n = snprintf(event, sizeof(event),
+        "data: {\"choices\":[],\"timings\":{\"phase\":\"%s\",\"ttft_ms\":%.3f,"
+        "\"prefill_ms\":%.3f,\"prefill_tps\":%.3f,\"decode_ms\":%.3f,\"decode_tps\":%.3f,"
+        "\"verification_steps\":%u,\"prompt_tokens\":%zu,\"cached_tokens\":%zu,"
+        "\"completion_tokens\":%zu,\"decode_tokens\":%zu}}\n\n",
+        phase, (stream->first - stream->submitted) * 1000,
+        prefill * 1000, prefill > 0 ? uncached / prefill : 0,
+        decode * 1000, decode > 0 ? (count - 1) / decode : 0,
+        gpu ? gpu->verify_steps : 0, prompt, stream->cached_tokens, count, count ? count - 1 : 0);
+    stream->last_update = now;
+    stream->connected = n > 0 && (size_t)n < sizeof(event) &&
+        stream->request->stream_write(stream->request->stream_context, event, (size_t)n);
+    return stream->connected;
+}
 
 static bool send_completion_delta(const char *text, void *context)
 {
@@ -487,18 +547,17 @@ static bool send_completion_delta(const char *text, void *context)
 
 static void finish_completion_stream(OcCompletionStream *stream)
 {
-    const char *finish = stream->chat
-        ? "data: {\"id\":\"chatcmpl-oxidize\",\"object\":\"chat.completion.chunk\","
-          "\"created\":0,\"model\":\"oxidize\",\"choices\":[{\"index\":0,"
-          "\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n"
-          "data: [DONE]\n\n"
-        : "data: {\"id\":\"cmpl-oxidize\",\"object\":\"text_completion\","
-          "\"created\":0,\"model\":\"oxidize\",\"choices\":[{\"index\":0,"
-          "\"text\":\"\",\"finish_reason\":\"stop\"}]}\n\n"
-          "data: [DONE]\n\n";
-    if (stream->connected)
-        stream->connected = stream->request->stream_write(
-            stream->request->stream_context, finish, strlen(finish));
+    if (!stream->connected) return;
+    char finish[320];
+    const int n = snprintf(finish, sizeof(finish),
+        "data: {\"id\":\"%s-oxidize\",\"object\":\"%s\",\"created\":0,\"model\":\"oxidize\","
+        "\"choices\":[{\"index\":0,%s,\"finish_reason\":\"%s\"}]}\n\ndata: [DONE]\n\n",
+        stream->chat ? "chatcmpl" : "cmpl",
+        stream->chat ? "chat.completion.chunk" : "text_completion",
+        stream->chat ? "\"delta\":{}" : "\"text\":\"\"",
+        stream->stopped ? "stop" : "length");
+    stream->connected = n > 0 && (size_t)n < sizeof(finish) &&
+        stream->request->stream_write(stream->request->stream_context, finish, (size_t)n);
 }
 
 char *oc_openai_error_json(const char *message, const char *type)
@@ -572,14 +631,25 @@ static char *generate_completion_unlocked(OcOpenaiState *st,
                                           size_t system_prefix_chars,
                                           int max_tokens, float temperature,
                                           float top_p,
-                                          bool (*on_text)(const char *, void *),
-                                          void *on_text_context)
+                                          OcCompletionStream *stream)
 {
     if (st == NULL || !st->model_loaded || st->model == NULL || st->tokenizer == NULL) {
         return NULL;
     }
-    OcLlamaSession sess;
-    if (openai_session_init(st, &sess) != OC_OK) {
+    OcLlamaSession sess = {0};
+    OcCudaContext *gpu = st->cuda;
+    const bool device_tokens = gpu && (gpu->spec || temperature <= 0);
+    if (gpu && gpu->spec) {
+        const uint64_t seed = (uint64_t)find_json_int_field(stream->request->body, "seed", 0);
+        if (oc_cuda_dflash2_sampling(gpu, temperature, 0, top_p, seed) != OC_OK)
+            return NULL;
+    }
+    const bool filter = stream->chat && st->model->arch == OC_ARCH_MUSE_GLIMMER;
+    OcGlimmerReply reply = {0};
+    if (gpu && !device_tokens) {
+        sess.logits = malloc(st->model->cfg.vocab_size * sizeof(float));
+        if (!sess.logits) return NULL;
+    } else if (!gpu && openai_session_init(st, &sess) != OC_OK) {
         return NULL;
     }
     uint32_t *ids = NULL;
@@ -602,13 +672,16 @@ static char *generate_completion_unlocked(OcOpenaiState *st,
             return NULL;
         }
     }
-    uint32_t *grown = realloc(ids, (n_ids + (size_t)max_tokens) * sizeof(*ids));
-    if (grown == NULL) {
-        free(ids);
-        oc_llama_session_free(&sess);
-        return NULL;
+    stream->prompt_tokens = n_ids;
+    if (!device_tokens) {
+        uint32_t *grown = realloc(ids, (n_ids + (size_t)max_tokens) * sizeof(*ids));
+        if (!grown) {
+            free(ids);
+            oc_llama_session_free(&sess);
+            return NULL;
+        }
+        ids = grown;
     }
-    ids = grown;
 
     OcSamplerConfig scfg = OC_SAMPLER_DEFAULT;
     scfg.temperature = temperature;
@@ -619,7 +692,7 @@ static char *generate_completion_unlocked(OcOpenaiState *st,
     }
 
     size_t consumed = 0;
-    if (system_prefix_chars > 0 && system_prefix_chars <= strlen(prompt)) {
+    if (!gpu && system_prefix_chars > 0 && system_prefix_chars <= strlen(prompt)) {
         char *prefix = strndup(prompt, system_prefix_chars);
         uint32_t *prefix_ids = NULL;
         size_t n_prefix_ids = 0;
@@ -633,10 +706,38 @@ static char *generate_completion_unlocked(OcOpenaiState *st,
         free(prefix_ids);
         free(prefix);
     }
-    if (consumed < n_ids &&
-        oc_llama_prefill(&sess, ids + consumed, n_ids - consumed,
-                         openai_prefill_chunk(st),
-                         sess.logits) != OC_OK) {
+    uint32_t tok = 0;
+    OcError e = OC_OK;
+    OcCudaPromptCache *cache = st->cuda_prompt;
+    if (gpu) {
+        if (cache) {
+            size_t common = 0;
+            if (temperature <= 0 && oc_http_json_bool_field(stream->request->body, "cache_prompt", true)) {
+                while (common < cache->length && common < n_ids &&
+                       cache->ids[common] == ids[common]) common++;
+                consumed = oc_cuda_fast_reusable(gpu, common, n_ids, cache->high_water);
+            }
+            /* Any new forward, including sampled and failed requests,
+             * can overwrite the old KV. Re-arm only after success. */
+            free(cache->ids);
+            cache->ids = NULL;
+            cache->length = 0;
+            if (!consumed) cache->high_water = 0;
+            stream->cached_tokens = consumed;
+        }
+        if (stream->timings) stream->prefill_start = oc_clock_mono_sec();
+        e = oc_cuda_fast_prefill(gpu, ids + consumed, n_ids - consumed,
+                                 (uint32_t)consumed, device_tokens);
+        if (e == OC_OK) e = device_tokens ? oc_cuda_fast_take(gpu, 1, &tok)
+                                          : oc_cuda_fast_logits(gpu, sess.logits);
+    } else {
+        stream->cached_tokens = consumed;
+        if (stream->timings) stream->prefill_start = oc_clock_mono_sec();
+        if (consumed < n_ids)
+            e = oc_llama_prefill(&sess, ids + consumed, n_ids - consumed,
+                                 openai_prefill_chunk(st), sess.logits);
+    }
+    if (e != OC_OK) {
         free(ids); oc_llama_session_free(&sess);
         return NULL;
     }
@@ -648,45 +749,82 @@ static char *generate_completion_unlocked(OcOpenaiState *st,
 
     size_t n_hist = n_ids;
     for (int t = 0; t < max_tokens; t++) {
-        uint32_t tok = oc_sample(sess.logits, st->model->cfg.vocab_size, &scfg,
-                                 ids, n_hist);
-        if (oc_tokenizer_is_eog(st->tokenizer, tok)) break;
-        ids[n_hist++] = tok;
+        if (device_tokens) {
+            if (t > 0) {
+                e = oc_cuda_fast_next(gpu, (uint32_t)n_ids+t-1, max_tokens-t, &tok);
+                if (e != OC_OK) break;
+            }
+        } else {
+            tok = oc_sample(sess.logits, st->model->cfg.vocab_size, &scfg, ids, n_hist);
+            ids[n_hist++] = tok;
+        }
+        if (oc_tokenizer_is_eog(st->tokenizer, tok)) { stream->stopped = true; break; }
+        stream->completion_tokens++;
+        if (stream->timings) {
+            const double now = oc_clock_mono_sec();
+            if (t == 0) {
+                stream->first = now;
+                if (!send_timing(stream, gpu, "prefill", now)) break;
+            } else if (now - stream->last_update >= 0.1 &&
+                       !send_timing(stream, gpu, "decode", now)) {
+                break;
+            }
+        }
         char *piece = NULL;
         if (oc_tokenizer_decode(st->tokenizer, &tok, 1, &piece) == OC_OK && piece) {
-            size_t plen = strlen(piece);
+            const bool visible = !filter || oc_glimmer_reply_visible(&reply, piece);
+            size_t plen = visible ? strlen(piece) : 0;
             if (len + plen + 1 >= cap) {
                 cap = (len + plen + 1) * 2;
                 char *nr = realloc(result, cap);
-                if (nr == NULL) { free(piece); break; }
+                if (nr == NULL) { free(piece); e = OC_ERR_OOM; break; }
                 result = nr;
             }
             memcpy(result + len, piece, plen);
             len += plen;
             result[len] = '\0';
-            bool keep_generating = on_text == NULL || plen == 0 ||
-                                   on_text(piece, on_text_context);
+            bool keep_generating = !stream->connected || !plen ||
+                                   send_completion_delta(piece, stream);
             free(piece);
             if (!keep_generating) break;
         }
-        if (oc_llama_forward(&sess, tok, sess.logits) != OC_OK) break;
+        if (device_tokens || t+1 == max_tokens) continue;
+        if (gpu) {
+            e = oc_cuda_fast_feed(gpu, tok);
+            if (e == OC_OK) e = oc_cuda_fast_step(gpu);
+            if (e == OC_OK) e = oc_cuda_fast_logits(gpu, sess.logits);
+        } else {
+            e = oc_llama_forward(&sess, tok, sess.logits);
+        }
+        if (e != OC_OK) break;
     }
-    free(ids);
+    if (stream->timings && stream->connected && e == OC_OK && stream->completion_tokens)
+        send_timing(stream, gpu, "done", oc_clock_mono_sec());
+    if (cache && temperature <= 0 && e == OC_OK) {
+        cache->ids = ids;
+        cache->length = n_ids;
+        const size_t end = n_ids + stream->completion_tokens;
+        if (end > cache->high_water) cache->high_water = end;
+    } else {
+        free(ids);
+    }
     oc_llama_session_free(&sess);
+    if (e != OC_OK) { free(result); return NULL; }
     return result;
 }
 
 static char *generate_completion(OcOpenaiState *st, const char *prompt,
                                  size_t system_prefix_chars,
                                  int max_tokens, float temperature, float top_p,
-                                 bool (*on_text)(const char *, void *),
-                                 void *on_text_context)
+                                 OcCompletionStream *stream)
 {
+    stream->timings = stream->connected && oc_http_json_bool_field(stream->request->body, "timings", false);
+    if (stream->timings) stream->submitted = oc_clock_mono_sec();
     pthread_mutex_lock(&g_generation_mutex);
     char *result = generate_completion_unlocked(st, prompt,
                                                 system_prefix_chars,
                                                 max_tokens, temperature, top_p,
-                                                on_text, on_text_context);
+                                                stream);
     pthread_mutex_unlock(&g_generation_mutex);
     return result;
 }
@@ -804,8 +942,6 @@ static void handle_completion(OcOpenaiState *st, const OcHttpRequest *req,
         .connected = stream && req->stream_write != NULL,
     };
     char *text = generate_completion(st, prompt, 0, max_tokens, (float)temp, (float)top_p,
-                                     stream_ctx.connected
-                                         ? send_completion_delta : NULL,
                                      &stream_ctx);
     if (text == NULL) {
         *out_body = oc_openai_error_json("generation failed", "server_error");
@@ -837,9 +973,12 @@ static void handle_completion(OcOpenaiState *st, const OcHttpRequest *req,
     if (buf == NULL) { free(escaped_text); free(escaped_model); *out_status = 500; return; }
     snprintf(buf, cap,
         "{\"id\":\"cmpl-oxidize\",\"object\":\"text_completion\",\"created\":0,"
-        "\"model\":\"%s\",\"choices\":[{\"text\":\"%s\",\"index\":0,\"finish_reason\":\"stop\"}],"
-        "\"usage\":{\"prompt_tokens\":0,\"completion_tokens\":0,\"total_tokens\":0}}",
-        escaped_model, escaped_text);
+        "\"model\":\"%s\",\"choices\":[{\"text\":\"%s\",\"index\":0,\"finish_reason\":\"%s\"}],"
+        "\"usage\":{\"prompt_tokens\":%zu,\"completion_tokens\":%zu,\"total_tokens\":%zu,"
+        "\"prompt_tokens_details\":{\"cached_tokens\":%zu}}}",
+        escaped_model, escaped_text, stream_ctx.stopped ? "stop" : "length",
+        stream_ctx.prompt_tokens, stream_ctx.completion_tokens,
+        stream_ctx.prompt_tokens + stream_ctx.completion_tokens, stream_ctx.cached_tokens);
     free(escaped_text);
     free(escaped_model);
     *out_status = 200;
@@ -877,7 +1016,8 @@ static void handle_chat_completion(OcOpenaiState *st, const OcHttpRequest *req,
         *out_status = 503;
         return;
     }
-    int max_tokens = find_json_int_field(req->body, "max_tokens", 128);
+    int max_tokens = find_json_int_field(req->body, "max_tokens",
+        template == OC_CHAT_GLIMMER ? OC_GLIMMER_CHAT_TOKENS : 128);
     double temp = find_json_double_field(req->body, "temperature", 0.0);
     double top_p = find_json_double_field(req->body, "top_p", 0.95);
     OcCompletionStream stream_ctx = {
@@ -886,8 +1026,6 @@ static void handle_chat_completion(OcOpenaiState *st, const OcHttpRequest *req,
     };
     char *text = generate_completion(st, prompt, system_prefix_chars,
                                      max_tokens, (float)temp, (float)top_p,
-                                     stream_ctx.connected
-                                         ? send_completion_delta : NULL,
                                      &stream_ctx);
     free(prompt);
     if (text == NULL) {
@@ -920,9 +1058,12 @@ static void handle_chat_completion(OcOpenaiState *st, const OcHttpRequest *req,
     snprintf(buf, cap,
         "{\"id\":\"chatcmpl-oxidize\",\"object\":\"chat.completion\",\"created\":0,"
         "\"model\":\"%s\",\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\","
-        "\"content\":\"%s\"},\"finish_reason\":\"stop\"}],"
-        "\"usage\":{\"prompt_tokens\":0,\"completion_tokens\":0,\"total_tokens\":0}}",
-        escaped_model, escaped_text);
+        "\"content\":\"%s\"},\"finish_reason\":\"%s\"}],"
+        "\"usage\":{\"prompt_tokens\":%zu,\"completion_tokens\":%zu,\"total_tokens\":%zu,"
+        "\"prompt_tokens_details\":{\"cached_tokens\":%zu}}}",
+        escaped_model, escaped_text, stream_ctx.stopped ? "stop" : "length",
+        stream_ctx.prompt_tokens, stream_ctx.completion_tokens,
+        stream_ctx.prompt_tokens + stream_ctx.completion_tokens, stream_ctx.cached_tokens);
     free(escaped_text);
     free(escaped_model);
     *out_status = 200;
@@ -1040,13 +1181,27 @@ static void handle_responses(OcOpenaiState *st, const OcHttpRequest *req,
             return;
         }
     }
-    int max_tokens = find_json_int_field(req->body, "max_output_tokens", 128);
-    if (max_tokens == 128)
-        max_tokens = find_json_int_field(req->body, "max_tokens", 128);
+    const bool glimmer = st->model && st->model->arch == OC_ARCH_MUSE_GLIMMER;
+    int max_tokens = find_json_int_field(req->body, "max_output_tokens",
+        find_json_int_field(req->body, "max_tokens", glimmer ? OC_GLIMMER_CHAT_TOKENS : 128));
     double temp = find_json_double_field(req->body, "temperature", 0.0);
     double top_p = find_json_double_field(req->body, "top_p", 0.95);
-    char *text = generate_completion(st, prompt, 0, max_tokens, (float)temp, (float)top_p,
-                                     NULL, NULL);
+    OcCompletionStream stream_ctx = {.request = req};
+    char *rendered = NULL;
+    if (glimmer) {
+        OcChatMessage input = {"user", prompt};
+        char setting[16];
+        const char *effort = find_json_string_field(req->body, "reasoning_effort", setting, sizeof setting);
+        if (oc_tokenizer_apply_glimmer_template(&input, 1, true,
+                effort ? effort : OC_GLIMMER_CHAT_EFFORT, &rendered) != OC_OK) {
+            *out_body = oc_openai_error_json("invalid input", "invalid_request_error");
+            *out_status = 400; return;
+        }
+        stream_ctx.chat = true;
+    }
+    char *text = generate_completion(st, rendered ? rendered : prompt, 0,
+                                     max_tokens, (float)temp, (float)top_p, &stream_ctx);
+    free(rendered);
     if (!text) {
         *out_body = oc_openai_error_json("generation failed", "server_error");
         *out_status = 500; return;
@@ -1064,8 +1219,10 @@ static void handle_responses(OcOpenaiState *st, const OcHttpRequest *req,
         "{\"id\":\"resp-oxidize\",\"object\":\"response\",\"created\":0,"
         "\"model\":\"%s\",\"output\":[{\"type\":\"message\",\"role\":\"assistant\","
         "\"content\":[{\"type\":\"output_text\",\"text\":\"%s\"}]}],"
-        "\"status\":\"completed\",\"usage\":{\"input_tokens\":0,\"output_tokens\":0}}",
-        escaped_model, escaped);
+        "\"status\":\"%s\",\"usage\":{\"input_tokens\":%zu,\"output_tokens\":%zu,"
+        "\"input_tokens_details\":{\"cached_tokens\":%zu}}}",
+        escaped_model, escaped, stream_ctx.stopped ? "completed" : "incomplete",
+        stream_ctx.prompt_tokens, stream_ctx.completion_tokens, stream_ctx.cached_tokens);
     free(escaped);
     free(escaped_model);
     *out_status = 200;

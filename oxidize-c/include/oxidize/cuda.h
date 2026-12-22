@@ -26,9 +26,9 @@ extern "C" {
 
 /* A weight tensor resident in device memory.
  *
- * `packed` distinguishes the two residency modes: when true, `data` holds the
- * raw GGUF blocks for `qtype` and rows are `row_bytes` apart, and the matvec
- * dispatches to a cuda_mmq.h kernel. When false, `data` is a plain f32
+ * With `packed` and !`tiled`, rows are GGUF blocks `row_bytes` apart.
+ * Tiled projections retain the codes and scales but interleave 16 rows,
+ * with `row_bytes` now an average for size accounting. Unpacked is plain f32
  * [rows, cols] buffer produced by host-side dequantization — the fallback for
  * types without a device kernel, and for shapes whose row length is not a
  * whole number of blocks (K-quants need cols % 256 == 0). */
@@ -38,6 +38,7 @@ typedef struct OcCudaWeight {
     uint32_t qtype;             /* OcGgufQuantizationType of `data`         */
     uint32_t rows, cols;
     bool packed;
+    bool tiled;                 /* 16-row MMA tiles instead of GGUF rows    */
 } OcCudaWeight;
 
 typedef struct OcCudaContext {
@@ -109,6 +110,10 @@ typedef struct OcCudaContext {
     uint32_t n_embd, n_head, n_head_kv, n_ff, head_dim, n_layer, vocab_size;
     uint32_t n_ctx, rope_dim;
     float rope_theta, rms_norm_eps, norm_scale;
+    /* Glimmer: weightless embedding RMS, adjacent RoPE pairs only on
+     * local layers, sigmoid attention gate and sandwich norms. */
+    bool glimmer;
+    float post_norm_eps, logit_scale;
     float yarn_factor;
     uint32_t yarn_orig_ctx;
     bool uses_geglu;
@@ -118,8 +123,8 @@ typedef struct OcCudaContext {
      * OcLlamaConfig). The scalar n_head_kv/head_dim/rope_dim/rope_theta above
      * carry the GLOBAL values; these host-side arrays carry the resolved
      * per-layer geometry, mirroring OcLlamaLayer so the forward pass never
-     * re-derives it. Each is n_layer entries, or NULL for non-Gemma-4 models
-     * (in which case the scalars apply to every layer). */
+     * re-derives it. Each is n_layer entries or NULL for uniform geometry.
+     * Glimmer only varies l_sliding and l_rope_dim (zero = NoPE). */
     bool      uses_gemma4;
     uint32_t *l_head_dim;
     uint32_t *l_n_head_kv;
@@ -193,6 +198,9 @@ typedef struct OcCudaContext {
      * init when the model shape qualifies (dense llama-family, all weights
      * packed); fast_ok=false otherwise and the CLI keeps the old path. */
     bool      fast_ok;
+    /* SM80 Glimmer: bounded rings on local layers, full history on global
+     * layers. The device copy lets verification compact all layers at once. */
+    struct OcGlimmerSpan *glimmer_kv, *d_glimmer_kv;
     void     *fast_stream;       /* one non-blocking stream for all fast work */
     void     *d_fast_state;      /* opaque 16-byte device state struct        */
     uint32_t *d_fast_ring;       /* emitted-token ring on device              */
@@ -206,6 +214,9 @@ typedef struct OcCudaContext {
     float    *d_bg, *d_bu, *d_bscores;
     uint32_t *d_bprompt;
     uint32_t  fast_batch;
+    struct OcCudaPrefill *prefill; /* wide Q4_K/Q6_K prompt GEMMs only */
+    struct OcCudaSpec *spec;       /* optional DFlash2 verifier */
+    uint32_t verify_steps;         /* reset by prefill */
     /* int8-activation scratch for the dp4a matvecs (cuda_mmq.h xq path):
      * quantized activations, per-group float2 {scale, exact fp32 sum} pairs,
      * and per-16 int8 sums. One shared scratch, consumed immediately after
@@ -213,7 +224,7 @@ typedef struct OcCudaContext {
     int8_t   *d_xq;
     float    *d_xs;             /* float2 per group: {scale, sum} */
     int32_t  *d_xqsum;
-    void     *d_xh;             /* __half per element: xq*scale (mma path)  */
+    void     *d_xh;             /* half activations or integer MMA tiles     */
     uint32_t  xq_max_groups;    /* groups the scratch is sized for          */
     /* Device memory accounting, filled during init (for --verbose reporting). */
     size_t vram_weight_bytes;   /* all weight tensors                       */
@@ -260,20 +271,26 @@ OcError oc_cuda_selftest(void);
  * at ~one launch per token. Prefill batches up to fast_batch tokens per
  * weight sweep.
  *
- * Gate: dense llama-family only (no MoE/Gemma-4/Qwen3.5/GeGLU/softcap/
- * sliding-window/per-layer geometry), every used weight resident packed.
+ * Gate: dense llama-family or Muse Glimmer, every projection resident packed.
  */
 bool oc_cuda_fast_supported(const OcCudaContext *ctx);
 
 /* Submit the whole prompt asynchronously. Tokens are batched fast_batch at a
  * time so each weight row feeds n_tok activations per DRAM fetch. When
- * emit_first is set, the last position's logits are argmaxed on device into
- * ring slot 0 and the decode state advances (token=best, pos=pos0+n_ids) —
+ * emit_first is set, the last position's token is selected on device into
+ * ring slot 0 and the decode state advances (pos=pos0+n_ids) —
  * the first generated token. Otherwise the last position's logits stay in
- * ctx->d_logits for oc_cuda_fast_logits(). Asynchronous: returns after
- * enqueue; call oc_cuda_fast_wait() to time it. */
+ * ctx->d_logits for oc_cuda_fast_logits(). An empty suffix is valid with
+ * emit_first only for a full hit returned by oc_cuda_fast_reusable().
+ * Asynchronous: returns after enqueue; call oc_cuda_fast_wait() to time it. */
 OcError oc_cuda_fast_prefill(OcCudaContext *ctx, const uint32_t *ids,
                              size_t n_ids, uint32_t pos0, bool emit_first);
+
+/* How much of an identical prompt prefix can be reused in the current
+ * KV cache? high_water is the furthest prompt + completion length reached
+ * since the last fresh prefill. No generation, copying or synchronization. */
+size_t oc_cuda_fast_reusable(const OcCudaContext *ctx, size_t common,
+                             size_t n_ids, size_t high_water);
 
 /* Submit n greedy decode steps (embed state.token -> layers -> lm_head ->
  * argmax into ring + state advance). With a usable CUDA graph this is n
@@ -284,6 +301,22 @@ OcError oc_cuda_fast_decode(OcCudaContext *ctx, uint32_t n);
 
 /* Wait for the fast stream, then copy the first n ring tokens to out. */
 OcError oc_cuda_fast_take(OcCudaContext *ctx, uint32_t n, uint32_t *out);
+
+/* Attach the BF16 assistant directory to a compatible Glimmer target before
+ * prefill. A block includes its anchor; zero selects the checkpoint size. */
+OcError oc_cuda_enable_dflash2(OcCudaContext *ctx, const char *dir, uint32_t block);
+
+/* Configure a DFlash2 sequence before prefill. Temperature 0 (default)
+ * restores greedy decoding. Otherwise apply top-k (0 = full vocabulary)
+ * then top-p on the target. The seed advances by logical position only. */
+OcError oc_cuda_dflash2_sampling(OcCudaContext *ctx, float temperature,
+                                 uint32_t top_k, float top_p, uint64_t seed);
+
+/* After prefill(emit_first=true) and take(1), pass the last emitted token
+ * in *token, its absolute position and the remaining generation budget.
+ * Returns one target token, drawing from a verified prefix if present. */
+OcError oc_cuda_fast_next(OcCudaContext *ctx, uint32_t pos, uint32_t remaining,
+                          uint32_t *token);
 
 /* Wait for the fast stream, then copy logits[vocab_size] to host. */
 OcError oc_cuda_fast_logits(OcCudaContext *ctx, float *out);

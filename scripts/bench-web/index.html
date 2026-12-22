@@ -1,0 +1,74 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Inference bench · oxidize-c</title>
+  <link rel="stylesheet" href="bench.css">
+  <script type="module" src="bench.js"></script>
+</head>
+<body>
+  <header><div class="row wrap">
+    <div class="brand"><svg width="22" height="22" viewBox="0 0 24 24" aria-hidden="true"><path d="m12 1 10 5.5v11L12 23 2 17.5v-11L12 1Zm0 4L5.5 8.5v7L12 19l6.5-3.5v-7L12 5Z" fill-rule="evenodd" fill="currentColor"/><path d="m12 8 3.5 2v4L12 16l-3.5-2v-4Z" fill="currentColor"/></svg>oxidize-c <span id="model"></span></div>
+    <div class="row connection"><span id="expires"></span><button type="button" id="connect" title="Check model connection" aria-live="polite">Connecting</button></div>
+  </div></header>
+  <main class="wrap">
+    <div class="row title"><div><h1>Inference bench</h1><div id="device">Single stream</div></div>
+      <button id="guide" aria-haspopup="dialog">Timing guide</button>
+    </div>
+    <section aria-label="Current measurements" class="metrics">
+      <div>Model TTFT<div><b id="ttft">—</b> ms</div></div>
+      <div>Prefill<div><b id="prefill">—</b> tok/s</div></div>
+      <div>Decode<div><b id="decode">—</b> tok/s</div></div>
+      <div>First visible text<div><b id="visible">—</b> ms</div></div>
+      <div>Total time<div><b id="elapsed">—</b> s</div></div>
+    </section>
+    <div class="panes">
+      <form id="form">
+        <div class="row heading"><h2><label for="prompt">Prompt</label></h2>
+          <select id="example" aria-label="Prompt preset">
+            <option value="code">Binary search</option>
+            <option value="html">Edit HTML</option><option value="javascript">Edit JavaScript</option>
+            <option value="explain">Explanation</option>
+            <option value="small">Quick answer</option><option value="4">~4K retrieval</option>
+            <option value="16">~16K retrieval</option><option value="60">~60K retrieval</option><option value="custom">Custom</option>
+          </select>
+        </div>
+        <textarea id="prompt" required spellcheck="false" aria-describedby="promptInfo"></textarea>
+        <div class="row meta"><span id="promptInfo"></span><button type="button" class="text" id="clear">Clear prompt</button></div>
+        <div class="settings">
+          <label>Max tokens<input id="budget" type="number" min="1" max="8192" value="4608" required></label>
+          <label>Effort<select id="effort"><option value="low">Low</option><option value="medium">Medium</option><option value="high">High</option><option value="xhigh">Extra high</option></select></label>
+          <label>Temperature<input id="temperature" type="number" min="0" max="2" step="0.01" value="0" required></label>
+          <label>Seed<input id="seed" type="number" min="0" max="2147483647" value="42" required></label>
+        </div>
+        <div class="row actions">
+          <label title="Only available with --cache-prompt and greedy generation"><input type="checkbox" id="reuse"> Reuse prompt prefix</label>
+          <button id="run" disabled title="Ctrl or Cmd + Enter">Run prompt <svg width="15" height="15" viewBox="0 0 16 16" aria-hidden="true"><path d="M2 8h11m-5-5 5 5-5 5" stroke="currentColor" stroke-width="1.6" fill="none"/></svg></button>
+        </div>
+      </form>
+      <section class="response">
+        <div class="row heading"><h2>Response</h2><button id="copy" disabled>Copy text</button></div>
+        <div id="stream" tabindex="0"><div class="note" id="notice" role="status">Run a prompt to see the streamed answer.</div><pre id="answer"></pre></div>
+        <div class="row meta"><span id="phase" role="status">Idle</span><span id="stats"></span></div>
+        <div id="counts" class="row"><div>Input tokens<b id="input">—</b></div><div>Cached<b id="cached">—</b></div><div>Generated<b id="generated">—</b></div><div>Verifications<b id="steps">—</b></div></div>
+      </section>
+    </div>
+    <section class="history">
+      <div class="row heading"><h2>Recent runs</h2><button id="export" disabled>Export JSON</button></div>
+      <p id="empty">Completed runs stay in this tab until you reload.</p>
+      <div class="scroll"><table hidden><thead><tr><th>Prompt</th><th>Input</th><th>Cached</th><th>Generated</th><th>TTFT, ms</th><th>Prefill, tok/s</th><th>Decode, tok/s</th><th>Visible, ms</th><th>Total, s</th></tr></thead><tbody></tbody></table></div>
+    </section>
+    <dialog aria-labelledby="guide-title"><div class="row"><h2 id="guide-title">How timings work</h2><button id="close">Close</button></div>
+      <dl>
+        <dt>Model TTFT</dt><dd>From entering generation on the server through tokenization to the first model token. It may be a private reasoning token. This excludes network transit.</dd>
+        <dt>Prefill</dt><dd>New prompt tokens per second through the first token. A full cache hit has no new prompt tokens, so no rate is shown. Leave reuse off for cold prefill. Reuse requires a trusted server with <code>--cache-prompt</code> and temperature zero.</dd>
+        <dt>Decode</dt><dd>Accepted model tokens after the first, divided by server time through the end of generation. Reasoning counts. Rejected proposals and the stop marker do not. Verifications are DFlash2 target passes.</dd>
+        <dt>File edits</dt><dd>These presets ask for changes to the console’s own source. Greedy decoding can verify long unchanged spans in one pass. Compare with Binary search to measure writing new code. Neither preset needs a warm prompt cache.</dd>
+        <dt>First visible text and total time</dt><dd>Browser time from submission to the first nonblank answer and to stream completion. Both include the connection. Increase the token limit if reasoning uses up the budget.</dd>
+        <dt>Recent runs</dt><dd>Select a prompt to restore it and its settings. The last 20 finished runs, including prompts and answers, can be exported. They are not saved in the browser after a reload.</dd>
+      </dl>
+    </dialog>
+  </main>
+</body>
+</html>

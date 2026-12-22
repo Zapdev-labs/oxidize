@@ -36,6 +36,13 @@ bool oc_cuda_fast_supported(const OcCudaContext *ctx)
     (void)ctx; return false;
 }
 
+size_t oc_cuda_fast_reusable(const OcCudaContext *ctx, size_t common,
+                             size_t n_ids, size_t high_water)
+{
+    (void)ctx; (void)common; (void)n_ids; (void)high_water;
+    return 0;
+}
+
 OcError oc_cuda_fast_prefill(OcCudaContext *ctx, const uint32_t *ids,
                              size_t n_ids, uint32_t pos0, bool emit_first)
 {
@@ -51,6 +58,26 @@ OcError oc_cuda_fast_decode(OcCudaContext *ctx, uint32_t n)
 OcError oc_cuda_fast_take(OcCudaContext *ctx, uint32_t n, uint32_t *out)
 {
     (void)ctx; (void)n; (void)out; return OC_ERR_BACKEND;
+}
+
+OcError oc_cuda_enable_dflash2(OcCudaContext *ctx, const char *dir, uint32_t block)
+{
+    (void)ctx; (void)dir; (void)block;
+    return OC_ERR_BACKEND;
+}
+
+OcError oc_cuda_dflash2_sampling(OcCudaContext *ctx, float temperature,
+                                 uint32_t top_k, float top_p, uint64_t seed)
+{
+    (void)ctx; (void)temperature; (void)top_k; (void)top_p; (void)seed;
+    return OC_ERR_BACKEND;
+}
+
+OcError oc_cuda_fast_next(OcCudaContext *ctx, uint32_t pos, uint32_t remaining,
+                          uint32_t *token)
+{
+    (void)ctx; (void)pos; (void)remaining; (void)token;
+    return OC_ERR_BACKEND;
 }
 
 OcError oc_cuda_fast_logits(OcCudaContext *ctx, float *out)

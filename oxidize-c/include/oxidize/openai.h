@@ -37,6 +37,13 @@
 extern "C" {
 #endif
 
+/* Optional, single-user resident prompt reuse. The server owns ids, not
+ * the CUDA KV storage. Initialize to zero and free ids after server join. */
+typedef struct OcCudaPromptCache {
+    uint32_t *ids;
+    size_t length, high_water;
+} OcCudaPromptCache;
+
 /* Server-side state shared across requests. The model + tokenizer are
  * loaded once at startup; the session is created per-request (or pooled
  * by a later feature — for now each request gets a fresh session, which
@@ -56,6 +63,8 @@ typedef struct OcOpenaiState {
     OcSchedConfig  sched;
     OcKvCacheType  kv_type;
     bool           kv_set;     /* true when kv_type is an explicit choice */
+    struct OcCudaContext *cuda; /* borrowed; shared under the generation lock */
+    OcCudaPromptCache *cuda_prompt; /* borrowed; NULL disables prompt reuse */
 } OcOpenaiState;
 
 /* ─── Operational endpoints ───────────────────────────────────────────────

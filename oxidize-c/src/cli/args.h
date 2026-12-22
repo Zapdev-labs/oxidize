@@ -7,7 +7,9 @@
 #ifndef OXIDIZE_CLI_ARGS_H
 #define OXIDIZE_CLI_ARGS_H
 
+#include "oxidize/error.h"
 #include <stdbool.h>
+#include <stddef.h>
 #include <stdint.h>
 
 typedef struct OcCliArgs {
@@ -15,6 +17,7 @@ typedef struct OcCliArgs {
     const char *prompt;
     const char *prompt_file;
     uint32_t   n_predict;
+    bool       n_predict_set;
     /* --ctx N: cap the KV cache context below the model's advertised
      * context_length. Long-context models make this mandatory rather than a
      * tuning knob — Gemma 4 advertises 262144, which at its 4096-element KV
@@ -40,9 +43,9 @@ typedef struct OcCliArgs {
     float      repeat_penalty;
     uint64_t   seed;
     /* Speculative decoding. */
-    const char *draft_model;       /* path to draft model GGUF            */
-    int        draft_tokens;       /* K draft tokens per step (0=default 4) */
-    const char *spec_type;         /* none|mtp|dspark (NULL = auto)       */
+    const char *draft_model;       /* DFlash2 SafeTensors directory       */
+    int        draft_tokens;       /* block size, zero = backend default  */
+    const char *spec_type;         /* none|mtp|dspark|dflash2 (NULL=auto) */
     const char *mtp_model;         /* --mtp-model: K2 nextn sidecar GGUF  */
     bool       mtp;                /* --mtp: K2 MTP speculative decoding  */
     /* Quantization mode. */
@@ -53,6 +56,7 @@ typedef struct OcCliArgs {
     bool       stream;
     /* Wrap --prompt as one user turn with the GGUF's chat template. */
     bool       chat;
+    const char *reasoning_effort;
     /* --gpu: offload to the GPU where the architecture has a path. */
     bool       gpu;
     /* Backend selection. */
@@ -90,6 +94,23 @@ typedef struct OcCliArgs {
 
 void oc_cli_args_defaults(OcCliArgs *a);
 void oc_cli_parse_args(int argc, char **argv, OcCliArgs *a);
+
+struct OcGgufFile;
+OcError oc_cli_chat_turn(const struct OcGgufFile *gguf, const char *prompt,
+                         const char *effort, char **rendered);
+struct OcCudaContext;
+struct OcLlamaModel;
+struct OcTokenizer;
+OcError oc_cli_cuda_open(struct OcCudaContext *gpu, const struct OcLlamaModel *model,
+                         uint32_t chunk, const char *spec_type, const char *draft,
+                         int block);
+typedef struct {
+    double prefill_s, decode_s;
+    size_t tokens;
+} OcCudaTiming;
+OcError oc_cli_cuda_time(struct OcCudaContext *gpu, const struct OcTokenizer *tok,
+                         const uint32_t *ids, size_t n, uint32_t count,
+                         bool ignore_eos, OcCudaTiming *time);
 
 /* Non-empty name other than "none". */
 int oc_cli_kv_compress_enabled(const char *name);

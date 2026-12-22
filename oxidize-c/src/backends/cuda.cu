@@ -23,6 +23,8 @@
 #include "oxidize/activation.h"
 #include "oxidize/cuda_kernels.h"
 #include "oxidize/cuda_mmq.h"
+#include "cuda_glimmer_attn.h"
+#include "cuda_verify.h"
 #include "oxidize/llama.h"
 #include "oxidize/log.h"
 #include "oxidize/quant.h"
@@ -1077,6 +1079,9 @@ OcError oc_cuda_init(OcCudaContext *ctx, const OcLlamaModel *model)
     ctx->expert_gating_sigmoid = c->expert_gating_sigmoid;
     ctx->expert_weights_scale = c->expert_weights_scale;
     ctx->uses_gemma4 = c->uses_gemma4;
+    ctx->glimmer = model->arch == OC_ARCH_MUSE_GLIMMER;
+    ctx->post_norm_eps = c->post_norm_eps;
+    ctx->logit_scale = c->logit_scale;
     ctx->logit_softcap = c->logit_softcap;
     ctx->attn_scale = c->attn_scale;
     ctx->v_rms_norm = c->v_rms_norm;
@@ -1093,14 +1098,25 @@ OcError oc_cuda_init(OcCudaContext *ctx, const OcLlamaModel *model)
     /* Mirror the loader's resolved per-layer geometry onto the host side of
      * the context, so the forward loop reads it instead of re-deriving it.
      * These are small host arrays, not device memory. */
+    if (c->uses_gemma4 || ctx->glimmer) {
+        ctx->l_rope_dim = (uint32_t *)calloc(c->n_layer, sizeof(uint32_t));
+        ctx->l_sliding = (uint32_t *)calloc(c->n_layer, sizeof(uint32_t));
+        if (!ctx->l_rope_dim || !ctx->l_sliding) {
+            oc_cuda_free(ctx);
+            return OC_ERR_OOM;
+        }
+        for (uint32_t l = 0; l < c->n_layer; l++) {
+            const OcLlamaLayer *L = &model->layers[l];
+            ctx->l_rope_dim[l] = ctx->glimmer && !L->use_rope ? 0u :
+                                 (L->head_dim ? L->rope_dim : c->rope_dim);
+            ctx->l_sliding[l] = L->sliding_window;
+        }
+    }
     if (c->uses_gemma4) {
         ctx->l_head_dim   = (uint32_t *)calloc(c->n_layer, sizeof(uint32_t));
         ctx->l_n_head_kv  = (uint32_t *)calloc(c->n_layer, sizeof(uint32_t));
-        ctx->l_rope_dim   = (uint32_t *)calloc(c->n_layer, sizeof(uint32_t));
         ctx->l_rope_theta = (float *)calloc(c->n_layer, sizeof(float));
-        ctx->l_sliding    = (uint32_t *)calloc(c->n_layer, sizeof(uint32_t));
-        if (!ctx->l_head_dim || !ctx->l_n_head_kv || !ctx->l_rope_dim ||
-            !ctx->l_rope_theta || !ctx->l_sliding) {
+        if (!ctx->l_head_dim || !ctx->l_n_head_kv || !ctx->l_rope_theta) {
             oc_cuda_free(ctx);
             return OC_ERR_OOM;
         }
@@ -1111,9 +1127,7 @@ OcError oc_cuda_init(OcCudaContext *ctx, const OcLlamaModel *model)
             ctx->l_out_scale[l]  = L->layer_output_scale;
             ctx->l_head_dim[l]   = L->head_dim ? L->head_dim : c->head_dim;
             ctx->l_n_head_kv[l]  = L->n_head_kv ? L->n_head_kv : c->n_head_kv;
-            ctx->l_rope_dim[l]   = L->head_dim ? L->rope_dim : c->rope_dim;
             ctx->l_rope_theta[l] = L->head_dim ? L->rope_theta : c->rope_theta;
-            ctx->l_sliding[l]    = L->sliding_window;
         }
     }
 
@@ -1145,6 +1159,32 @@ OcError oc_cuda_init(OcCudaContext *ctx, const OcLlamaModel *model)
     const uint32_t kv_layers = ctx->n_full_attention_layers
                              ? ctx->n_full_attention_layers : c->n_layer;
     size_t kv_total = (size_t)kv_layers * c->n_ctx * kv_row;
+    if (ctx->glimmer && ctx->n_head == 32 && ctx->n_head_kv == 2 &&
+        ctx->head_dim == 128 && (ctx->attn_scale <= 0 ||
+         fabsf(ctx->attn_scale - rsqrtf(128.0f)) < 1e-7f) && oc_verify_supported()) {
+        ctx->glimmer_kv = (OcGlimmerSpan *)calloc(c->n_layer, sizeof(OcGlimmerSpan));
+        if (!ctx->glimmer_kv) {
+            oc_cuda_free(ctx);
+            return OC_ERR_OOM;
+        }
+        size_t rows = 0;
+        for (uint32_t l = 0; l < c->n_layer; l++) {
+            const uint32_t window = ctx->l_sliding[l];
+            size_t capacity = c->n_ctx;
+            uint32_t mask = UINT32_MAX;
+            if (window) {
+                size_t ring = 1;
+                while (ring < (size_t)window + OC_GLIMMER_TILE - 1) ring *= 2;
+                if (ring < capacity) {
+                    capacity = ring;
+                    mask = (uint32_t)(ring - 1);
+                }
+            }
+            ctx->glimmer_kv[l] = {rows, mask};
+            rows += capacity;
+        }
+        kv_total = rows * kv_row;
+    }
     size_t ff_scratch = c->n_ff;
     if (ctx->expert_intermediate_size > ff_scratch)
         ff_scratch = ctx->expert_intermediate_size;
@@ -1168,8 +1208,18 @@ OcError oc_cuda_init(OcCudaContext *ctx, const OcLlamaModel *model)
     CUDA_INIT_ALLOC(&ctx->d_ffn_gate_buf, ff_scratch * sizeof(float));
     CUDA_INIT_ALLOC(&ctx->d_ffn_up_buf, ff_scratch * sizeof(float));
     CUDA_INIT_ALLOC(&ctx->d_logits, c->vocab_size * sizeof(float));
-    CUDA_INIT_ALLOC(&ctx->d_attn_scores,
-                    (size_t)c->n_head * c->n_ctx * sizeof(float));
+    if (ctx->glimmer_kv) {
+        const size_t bytes = c->n_layer * sizeof(OcGlimmerSpan);
+        CUDA_INIT_ALLOC(&ctx->d_glimmer_kv, bytes);
+        if (cudaMemcpy(ctx->d_glimmer_kv, ctx->glimmer_kv, bytes,
+                       cudaMemcpyHostToDevice) != cudaSuccess) {
+            oc_cuda_free(ctx);
+            return OC_ERR_BACKEND;
+        }
+    } else {
+        CUDA_INIT_ALLOC(&ctx->d_attn_scores,
+                        (size_t)c->n_head * c->n_ctx * sizeof(float));
+    }
     if (ctx->num_experts > 0) {
         const size_t isz = ff_scratch;
         CUDA_INIT_ALLOC(&ctx->d_router_logits, ctx->num_experts * sizeof(float));
@@ -1279,9 +1329,14 @@ OcError oc_cuda_init(OcCudaContext *ctx, const OcLlamaModel *model)
     ctx->d_attn_k_norm = (float **)calloc(c->n_layer, sizeof(float *));
     ctx->d_post_attn_norm = (float **)calloc(c->n_layer, sizeof(float *));
     ctx->d_post_ffw_norm = (float **)calloc(c->n_layer, sizeof(float *));
+    if (c->is_qwen35 || ctx->glimmer) {
+        ctx->d_attn_gate = (OcCudaWeight *)calloc(c->n_layer, sizeof(OcCudaWeight));
+        if (!ctx->d_attn_gate) {
+            free(host_temp); oc_cuda_free(ctx); return OC_ERR_OOM;
+        }
+    }
     if (c->is_qwen35) {
         ctx->d_attn_qkv = (OcCudaWeight *)calloc(c->n_layer, sizeof(OcCudaWeight));
-        ctx->d_attn_gate = (OcCudaWeight *)calloc(c->n_layer, sizeof(OcCudaWeight));
         ctx->d_ssm_alpha = (OcCudaWeight *)calloc(c->n_layer, sizeof(OcCudaWeight));
         ctx->d_ssm_beta = (OcCudaWeight *)calloc(c->n_layer, sizeof(OcCudaWeight));
         ctx->d_ssm_out = (OcCudaWeight *)calloc(c->n_layer, sizeof(OcCudaWeight));
@@ -1289,7 +1344,7 @@ OcError oc_cuda_init(OcCudaContext *ctx, const OcLlamaModel *model)
         ctx->d_ssm_a = (float **)calloc(c->n_layer, sizeof(float *));
         ctx->d_ssm_dt_bias = (float **)calloc(c->n_layer, sizeof(float *));
         ctx->d_ssm_norm = (float **)calloc(c->n_layer, sizeof(float *));
-        if (!ctx->d_attn_qkv || !ctx->d_attn_gate || !ctx->d_ssm_alpha ||
+        if (!ctx->d_attn_qkv || !ctx->d_ssm_alpha ||
             !ctx->d_ssm_beta || !ctx->d_ssm_out || !ctx->d_ssm_conv1d ||
             !ctx->d_ssm_a || !ctx->d_ssm_dt_bias || !ctx->d_ssm_norm) {
             free(host_temp); oc_cuda_free(ctx); return OC_ERR_OOM;
@@ -1456,6 +1511,13 @@ OcError oc_cuda_init(OcCudaContext *ctx, const OcLlamaModel *model)
      * model shape qualifies; fast_ok stays false otherwise and callers keep
      * the per-token forward above. */
     oc_cuda_fast_attach(ctx);
+    /* The legacy forward has no attention gate or adjacent-pair RoPE.
+     * Never silently run Glimmer as an ordinary Llama. */
+    if (ctx->glimmer && !ctx->fast_ok) {
+        oc_log(OC_LOG_ERROR, "cuda: Glimmer requires packed projections and fast-path workspace");
+        oc_cuda_free(ctx);
+        return OC_ERR_BACKEND;
+    }
 #undef CUDA_INIT_ALLOC
     return OC_OK;
 }
@@ -1466,6 +1528,12 @@ OcError oc_cuda_forward(OcCudaContext *ctx, uint32_t token, uint32_t pos,
     if (!ctx || !ctx->initialized || pos >= ctx->n_ctx ||
         token >= ctx->vocab_size)
         return OC_ERR_INVALID_ARG;
+    if (ctx->glimmer) {
+        OcError e = oc_cuda_fast_prefill(ctx, &token, 1, pos, false);
+        if (e != OC_OK) return e;
+        return logits_out ? oc_cuda_fast_logits(ctx, logits_out)
+                          : oc_cuda_fast_wait(ctx);
+    }
 
     const uint32_t embd = ctx->n_embd;
     const uint32_t head_dim = ctx->head_dim;
@@ -1765,6 +1833,7 @@ void oc_cuda_free(OcCudaContext *ctx)
     cudaFree(ctx->d_ffn_gate_buf); cudaFree(ctx->d_ffn_up_buf);
     cudaFree(ctx->d_logits); cudaFree(ctx->d_attn_scores);
     cudaFree(ctx->d_kv_k); cudaFree(ctx->d_kv_v);
+    free(ctx->glimmer_kv); cudaFree(ctx->d_glimmer_kv);
     cudaFree(ctx->d_router_logits); cudaFree(ctx->d_expert_sel);
     cudaFree(ctx->d_expert_w); cudaFree(ctx->d_expert_gate);
     cudaFree(ctx->d_expert_up); cudaFree(ctx->d_expert_tmp);

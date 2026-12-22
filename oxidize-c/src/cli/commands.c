@@ -26,6 +26,7 @@
 #include "args.h"
 #include "oxidize/autotune.h"
 #include "oxidize/benchmark.h"
+#include "oxidize/cuda.h"
 #include "oxidize/error.h"
 #include "oxidize/expert_stream.h"
 #include "oxidize/exl3_overlay.h"
@@ -40,6 +41,7 @@
 #include "oxidize/log.h"
 #include "oxidize/merge.h"
 #include "oxidize/inkling_api.h"
+#include "oxidize/chat.h"
 #include "oxidize/openai.h"
 #include "oxidize/perplexity.h"
 #include "oxidize/prune.h"
@@ -497,7 +499,7 @@ void oc_cli_command_help_for(OcCliCommand cmd)
                "OPTIONS:\n"
                "  --prompt TEXT         Prompt text\n"
                "  --prompt-file PATH    Read prompt from file\n"
-               "  --n-predict N         Max tokens to generate (default 128)\n"
+               "  --n-predict N         Max tokens (128; Glimmer --chat: 2048)\n"
                "  --temperature T       Sampling temperature (0 = greedy)\n"
                "  --top-k K             Top-K sampling\n"
                "  --top-p P             Top-P / nucleus sampling\n"
@@ -511,7 +513,10 @@ void oc_cli_command_help_for(OcCliCommand cmd)
                "  --experts-per-tok K   Override MoE top-k (Edge0 uses 4)\n"
                "  --mtp                 K2 MTP speculative decode (forces repeat penalty 1)\n"
                "  --mtp-model PATH      K2 nextn sidecar GGUF\n"
-               "  --draft-tokens N      Draft block size (K2/Qwen4 MTP: default 1, capped at 4; DSpark: up to 16)\n"
+               "  --backend cuda        GPU-resident target and KV cache\n"
+               "  --spec-type dflash2 --draft-model DIR [--draft-tokens 2..16]\n"
+               "  --draft-tokens N      K2/Qwen4 MTP: default 1, capped at 4; DSpark: up to 16\n"
+               "  --reasoning-effort E  Glimmer --chat: low|medium|high|xhigh (default low)\n"
                "  --chat                Wrap the prompt as one user turn\n");
         break;
     case OC_CLI_CMD_CHAT:
@@ -532,7 +537,11 @@ void oc_cli_command_help_for(OcCliCommand cmd)
                "  --bench-prompt-tokens N  Exact synthetic prompt-token count\n"
                "  --bench-decode-tokens N  Exact decode-token count\n"
                "  --bench-no-eos        Do not stop decode at EOS\n"
+               "  --backend cuda        Time resident GPU prefill + greedy decode\n"
+               "  --spec-type dflash2 --draft-model DIR [--draft-tokens 2..16]\n"
                "  --prompt TEXT          Prompt to use for benchmarking\n"
+               "  --chat                 Apply the model's chat template\n"
+               "  --reasoning-effort E   Glimmer --chat: low|medium|high|xhigh\n"
                "  --kv-compress MODE    none|rotor|helix (default none)\n"
                "  --stream-experts      SSD expert offload (no whole-file readahead)\n"
                "  --expert-cache-mb N   Expert working-set budget in MiB (default 3072)\n"
@@ -553,6 +562,9 @@ void oc_cli_command_help_for(OcCliCommand cmd)
                "  --host HOST           Bind host (default 127.0.0.1)\n"
                "  --port PORT           Bind port (default 8080)\n"
                "  --auto                Apply autotune plan to scheduler/KV\n"
+               "  --backend cuda        Keep the model and KV cache on GPU\n"
+               "  --cache-prompt        Reuse the last Glimmer CUDA prompt (single user only)\n"
+               "  --spec-type dflash2 --draft-model DIR [--draft-tokens 2..16]\n"
                "  --prefill-chunk-size N Prefill chunk (overrides plan; not used for Inkling)\n\n"
                "With an Inkling-2 GGUF (from inkling-convert) it serves the Inkling chat API\n"
                "(reasoning_content, tool_calls, prompt caching across turns):\n"
@@ -720,6 +732,70 @@ void oc_cli_command_help_for(OcCliCommand cmd)
     printf("\n");
 }
 
+OcError oc_cli_chat_turn(const OcGgufFile *gguf, const char *prompt,
+                         const char *effort, char **rendered)
+{
+    const OcChatMessage msg = {"user", prompt};
+    const OcTemplateKind kind = oc_tokenizer_detect_template(gguf);
+    if (kind == OC_TEMPLATE_GLIMMER)
+        return oc_tokenizer_apply_glimmer_template(&msg, 1, true,
+            effort ? effort : OC_GLIMMER_CHAT_EFFORT, rendered);
+    if (effort) return OC_ERR_INVALID_ARG;
+    return oc_tokenizer_apply_chat_template(&msg, 1, kind, true, rendered);
+}
+
+OcError oc_cli_cuda_open(OcCudaContext *gpu, const OcLlamaModel *model,
+                         uint32_t chunk, const char *spec_type, const char *draft,
+                         int block)
+{
+    const bool dflash = spec_type && !strcmp(spec_type, "dflash2");
+    if (dflash && (!draft || !*draft || block == 1 || block < 0 || block > 16)) {
+        cli_error("DFlash2 requires --draft-model DIR and a block size of 2..16");
+        return OC_ERR_INVALID_ARG;
+    }
+    OcError e = oc_cuda_init(gpu, model);
+    if (e != OC_OK) return e;
+    if (dflash) {
+        e = oc_cuda_enable_dflash2(gpu, draft, (uint32_t)block);
+        if (e != OC_OK) {
+            cli_error("incompatible or missing DFlash2 assistant: %s (%s)",
+                      draft, oc_error_msg(e));
+            oc_cuda_free(gpu);
+            return e;
+        }
+    }
+    if (chunk && chunk < gpu->fast_batch) gpu->fast_batch = chunk;
+    return OC_OK;
+}
+
+/* Count real outputs after the first token, not proposed tokens or the
+ * prompt's final forward. Both endpoints include GPU synchronization. */
+OcError oc_cli_cuda_time(OcCudaContext *gpu, const OcTokenizer *tok,
+                         const uint32_t *ids, size_t n, uint32_t count,
+                         bool ignore_eos, OcCudaTiming *time)
+{
+    if (!oc_cuda_fast_supported(gpu)) return OC_ERR_BACKEND;
+    if (n > gpu->n_ctx) return OC_ERR_INVALID_ARG;
+    uint32_t token;
+    double start = oc_clock_mono_sec();
+    OcError e = oc_cuda_fast_prefill(gpu, ids, n, 0, true);
+    if (e == OC_OK) e = oc_cuda_fast_take(gpu, 1, &token);
+    if (e != OC_OK) return e;
+    double first = oc_clock_mono_sec();
+    uint32_t steps = 0;
+    while (steps < count && n + steps < gpu->n_ctx &&
+           (ignore_eos || !oc_tokenizer_is_eog(tok, token))) {
+        e = oc_cuda_fast_next(gpu, (uint32_t)n + steps, count - steps, &token);
+        if (e != OC_OK) return e;
+        if (!ignore_eos && oc_tokenizer_is_eog(tok, token)) break;
+        steps++;
+    }
+    time->decode_s = oc_clock_mono_sec() - first;
+    time->prefill_s = first - start;
+    time->tokens = steps;
+    return OC_OK;
+}
+
 /* ─── bench ────────────────────────────────────────────────────────────── */
 
 OcError oc_cli_run_bench(OcCliContext *ctx)
@@ -730,6 +806,15 @@ OcError oc_cli_run_bench(OcCliContext *ctx)
     }
     if (ctx->bench_iterations <= 0) {
         cli_error("--bench-iters must be greater than zero");
+        return OC_ERR_INVALID_ARG;
+    }
+    const bool cuda = ctx->backend && !strcmp(ctx->backend, "cuda");
+    if (!cuda && ctx->spec_type && !strcmp(ctx->spec_type, "dflash2")) {
+        cli_error("DFlash2 generation requires --backend cuda");
+        return OC_ERR_INVALID_ARG;
+    }
+    if (cuda && (ctx->stream_experts || ctx->prerouter_path || ctx->lora_path)) {
+        cli_error("expert offload, prerouter and LoRA need --backend cpu");
         return OC_ERR_INVALID_ARG;
     }
 
@@ -748,14 +833,27 @@ OcError oc_cli_run_bench(OcCliContext *ctx)
         oc_llama_free(&model);
         return e;
     }
-    const char *prompt = ctx->prompt;
+    char *file_prompt = ctx->prompt_file ? read_file_text(ctx->prompt_file) : NULL;
+    if (ctx->prompt_file && !file_prompt) {
+        cli_error("cannot read prompt: %s", ctx->prompt_file);
+        oc_tokenizer_free(&tok);
+        oc_llama_free(&model);
+        return OC_ERR_IO;
+    }
+    const char *prompt = file_prompt ? file_prompt : ctx->prompt;
     if (!prompt) prompt = "The quick brown fox jumps over the lazy dog.";
+    char *chat_prompt = NULL;
+    if (ctx->chat)
+        e = oc_cli_chat_turn(&model.gguf.unified, prompt, ctx->reasoning_effort, &chat_prompt);
 
     uint32_t *ids = NULL;
     size_t n_ids = 0;
     OcSpecialTokenPolicy pol = (tok.has_add_bos_token && tok.add_bos_token)
         ? OC_TOK_ADD_BOS : OC_TOK_DEFAULT;
-    e = oc_tokenizer_encode(&tok, prompt, pol, &ids, &n_ids);
+    if (e == OC_OK)
+        e = oc_tokenizer_encode(&tok, chat_prompt ? chat_prompt : prompt, pol, &ids, &n_ids);
+    free(chat_prompt);
+    free(file_prompt);
     if (e != OC_OK || n_ids == 0) {
         cli_error("prompt encode failed (%s)", oc_error_msg(e));
         oc_tokenizer_free(&tok);
@@ -780,9 +878,26 @@ OcError oc_cli_run_bench(OcCliContext *ctx)
     }
     uint32_t decode_tokens = ctx->bench_decode_tokens > 0
         ? ctx->bench_decode_tokens : ctx->bench_tokens;
+    OcCudaContext gpu = {0};
+    if (cuda) {
+        e = oc_cli_cuda_open(&gpu, &model, ctx->prefill_chunk_size, ctx->spec_type,
+                             ctx->draft_model, ctx->draft_tokens);
+        if (e == OC_OK && !oc_cuda_fast_supported(&gpu)) {
+            oc_cuda_free(&gpu);
+            e = OC_ERR_BACKEND;
+        }
+        if (e != OC_OK) {
+            cli_error("CUDA benchmark init failed (%s)", oc_error_msg(e));
+            free(synthetic_ids);
+            free(ids);
+            oc_tokenizer_free(&tok);
+            oc_llama_free(&model);
+            return e;
+        }
+    }
 
     progress(ctx, "prompt: %zu tokens, %d iterations, %u max tokens",
-             n_ids, ctx->bench_iterations, ctx->bench_tokens);
+             n_ids, ctx->bench_iterations, decode_tokens);
 
     double best_tps = 0.0, sum_tps = 0.0;
     double best_pf = 0.0, sum_pf = 0.0;
@@ -795,64 +910,79 @@ OcError oc_cli_run_bench(OcCliContext *ctx)
                ctx->model_path, n_ids, ctx->bench_iterations);
     } else {
         printf("benchmark: %zu prompt tokens, %d iterations, %u max tokens\n",
-               n_ids, ctx->bench_iterations, ctx->bench_tokens);
+               n_ids, ctx->bench_iterations, decode_tokens);
     }
 
     const uint64_t total_iterations =
         (uint64_t)ctx->bench_warmup + (uint64_t)ctx->bench_iterations;
     for (uint64_t iter = 0; iter < total_iterations; iter++) {
-        OcLlamaSession sess;
-        OcError se = cli_session_init(ctx, &model, &sess);
-        if (se != OC_OK) {
-            cli_error("benchmark session init failed (%s)", oc_error_msg(se));
-            setup_failed = 1;
-            break;
-        }
-        float *logits = sess.logits;
-
-        double pf_start = oc_clock_wall_sec();
-        e = oc_llama_prefill(&sess, bench_ids, n_ids, 0, logits);
-        double pf_elapsed = oc_clock_wall_sec() - pf_start;
-        if (e != OC_OK) {
-            cli_error("benchmark prefill failed (%s)", oc_error_msg(e));
-            oc_llama_session_free(&sess);
-            setup_failed = 1;
-            break;
-        }
-        double pf_tps = (pf_elapsed > 0)
-                      ? (double)n_ids / pf_elapsed : 0.0;
-
-        double start = oc_clock_wall_sec();
+        double pf_elapsed, elapsed;
         size_t emitted = 0;
-        while (emitted < decode_tokens) {
-            uint32_t toks[8];
-            size_t n = 0;
-            size_t want = decode_tokens - emitted;
-            if (want > 8) want = 8;
-            OcDsparkConfig dcfg;
-            oc_dspark_config_init(&dcfg);
-            if (oc_dspark_advance(&sess, logits, &dcfg, toks, want, &n, NULL) != OC_OK)
+        if (cuda) {
+            OcCudaTiming timing;
+            e = oc_cli_cuda_time(&gpu, &tok, bench_ids, n_ids, decode_tokens,
+                                 ctx->bench_no_eos, &timing);
+            if (e != OC_OK) {
+                cli_error("CUDA benchmark failed (%s)", oc_error_msg(e));
+                setup_failed = 1;
                 break;
-            if (n == 0) break;
-            if (!ctx->bench_no_eos) {
-                size_t keep = 0;
-                for (; keep < n; keep++) {
-                    if (oc_tokenizer_is_eog(&tok, toks[keep])) break;
-                }
-                emitted += keep;
-                if (keep < n) break;
-            } else {
-                emitted += n;
             }
+            pf_elapsed = timing.prefill_s;
+            elapsed = timing.decode_s;
+            emitted = timing.tokens;
+        } else {
+            OcLlamaSession sess;
+            e = cli_session_init(ctx, &model, &sess);
+            if (e != OC_OK) {
+                cli_error("benchmark session init failed (%s)", oc_error_msg(e));
+                setup_failed = 1;
+                break;
+            }
+            double pf_start = oc_clock_mono_sec();
+            e = oc_llama_prefill(&sess, bench_ids, n_ids, 0, sess.logits);
+            pf_elapsed = oc_clock_mono_sec() - pf_start;
+            if (e != OC_OK) {
+                cli_error("benchmark prefill failed (%s)", oc_error_msg(e));
+                oc_llama_session_free(&sess);
+                setup_failed = 1;
+                break;
+            }
+            double start = oc_clock_mono_sec();
+            while (emitted < decode_tokens) {
+                uint32_t toks[8];
+                size_t n = 0;
+                size_t want = decode_tokens - emitted;
+                if (want > 8) want = 8;
+                OcDsparkConfig dcfg;
+                oc_dspark_config_init(&dcfg);
+                if (oc_dspark_advance(&sess, sess.logits, &dcfg, toks, want, &n, NULL) != OC_OK ||
+                    n == 0) break;
+                if (!ctx->bench_no_eos) {
+                    size_t keep = 0;
+                    for (; keep < n; keep++) {
+                        if (oc_tokenizer_is_eog(&tok, toks[keep])) break;
+                    }
+                    emitted += keep;
+                    if (keep < n) break;
+                } else {
+                    emitted += n;
+                }
+            }
+            elapsed = oc_clock_mono_sec() - start;
+            oc_llama_session_free(&sess);
         }
-        double elapsed = oc_clock_wall_sec() - start;
+        double pf_tps = (pf_elapsed > 0) ? (double)n_ids / pf_elapsed : 0.0;
         double tps = (elapsed > 0) ? (double)emitted / elapsed : 0.0;
 
         if (iter >= ctx->bench_warmup && ctx->output_format == OC_CLI_OUTPUT_JSON) {
             if (completed > 0) printf(",");
             printf("{\"iter\":%d,\"decode_tokens\":%zu,\"decode_time_s\":%.6f,"
-                   "\"decode_tok_per_s\":%.2f,\"prefill_tok_per_s\":%.2f}",
+                   "\"decode_tok_per_s\":%.2f,\"prefill_tok_per_s\":%.2f",
                    completed + 1, emitted, elapsed, tps, pf_tps);
+            if (gpu.verify_steps)
+                printf(",\"verification_steps\":%u,\"tokens_per_step\":%.3f",
+                       gpu.verify_steps, (double)emitted / gpu.verify_steps);
+            printf("}");
         } else if (iter >= ctx->bench_warmup) {
             printf("  iter %d: %zu tokens in %.3fs = %.2f tok/s (prefill: %.2f tok/s)\n",
                    completed + 1, emitted, elapsed, tps, pf_tps);
@@ -865,9 +995,9 @@ OcError oc_cli_run_bench(OcCliContext *ctx)
             sum_pf += pf_tps;
             completed++;
         }
-        oc_llama_session_free(&sess);
     }
 
+    if (cuda) oc_cuda_free(&gpu);
     free(synthetic_ids);
     free(ids);
     oc_tokenizer_free(&tok);
@@ -1697,7 +1827,23 @@ static OcError cli_serve_inkling(OcCliContext *ctx)
 
 OcError oc_cli_run_serve(OcCliContext *ctx)
 {
-    if (ctx->model_path && oc_inkling_gguf_is_inkling(ctx->model_path)) return cli_serve_inkling(ctx);
+    const bool cuda = ctx->backend && !strcmp(ctx->backend, "cuda");
+    const bool inkling = ctx->model_path && oc_inkling_gguf_is_inkling(ctx->model_path);
+    if (ctx->cache_prompt && (!cuda || inkling)) {
+        cli_error("--cache-prompt requires Glimmer with --backend cuda");
+        return OC_ERR_INVALID_ARG;
+    }
+    if (inkling) return cli_serve_inkling(ctx);
+    if (!cuda && ctx->spec_type && !strcmp(ctx->spec_type, "dflash2")) {
+        cli_error("DFlash2 generation requires --backend cuda");
+        return OC_ERR_INVALID_ARG;
+    }
+    if (cuda && (!ctx->model_path || ctx->stream_experts || ctx->prerouter_path || ctx->lora_path)) {
+        cli_error("CUDA serving requires --model without expert offload, prerouter or LoRA");
+        return OC_ERR_INVALID_ARG;
+    }
+    OcCudaContext gpu = {0};
+    OcCudaPromptCache cache = {0};
 
     OcError e;
     OcOpenaiState st;
@@ -1731,16 +1877,34 @@ OcError oc_cli_run_serve(OcCliContext *ctx)
         st.model_loaded = true;
         const char *slash = strrchr(ctx->model_path, '/');
         st.model_id = strdup(slash ? slash + 1 : ctx->model_path);
-        progress(ctx, "serve: model loaded, starting server on %s:%d",
-                 ctx->host, ctx->port);
-        if (ctx->auto_tune) {
+        if (cuda) {
+            e = oc_cli_cuda_open(&gpu, model, ctx->prefill_chunk_size, ctx->spec_type,
+                                 ctx->draft_model, ctx->draft_tokens);
+            if (e == OC_OK && !oc_cuda_fast_supported(&gpu)) {
+                oc_cuda_free(&gpu);
+                e = OC_ERR_BACKEND;
+            }
+            if (e != OC_OK) {
+                cli_error("CUDA serve init failed (%s)", oc_error_msg(e));
+                goto release_model;
+            }
+            st.cuda = &gpu;
+            if (ctx->cache_prompt) {
+                if (!gpu.glimmer_kv) {
+                    cli_error("--cache-prompt requires the Glimmer SM80+ attention path");
+                    e = OC_ERR_BACKEND;
+                    goto release_model;
+                }
+                st.cuda_prompt = &cache;
+                progress(ctx, "cache-prompt: sharing the last prompt across requests; single-user only");
+            }
+        } else if (ctx->auto_tune) {
             OcCpuInfo cpu;
             OcModelFingerprint fp;
             if (oc_autotune_detect_cpu(&cpu) == OC_OK &&
                 oc_autotune_fingerprint_gguf(&model->gguf, &fp) == OC_OK) {
                 OcTuningPlan plan = oc_autotune_plan(&cpu, &fp);
-                /* Serve has no CUDA init; do not apply Hopper knobs
-                 * to CPU OpenAI sessions. */
+                /* Do not apply GPU knobs to CPU sessions. */
                 oc_autotune_clear_gpu_runtime(&plan);
                 oc_autotune_apply(&plan, &model->gguf);
                 oc_autotune_apply_thread_numa(&plan, &cpu, &model->gguf,
@@ -1780,14 +1944,7 @@ OcError oc_cli_run_serve(OcCliContext *ctx)
     e = oc_middleware_init(&mw, mw_enabled, ctx->api_key, &rl, ctx->cors_origin);
     if (e != OC_OK) {
         cli_error("middleware init failed (%s)", oc_error_msg(e));
-        if (st.model_loaded) {
-            free(st.model_id);
-            oc_tokenizer_free(st.tokenizer);
-            oc_llama_free(st.model);
-            free(st.tokenizer);
-            free(st.model);
-        }
-        return e;
+        goto release_model;
     }
     st.mw = &mw;
 
@@ -1799,14 +1956,7 @@ OcError oc_cli_run_serve(OcCliContext *ctx)
     if (e != OC_OK) {
         cli_error("server start failed (%s)", oc_error_msg(e));
         oc_middleware_free(&mw);
-        if (st.model_loaded) {
-            free(st.model_id);
-            oc_tokenizer_free(st.tokenizer);
-            oc_llama_free(st.model);
-            free(st.tokenizer);
-            free(st.model);
-        }
-        return e;
+        goto release_model;
     }
 
     if (ctx->output_format == OC_CLI_OUTPUT_JSON) {
@@ -1833,6 +1983,9 @@ OcError oc_cli_run_serve(OcCliContext *ctx)
     oc_http_server_join(&srv);
 
     oc_middleware_free(&mw);
+release_model:
+    free(cache.ids);
+    if (st.cuda) oc_cuda_free(st.cuda);
     if (st.model_loaded) {
         free(st.model_id);
         oc_tokenizer_free(st.tokenizer);
@@ -1840,7 +1993,7 @@ OcError oc_cli_run_serve(OcCliContext *ctx)
         free(st.tokenizer);
         free(st.model);
     }
-    return OC_OK;
+    return e;
 }
 
 /* ─── serve-realtime ───────────────────────────────────────────────────── */

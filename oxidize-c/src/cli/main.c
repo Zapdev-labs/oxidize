@@ -22,17 +22,16 @@
 #include "oxidize/parallel.h"
 #include "oxidize/version.h"
 #include "oxidize/cli_commands.h"
+#include "oxidize/chat.h"
 #include "oxidize/cuda.h"
 #include "oxidize/dspark.h"
 #include "oxidize/error.h"
 #include "oxidize/expert_stream.h"
 #include "oxidize/exl3_overlay.h"
 #include "oxidize/gguf.h"
-#include "oxidize/http.h"
 #include "oxidize/llama.h"
 #include "oxidize/log.h"
 #include "oxidize/oc.h"
-#include "oxidize/openai.h"
 #include "oxidize/perplexity.h"
 #include "oxidize/quantize_tool.h"
 #include "oxidize/qwen4_vk.h"
@@ -112,7 +111,7 @@ static void print_help(void)
 "  --exl3 PATH            EXL3 SafeTensors file/directory over matching GGUF (CPU)\n"
 "  --prompt TEXT          Prompt text (also accepted as positional arg)\n"
 "  --prompt-file PATH     Read prompt from a file\n"
-"  --n-predict N          Max tokens to generate (default 128)\n"
+"  --n-predict N          Max tokens (128; Glimmer --chat: 2048)\n"
 "  --ctx N                Cap KV context below the model's advertised length\n"
 "  --kv, --kv-type T      f32 | q8 | rq | rq:K,V  KV cache type (default:\n"
 "                         q8 when ctx>=8192, rq when ctx>=131072)\n"
@@ -138,13 +137,16 @@ static void print_help(void)
 "  --top-p P              Top-P / nucleus (default 0.95)\n"
 "  --repeat-penalty P     Repeat penalty (default 1.1; --mtp forces 1)\n"
 "  --seed N               RNG seed (0 = deterministic default)\n"
-"  --spec-type TYPE       none | mtp | dspark (default: dspark if GGUF has MTP)\n"
-"  --draft-tokens N       MTP/DSpark draft block size (default 4; K2 MTP 1)\n"
+"  --spec-type TYPE       none | mtp | dspark | dflash2\n"
+"  --draft-model DIR      Glimmer DFlash2 assistant (CUDA greedy or top-k/p,\n"
+"                         no penalty; --top-k 0 for full nucleus sampling)\n"
+"  --draft-tokens N       Block size (DFlash2: 2..16 incl. anchor, default 16)\n"
 "  --mtp                  K2-Horizon: MTP speculative decoding (greedy, opt-in;\n"
 "                         forces --repeat-penalty 1, needs --temperature 0)\n"
 "  --mtp-model PATH       K2-Horizon: load an mtp-*.gguf nextn head sidecar\n"
 "  --backend cpu|cuda     Compute backend (default cpu)\n"
 "  --cuda-selftest        Run CUDA kernel self-test (no GGUF) and exit\n"
+"  --bench --bench-iters N  Time prompt and greedy generation separately\n"
 "  --stream-experts       SSD expert offload (no whole-file readahead/mlock)\n"
 "  --gpu                  Offload to the GPU where the architecture supports it\n"
 "                         (qwen4exp: output head on Vulkan)\n"
@@ -155,6 +157,7 @@ static void print_help(void)
 "  --lora PATH            Edge0 Recover-LoRA safetensors (unmerged, scale α/r=2)\n"
 "  --experts-per-tok K    Override MoE top-k (Edge0 adapters were trained at 4)\n"
 "  --chat                 Wrap the prompt as a user turn (GGUF chat template)\n"
+"  --reasoning-effort E   Glimmer --chat: low|medium|high|xhigh (default low)\n"
 "  -v, --verbose          Verbose logging\n"
 "  -h, --help             Show this help\n"
 "  --version              Print version and exit\n",
@@ -170,11 +173,64 @@ static uint32_t clamp_experts_per_tok(const OcLlamaModel *model, uint32_t k)
     return k > max ? max : k;
 }
 
+static bool wants_dflash2(const OcCliArgs *args)
+{
+    return args->spec_type && !strcmp(args->spec_type, "dflash2");
+}
+
+static void log_verification(const OcCudaContext *gpu, size_t tokens)
+{
+    if (gpu->verify_steps)
+        oc_log(OC_LOG_INFO, "cuda: DFlash2 %u verification steps, %.2f tokens/step",
+               gpu->verify_steps, (double)tokens / gpu->verify_steps);
+}
+
+/* Prefill also produces the first token. Each iteration starts at position
+ * zero (no prefix reuse), and the two intervals include device completion. */
+static OcError cuda_bench(OcCudaContext *gpu, const OcTokenizer *tok,
+                          const OcCliArgs *args, const uint32_t *ids, size_t n)
+{
+    if (!oc_cuda_fast_supported(gpu)) return OC_ERR_BACKEND;
+    if (n > gpu->n_ctx) return OC_ERR_INVALID_ARG;
+    printf("benchmark: CUDA, %zu prompt tokens, %d iterations, %u max tokens\n",
+           n, args->bench_iterations, args->n_predict);
+    double best = 0.0, sum = 0.0;
+    for (int iter = 0; iter < args->bench_iterations; iter++) {
+        OcCudaTiming timing;
+        const uint32_t count = args->n_predict ? args->n_predict - 1 : 0;
+        OcError e = oc_cli_cuda_time(gpu, tok, ids, n, count, false, &timing);
+        if (e != OC_OK) return e;
+        log_verification(gpu, timing.tokens);
+        double speed = timing.decode_s > 0 ? timing.tokens / timing.decode_s : 0;
+        printf("  iter %d: %zu decode tokens in %.4fs = %.2f tok/s (prefill: %.2f tok/s)\n",
+               iter + 1, timing.tokens, timing.decode_s, speed, n / timing.prefill_s);
+        fflush(stdout);
+        sum += speed;
+        if (speed > best) best = speed;
+    }
+    printf("benchmark: best=%.2f tok/s, avg=%.2f tok/s\n",
+           best, sum / args->bench_iterations);
+    return OC_OK;
+}
+
 static OcError run_generation(const OcCliArgs *args)
 {
     if (args->model_path == NULL) {
         fprintf(stderr, "error: --model is required for generation\n");
         fprintf(stderr, "  (run `oxidize-c --help` for usage)\n");
+        return OC_ERR_INVALID_ARG;
+    }
+    const bool dflash = wants_dflash2(args);
+    if (dflash && (!args->draft_model || !args->backend || strcmp(args->backend, "cuda") ||
+                   args->draft_tokens == 1)) {
+        fprintf(stderr, "error: DFlash2 requires --backend cuda --draft-model DIR "
+                        "and a block size of 2..16\n");
+        return OC_ERR_INVALID_ARG;
+    }
+    if (dflash && !args->bench && args->temperature > 0 &&
+        (args->min_p > 0 || args->mirostat_tau > 0 || !(args->top_p > 0 && args->top_p <= 1))) {
+        fprintf(stderr, "error: DFlash2 sampling supports top-k and 0 < top-p <= 1, "
+                        "not min-p or Mirostat\n");
         return OC_ERR_INVALID_ARG;
     }
     const char *prompt = args->prompt;
@@ -195,7 +251,8 @@ static OcError run_generation(const OcCliArgs *args)
         fclose(f);
         prompt = file_prompt;
     }
-    if (prompt == NULL) prompt = "";
+    if (prompt == NULL) prompt = args->bench
+        ? "The quick brown fox jumps over the lazy dog." : "";
 
     oc_log(OC_LOG_INFO, "loading model: %s", args->model_path);
     OcLlamaModel model;
@@ -226,24 +283,7 @@ static OcError run_generation(const OcCliArgs *args)
         }
     }
 
-    /* Clamp the context before anything sizes a KV cache off it. Models now
-     * advertise context lengths far beyond what their cache can occupy:
-     * Gemma 4 reports 262144, which at its 4096-element KV row needs 515 GB
-     * of f32 cache. Never raise it above the model's own value — the RoPE
-     * tables and the cache indexing both assume positions stay in range. */
-    /* Without --ctx, fall back to OC_CLI_DEFAULT_MAX_CTX rather than the
-     * advertised value. Defaulting to the model's own number means an 8B
-     * Llama-3.1 tries to allocate 34 GB of KV cache before emitting a token,
-     * which is the difference between "slow" and "unusable". */
-    {
-        uint32_t want = args->n_ctx > 0 ? args->n_ctx : OC_CLI_DEFAULT_MAX_CTX;
-        if (want < model.cfg.n_ctx) {
-            oc_log(OC_LOG_INFO, "ctx: capping context %u -> %u%s",
-                   model.cfg.n_ctx, want,
-                   args->n_ctx > 0 ? "" : " (default; --ctx N to change)");
-            model.cfg.n_ctx = want;
-        }
-    }
+    cap_model_ctx(&model, args->n_ctx);
     if (args->experts_per_tok > 0 && model.cfg.num_experts > 0) {
         uint32_t k = clamp_experts_per_tok(&model, args->experts_per_tok);
         oc_log(OC_LOG_INFO, "moe: experts-per-tok %u -> %u",
@@ -285,7 +325,14 @@ static OcError run_generation(const OcCliArgs *args)
             free(file_prompt);
             return OC_ERR_BACKEND;
         }
-        e = oc_cuda_init(&cuda_ctx, &model);
+        e = oc_cli_cuda_open(&cuda_ctx, &model, args->prefill_chunk_size,
+                             args->spec_type, args->draft_model, args->draft_tokens);
+        if (e != OC_OK && (model.arch == OC_ARCH_MUSE_GLIMMER || args->bench || dflash)) {
+            fprintf(stderr, "error: CUDA init failed (%s)\n", oc_error_msg(e));
+            oc_llama_free(&model);
+            free(file_prompt);
+            return e;
+        }
         if (e != OC_OK) {
             fprintf(stderr, "error: CUDA init failed (%s), falling back to CPU\n",
                     oc_error_msg(e));
@@ -347,20 +394,33 @@ static OcError run_generation(const OcCliArgs *args)
     e = oc_tokenizer_load_from_gguf(&model.gguf.unified, &tok);
     if (e != OC_OK) {
         fprintf(stderr, "error: tokenizer load failed (%s)\n", oc_error_msg(e));
+        if (use_cuda) oc_cuda_free(&cuda_ctx);
         oc_llama_free(&model);
         free(file_prompt);
         return e;
     }
 
-    OcLlamaSession sess;
-    OcKvCacheType kv = oc_llama_select_kv_type(model.cfg.n_ctx, args->kv_type);
-    if (!oc_cli_kv_compress_enabled(args->kv_compress) &&
-        args->auto_tune && args->kv_type == NULL && have_plan &&
-        plan.kv_turboquant)
-        kv = plan.kv_cache;
-    e = oc_llama_session_init_with_compress(&model, &sess, kv, args->kv_compress);
+    OcLlamaSession sess = {0};
+    if (use_cuda) {
+        /* Allocate only the host sampling buffer. GPU layers never read a
+         * CPU session's KV cache, even at long context. */
+        if (!args->bench && !dflash &&
+            (args->temperature > 0.0f || args->repeat_penalty != 1.0f ||
+                             !oc_cuda_fast_supported(&cuda_ctx))) {
+            sess.logits = malloc(model.cfg.vocab_size * sizeof(float));
+            if (!sess.logits) e = OC_ERR_OOM;
+        }
+    } else {
+        OcKvCacheType kv = oc_llama_select_kv_type(model.cfg.n_ctx, args->kv_type);
+        if (!oc_cli_kv_compress_enabled(args->kv_compress) &&
+            args->auto_tune && args->kv_type == NULL && have_plan &&
+            plan.kv_turboquant)
+            kv = plan.kv_cache;
+        e = oc_llama_session_init_with_compress(&model, &sess, kv, args->kv_compress);
+    }
     if (e != OC_OK) {
         fprintf(stderr, "error: session init failed (%s)\n", oc_error_msg(e));
+        if (use_cuda) oc_cuda_free(&cuda_ctx);
         oc_tokenizer_free(&tok);
         oc_llama_free(&model);
         free(file_prompt);
@@ -398,9 +458,9 @@ static OcError run_generation(const OcCliArgs *args)
     }
     /* Only override the user's penalty once MTP is actually on; when it
      * stays off, plain sampling keeps --repeat-penalty as given. */
-    if (k2_mtp && repeat_penalty != 1.0f) {
-        oc_log(OC_LOG_WARN, "mtp: forcing --repeat-penalty 1 (was %.3f)",
-               repeat_penalty);
+    if ((k2_mtp || dflash) && repeat_penalty != 1.0f) {
+        oc_log(OC_LOG_WARN, "%s: forcing --repeat-penalty 1 (was %.3f)",
+               dflash ? "dflash2" : "mtp", repeat_penalty);
         repeat_penalty = 1.0f;
     }
 
@@ -436,16 +496,15 @@ static OcError run_generation(const OcCliArgs *args)
         ? OC_TOK_ADD_BOS : OC_TOK_DEFAULT;
     char *chat_prompt = NULL;
     if (args->chat) {
-        OcChatMessage msg = { "user", prompt };
-        e = oc_tokenizer_apply_chat_template(
-            &msg, 1, oc_tokenizer_detect_template(&model.gguf.unified), true,
-            &chat_prompt);
+        e = oc_cli_chat_turn(&model.gguf.unified, prompt,
+                             args->reasoning_effort, &chat_prompt);
         if (e == OC_OK) prompt = chat_prompt;
     }
     if (e == OC_OK) e = oc_tokenizer_encode(&tok, prompt, policy, &ids, &n_ids);
     free(chat_prompt);
     if (e != OC_OK || n_ids == 0) {
         fprintf(stderr, "error: prompt encode failed (%s)\n", oc_error_msg(e));
+        if (use_cuda) oc_cuda_free(&cuda_ctx);
         oc_llama_session_free(&sess);
         oc_tokenizer_free(&tok);
         oc_llama_free(&model);
@@ -453,8 +512,22 @@ static OcError run_generation(const OcCliArgs *args)
         return e != OC_OK ? e : OC_ERR_TOKENIZER;
     }
 
-    oc_log(OC_LOG_INFO, "prompt: %zu tokens, generating up to %d",
-           n_ids, args->n_predict);
+    if (args->bench) {
+        e = cuda_bench(&cuda_ctx, &tok, args, ids, n_ids);
+        if (e != OC_OK)
+            fprintf(stderr, "error: CUDA benchmark failed (%s)\n", oc_error_msg(e));
+        free(ids);
+        oc_cuda_free(&cuda_ctx);
+        oc_tokenizer_free(&tok);
+        oc_llama_free(&model);
+        free(file_prompt);
+        return e;
+    }
+
+    const bool glimmer_chat = args->chat && model.arch == OC_ARCH_MUSE_GLIMMER;
+    const uint32_t limit = glimmer_chat && !args->n_predict_set
+                         ? OC_GLIMMER_CHAT_TOKENS : args->n_predict;
+    oc_log(OC_LOG_INFO, "prompt: %zu tokens, generating up to %u", n_ids, limit);
 
     /* Build sampler config. */
     OcSamplerConfig scfg = OC_SAMPLER_DEFAULT;
@@ -486,17 +559,15 @@ static OcError run_generation(const OcCliArgs *args)
     uint32_t recent[RECENT_CAP];
     size_t recent_len = 0;
 
-    /* CUDA fast path: whole-token device-resident decode + batched prefill.
-     * Greedy-without-penalty additionally keeps the sampling on the GPU —
-     * a repeat-penalized greedy still computes on the fast path but samples
-     * on the host so the penalty sees the logits. */
+    /* DFlash2 samples the target directly. Other samplers that need
+     * history or penalties still consume host logits. */
     const bool fast_cuda = use_cuda && oc_cuda_fast_supported(&cuda_ctx);
-    const bool fast_greedy = fast_cuda &&
-        scfg.type == OC_SAMPLER_GREEDY && repeat_penalty == 1.0f;
+    const bool device_tokens = fast_cuda &&
+        (dflash || (scfg.type == OC_SAMPLER_GREEDY && repeat_penalty == 1.0f));
     if (fast_cuda) {
         oc_log(OC_LOG_INFO, "cuda: fast path%s",
-               fast_greedy ? " (device-resident greedy decode)"
-                           : " (batched prefill, host sampling)");
+               device_tokens ? " (device-resident token selection)"
+                             : " (batched prefill, host sampling)");
     }
 
     /* Prefill. Every prompt token is known up front, so on CPU they go
@@ -504,25 +575,24 @@ static OcError run_generation(const OcCliArgs *args)
      * weight matrix together instead of sweeping the whole model once per
      * token. The last token's logits seed the generation loop.
      *
-     * The CUDA path keeps the per-token loop: its forward already uploads the
-     * weights once and the batched CPU scratch would not help it. Hopper
-     * chunked_prefill_tokens is a CPU/OpenAI scheduler knob; there is no
-     * CUDA batched prefill runtime. */
+     * Packed CUDA models use the device tile path; the legacy backend still
+     * submits one token at a time. */
     float *logits = sess.logits;
     uint32_t next_tok = ids[n_ids - 1];
-    const double prefill_start = oc_clock_wall_sec();
+    const double prefill_start = oc_clock_mono_sec();
     if (use_cuda) {
         if (fast_cuda) {
-            /* One async submission for the whole prompt: batched weight
-             * sweeps, no per-token sync. emit_first leaves the first
-             * generated token in the device ring for greedy decode. */
-            e = oc_cuda_fast_prefill(&cuda_ctx, ids, n_ids,
-                                     (uint32_t)sess.pos, fast_greedy);
+            if (dflash)
+                e = oc_cuda_dflash2_sampling(&cuda_ctx, scfg.temperature,
+                                              scfg.top_k, scfg.top_p, scfg.seed);
+            if (e == OC_OK)
+                e = oc_cuda_fast_prefill(&cuda_ctx, ids, n_ids,
+                                         (uint32_t)sess.pos, device_tokens);
             if (e == OC_OK) {
                 sess.pos += (int64_t)n_ids;
                 e = oc_cuda_fast_wait(&cuda_ctx);
             }
-            if (e == OC_OK && !fast_greedy)
+            if (e == OC_OK && !device_tokens)
                 e = oc_cuda_fast_logits(&cuda_ctx, logits);
         } else {
         uint32_t advertised = args->prefill_chunk_size;
@@ -558,7 +628,7 @@ static OcError run_generation(const OcCliArgs *args)
         }
     }
     if (e == OC_OK) {
-        const double pf = oc_clock_wall_sec() - prefill_start;
+        const double pf = oc_clock_mono_sec() - prefill_start;
         if (pf > 0.0) {
             oc_log(OC_LOG_INFO, "prefill: %zu tokens in %.3fs = %.2f tok/s",
                    n_ids, pf, (double)n_ids / pf);
@@ -579,22 +649,18 @@ static OcError run_generation(const OcCliArgs *args)
         bool eos_reached = false;
         OcMtpStats mtp_stats;
         memset(&mtp_stats, 0, sizeof mtp_stats);
-        /* Fast greedy decode pulls finished tokens out of the device ring in
-         * 64-token harvests; the GPU stays several chunks ahead because each
-         * oc_cuda_fast_decode call enqueues its whole sequence async. */
-        uint32_t fast_ring[64];
-        size_t fast_have = 0, fast_idx = 0;
-        if (fast_greedy) {
-            e = oc_cuda_fast_take(&cuda_ctx, 1, fast_ring);
-            if (e == OC_OK) fast_have = 1;
-        }
-        double decode_start = oc_clock_wall_sec();
-        while (emitted < (size_t)args->n_predict && !eos_reached && e == OC_OK) {
+        /* Harvest each graph immediately: waiting for a large block here
+         * delays streaming and performs extra forwards beyond EOG. */
+        OcGlimmerReply reply = {0};
+        uint32_t device_token = 0;
+        if (device_tokens) e = oc_cuda_fast_take(&cuda_ctx, 1, &device_token);
+        double decode_start = oc_clock_mono_sec();
+        while (emitted < limit && !eos_reached && e == OC_OK) {
             uint32_t sampled;
             if (k2_mtp) {
                 uint32_t toks[8];
                 size_t n = 0;
-                size_t want = (size_t)args->n_predict - emitted;
+                size_t want = limit - emitted;
                 if (want > 8) want = 8;
                 uint32_t k = args->draft_tokens > 0 ? (uint32_t)args->draft_tokens : 1u;
                 e = oc_llama_mtp_step(&sess, k, logits, toks, want, &n, &mtp_stats);
@@ -616,7 +682,7 @@ static OcError run_generation(const OcCliArgs *args)
                         free(piece);
                     }
                     emitted++;
-                    if (emitted >= (size_t)args->n_predict) break;
+                    if (emitted >= limit) break;
                 }
                 continue;
             }
@@ -626,7 +692,7 @@ static OcError run_generation(const OcCliArgs *args)
                 !(args->spec_type && strcmp(args->spec_type, "none") == 0)) {
                 uint32_t toks[8];
                 size_t n = 0;
-                size_t want = (size_t)args->n_predict - emitted;
+                size_t want = limit - emitted;
                 if (want > 8) want = 8;
                 OcDsparkConfig dcfg;
                 oc_dspark_config_init(&dcfg);
@@ -651,49 +717,33 @@ static OcError run_generation(const OcCliArgs *args)
                     emitted++;
                     if (recent_len < RECENT_CAP) recent[recent_len++] = sampled;
                     else recent[emitted % RECENT_CAP] = sampled;
-                    if (emitted >= (size_t)args->n_predict) break;
+                    if (emitted >= limit) break;
                 }
                 continue;
             }
-            if (fast_greedy) {
-                /* Harvested tokens arrive from the device ring; submit the
-                 * next chunk as soon as the buffer drains so the GPU never
-                 * waits on the host. */
-                if (fast_idx >= fast_have) {
-                    /* Cap the submission by remaining KV room: the device
-                     * state has no n_ctx bound, so the host (which mirrors
-                     * pos 1:1) must stop the chain before overflow. */
-                    int64_t room = (int64_t)cuda_ctx.n_ctx - sess.pos;
-                    if (room <= 0) {
-                        oc_log(OC_LOG_WARN,
-                               "context window full at position %lld",
-                               (long long)sess.pos);
-                        break;
-                    }
-                    uint32_t want = (uint32_t)args->n_predict -
-                                    (uint32_t)emitted;
-                    if (want > 64u) want = 64u;
-                    if ((int64_t)want > room) want = (uint32_t)room;
-                    e = oc_cuda_fast_decode(&cuda_ctx, want);
+            if (device_tokens) {
+                if (emitted) {
+                    if (sess.pos >= (int64_t)cuda_ctx.n_ctx) break;
+                    e = oc_cuda_fast_next(&cuda_ctx, (uint32_t)sess.pos,
+                                          limit - (uint32_t)emitted,
+                                          &device_token);
                     if (e != OC_OK) break;
-                    e = oc_cuda_fast_take(&cuda_ctx, want, fast_ring);
-                    if (e != OC_OK) break;
-                    fast_have = want;
-                    fast_idx = 0;
+                    sess.pos++;
                 }
-                sampled = fast_ring[fast_idx++];
+                sampled = device_token;
             } else {
-            sampled = oc_sample(logits, model.cfg.vocab_size, &scfg,
-                                        recent, recent_len);
-            scfg.seed++;
+                sampled = oc_sample(logits, model.cfg.vocab_size, &scfg,
+                                    recent, recent_len);
+                scfg.seed++;
             }
             if (oc_tokenizer_is_eog(&tok, sampled)) { eos_reached = true; break; }
 
-            /* Decode + print the sampled token. */
             char *piece = NULL;
             if (oc_tokenizer_decode(&tok, &sampled, 1, &piece) == OC_OK && piece) {
-                fputs(piece, stdout);
-                fflush(stdout);
+                if (!glimmer_chat || oc_glimmer_reply_visible(&reply, piece)) {
+                    fputs(piece, stdout);
+                    fflush(stdout);
+                }
                 free(piece);
             }
             emitted++;
@@ -702,12 +752,9 @@ static OcError run_generation(const OcCliArgs *args)
             if (recent_len < RECENT_CAP) recent[recent_len++] = sampled;
             else recent[emitted % RECENT_CAP] = sampled;
 
-            /* Forward the sampled token to get next logits. */
-            if (fast_greedy) {
-                /* Ring slot 0 is the prefill argmax, which no decode step has
-                 * consumed yet. Later tokens each mirror one device step. */
-                if (emitted > 1) sess.pos++;
-            } else if (fast_cuda) {
+            if (use_cuda && emitted == 1) decode_start = oc_clock_mono_sec();
+            if (device_tokens || (use_cuda && emitted == limit)) continue;
+            if (fast_cuda) {
                 if (sess.pos >= (int64_t)cuda_ctx.n_ctx) {
                     oc_log(OC_LOG_WARN,
                            "context window full at position %lld",
@@ -757,12 +804,14 @@ static OcError run_generation(const OcCliArgs *args)
                        (1024.0 * 1024.0),
                    oc_expert_stream_fault_ms(model.expert_stream));
         }
-        if (decode_start > 0 && emitted > 0) {
-            double elapsed = oc_clock_wall_sec() - decode_start;
+        const size_t timed = use_cuda && emitted ? emitted - 1 : emitted;
+        if (dflash) log_verification(&cuda_ctx, timed);
+        if (decode_start > 0 && timed > 0) {
+            double elapsed = oc_clock_mono_sec() - decode_start;
             if (elapsed > 0) {
-                double tps = (double)emitted / elapsed;
+                double tps = (double)timed / elapsed;
                 fprintf(stderr, "\n%.2f tok/s (%zu tokens in %.3fs)\n",
-                        tps, emitted, elapsed);
+                        tps, timed, elapsed);
                 oc_log(OC_LOG_INFO, "speed: %.2f tok/s", tps);
             }
         }
@@ -848,6 +897,7 @@ int main(int argc, char **argv)
             args.prompt = ctx.prompt;
             args.prompt_file = ctx.prompt_file;
             args.n_predict = ctx.n_predict;
+            args.n_predict_set = ctx.n_predict_set;
             args.n_ctx = ctx.n_ctx;
             args.kv_type = ctx.kv_type;
             args.kv_compress = ctx.kv_compress;
@@ -876,7 +926,10 @@ int main(int argc, char **argv)
             args.mtp = ctx.mtp;
             args.mtp_model = ctx.mtp_model;
             args.draft_tokens = ctx.draft_tokens;
+            args.draft_model = ctx.draft_model;
+            args.spec_type = ctx.spec_type;
             args.chat = ctx.chat;
+            args.reasoning_effort = ctx.reasoning_effort;
             args.gpu = ctx.gpu;
             if (args.verbose) oc_log_set_level(OC_LOG_DEBUG);
             init_compute_threads(args.threads);
@@ -949,122 +1002,25 @@ int main(int argc, char **argv)
     }
 
     if (args.serve_api) {
-        /* Start the OpenAI-compatible HTTP server. If --model is given,
-         * load it; otherwise serve placeholder responses. */
-        OcOpenaiState st;
-        memset(&st, 0, sizeof(st));
-        st.model_loaded = false;
-        if (args.model_path) {
-            OcLlamaModel *model = calloc(1, sizeof(OcLlamaModel));
-            OcTokenizer *tok = calloc(1, sizeof(OcTokenizer));
-            if (model && tok &&
-                oc_llama_load(args.model_path, model) == OC_OK &&
-                (cap_model_ctx(model, args.n_ctx), true) &&
-                oc_tokenizer_load_from_gguf(&model->gguf.unified, tok) == OC_OK) {
-                st.model = model;
-                st.tokenizer = tok;
-                st.model_loaded = true;
-                /* Derive a model id from the filename. */
-                const char *slash = strrchr(args.model_path, '/');
-                st.model_id = strdup(slash ? slash + 1 : args.model_path);
-                oc_log(OC_LOG_INFO, "serve: model loaded, starting server on %s:%d",
-                       args.host, args.port);
-                if (args.auto_tune) {
-                    OcCpuInfo cpu;
-                    OcModelFingerprint fp;
-                    if (oc_autotune_detect_cpu(&cpu) == OC_OK &&
-                        oc_autotune_fingerprint_gguf(&model->gguf, &fp) == OC_OK) {
-                        OcTuningPlan plan = oc_autotune_plan(&cpu, &fp);
-                        /* Serve has no CUDA init; do not apply Hopper knobs
-                         * to CPU OpenAI sessions. */
-                        oc_autotune_clear_gpu_runtime(&plan);
-                        oc_autotune_apply(&plan, &model->gguf);
-                        oc_autotune_apply_thread_numa(&plan, &cpu, &model->gguf,
-                                                     args.threads, args.numa,
-                                                     true, false);
-                        oc_openai_apply_tuning_plan(&st, &plan,
-                                                   args.prefill_chunk_size,
-                                                   args.kv_type);
-                    } else if (args.prefill_chunk_size > 0 ||
-                               args.kv_type != NULL) {
-                        oc_openai_apply_tuning_plan(&st, NULL,
-                                                   args.prefill_chunk_size,
-                                                   args.kv_type);
-                    }
-                } else if (args.prefill_chunk_size > 0 || args.kv_type != NULL) {
-                    oc_openai_apply_tuning_plan(&st, NULL,
-                                                 args.prefill_chunk_size,
-                                                 args.kv_type);
-                }
-            } else {
-                fprintf(stderr, "error: failed to load model for serve mode\n");
-                free(model); free(tok);
-                return 1;
-            }
-        } else {
-            oc_log(OC_LOG_INFO, "serve: no model — starting placeholder server on %s:%d",
-                   args.host, args.port);
-        }
-        /* Middleware stack. Metrics + audit are always on so /metrics has
-         * something to serve; auth and rate limiting engage only when their
-         * flag is given, leaving the default local invocation unchanged. */
-        OcMiddleware mw;
-        uint32_t mw_enabled = OC_MW_METRICS | OC_MW_AUDIT;
-        if (args.api_key != NULL)       mw_enabled |= OC_MW_AUTH;
-        if (args.rate_limit_rpm > 0)    mw_enabled |= OC_MW_RATE_LIMIT;
-        if (args.cors_origin != NULL)   mw_enabled |= OC_MW_CORS;
-        OcRateLimitConfig rl = {
-            .requests_per_minute = (uint32_t)(args.rate_limit_rpm > 0
-                                              ? args.rate_limit_rpm : 0),
-            /* One second's worth of burst (min 1), so a browser opening
-             * several connections at once is not throttled. */
-            .burst_size = (uint32_t)(args.rate_limit_rpm > 0
-                                     ? args.rate_limit_rpm / 60 + 1 : 1),
-            .per_ip = true,
-        };
-        OcError me = oc_middleware_init(&mw, mw_enabled, args.api_key, &rl,
-                                        args.cors_origin);
-        if (me != OC_OK) {
-            fprintf(stderr, "error: middleware init failed (%s)\n",
-                    oc_error_msg(me));
-            return 1;
-        }
-        st.mw = &mw;
-
-        OcHttpServer srv;
-        memset(&srv, 0, sizeof(srv));
-        oc_openai_attach_http(&srv, &st);
-        OcError e = oc_http_server_start_configured(
-            args.host, (uint16_t)args.port, 4, oc_openai_handler, &st, &srv);
-        if (e != OC_OK) {
-            fprintf(stderr, "error: server start failed (%s)\n", oc_error_msg(e));
-            oc_middleware_free(&mw);
-            return 1;
-        }
-        printf("oxidize-c server listening on http://%s:%u\n"
-               "  GET  /healthz  /livez  /readyz\n"
-               "  GET  /metrics  /openapi.json\n"
-               "  GET  /v1/models\n"
-               "  POST /v1/completions\n"
-               "  POST /v1/chat/completions\n"
-               "  POST /v1/embeddings\n"
-               "  POST /v1/responses\n"
-               "%s%s"
-               "(Ctrl+C to stop)\n", args.host, srv.port,
-               args.api_key ? "  auth: enabled (Bearer token required)\n" : "",
-               args.rate_limit_rpm > 0 ? "  rate limit: enabled (per-IP)\n" : "");
-        fflush(stdout);
-        oc_http_server_join(&srv);
-        oc_middleware_free(&mw);
-        /* Cleanup (only reached after stop). */
-        if (st.model_loaded) {
-            free(st.model_id);
-            oc_tokenizer_free(st.tokenizer);
-            oc_llama_free(st.model);
-            free(st.tokenizer);
-            free(st.model);
-        }
-        return 0;
+        oc_cli_context_defaults(&ctx);
+        ctx.command = OC_CLI_CMD_SERVE;
+        ctx.model_path = args.model_path;
+        ctx.backend = args.backend;
+        ctx.n_ctx = args.n_ctx;
+        ctx.kv_type = args.kv_type;
+        ctx.prefill_chunk_size = args.prefill_chunk_size;
+        ctx.threads = args.threads;
+        ctx.numa = args.numa;
+        ctx.auto_tune = args.auto_tune;
+        ctx.host = args.host;
+        ctx.port = args.port;
+        ctx.api_key = args.api_key;
+        ctx.rate_limit_rpm = args.rate_limit_rpm;
+        ctx.cors_origin = args.cors_origin;
+        ctx.spec_type = args.spec_type;
+        ctx.draft_model = args.draft_model;
+        ctx.draft_tokens = args.draft_tokens;
+        return oc_cli_run_serve(&ctx) == OC_OK ? 0 : 1;
     }
 
     if (args.inspect && args.model_path) {
@@ -1205,6 +1161,8 @@ int main(int argc, char **argv)
             fprintf(stderr, "error: --bench-iters must be greater than zero\n");
             return 1;
         }
+        if (args.backend && !strcmp(args.backend, "cuda"))
+            return run_generation(&args) == OC_OK ? 0 : 1;
         /* Benchmark mode: run N iterations and report tok/s. */
         OcLlamaModel model;
         OcError e = oc_llama_load(args.model_path, &model);
