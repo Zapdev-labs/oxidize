@@ -24,6 +24,7 @@
 #include "oxidize/scheduler.h"
 #include "oxidize/version.h"
 #include "oxidize/tokenizer.h"
+#include "oxidize/util/clock.h"
 
 #include <ctype.h>
 #include <math.h>
@@ -473,8 +474,35 @@ typedef struct OcCompletionStream {
     bool sent_role;
     bool connected;
     size_t prompt_tokens, completion_tokens, cached_tokens;
-    bool stopped;
+    bool stopped, timings;
+    double submitted, prefill_start, first, last_update;
 } OcCompletionStream;
+
+/* Only for stream:true, timings:true. Count model IDs, not SSE deltas:
+ * reasoning can be hidden and a single verification can emit many IDs.
+ * Neither the handshake nor a heartbeat signals the first model token. */
+static bool send_timing(OcCompletionStream *stream, const OcCudaContext *gpu,
+                        const char *phase, double now)
+{
+    const size_t prompt = stream->prompt_tokens, count = stream->completion_tokens;
+    const size_t uncached = prompt - stream->cached_tokens;
+    const double prefill = stream->first - stream->prefill_start;
+    const double decode = count > 1 ? now - stream->first : 0;
+    char event[768];
+    int n = snprintf(event, sizeof(event),
+        "data: {\"choices\":[],\"timings\":{\"phase\":\"%s\",\"ttft_ms\":%.3f,"
+        "\"prefill_ms\":%.3f,\"prefill_tps\":%.3f,\"decode_ms\":%.3f,\"decode_tps\":%.3f,"
+        "\"verification_steps\":%u,\"prompt_tokens\":%zu,\"cached_tokens\":%zu,"
+        "\"completion_tokens\":%zu,\"decode_tokens\":%zu}}\n\n",
+        phase, (stream->first - stream->submitted) * 1000,
+        prefill * 1000, prefill > 0 ? uncached / prefill : 0,
+        decode * 1000, decode > 0 ? (count - 1) / decode : 0,
+        gpu ? gpu->verify_steps : 0, prompt, stream->cached_tokens, count, count ? count - 1 : 0);
+    stream->last_update = now;
+    stream->connected = n > 0 && (size_t)n < sizeof(event) &&
+        stream->request->stream_write(stream->request->stream_context, event, (size_t)n);
+    return stream->connected;
+}
 
 static bool send_completion_delta(const char *text, void *context)
 {
@@ -519,18 +547,17 @@ static bool send_completion_delta(const char *text, void *context)
 
 static void finish_completion_stream(OcCompletionStream *stream)
 {
-    const char *finish = stream->chat
-        ? "data: {\"id\":\"chatcmpl-oxidize\",\"object\":\"chat.completion.chunk\","
-          "\"created\":0,\"model\":\"oxidize\",\"choices\":[{\"index\":0,"
-          "\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n"
-          "data: [DONE]\n\n"
-        : "data: {\"id\":\"cmpl-oxidize\",\"object\":\"text_completion\","
-          "\"created\":0,\"model\":\"oxidize\",\"choices\":[{\"index\":0,"
-          "\"text\":\"\",\"finish_reason\":\"stop\"}]}\n\n"
-          "data: [DONE]\n\n";
-    if (stream->connected)
-        stream->connected = stream->request->stream_write(
-            stream->request->stream_context, finish, strlen(finish));
+    if (!stream->connected) return;
+    char finish[320];
+    const int n = snprintf(finish, sizeof(finish),
+        "data: {\"id\":\"%s-oxidize\",\"object\":\"%s\",\"created\":0,\"model\":\"oxidize\","
+        "\"choices\":[{\"index\":0,%s,\"finish_reason\":\"%s\"}]}\n\ndata: [DONE]\n\n",
+        stream->chat ? "chatcmpl" : "cmpl",
+        stream->chat ? "chat.completion.chunk" : "text_completion",
+        stream->chat ? "\"delta\":{}" : "\"text\":\"\"",
+        stream->stopped ? "stop" : "length");
+    stream->connected = n > 0 && (size_t)n < sizeof(finish) &&
+        stream->request->stream_write(stream->request->stream_context, finish, (size_t)n);
 }
 
 char *oc_openai_error_json(const char *message, const char *type)
@@ -685,7 +712,7 @@ static char *generate_completion_unlocked(OcOpenaiState *st,
     if (gpu) {
         if (cache) {
             size_t common = 0;
-            if (temperature <= 0) {
+            if (temperature <= 0 && oc_http_json_bool_field(stream->request->body, "cache_prompt", true)) {
                 while (common < cache->length && common < n_ids &&
                        cache->ids[common] == ids[common]) common++;
                 consumed = oc_cuda_fast_reusable(gpu, common, n_ids, cache->high_water);
@@ -698,13 +725,17 @@ static char *generate_completion_unlocked(OcOpenaiState *st,
             if (!consumed) cache->high_water = 0;
             stream->cached_tokens = consumed;
         }
+        if (stream->timings) stream->prefill_start = oc_clock_mono_sec();
         e = oc_cuda_fast_prefill(gpu, ids + consumed, n_ids - consumed,
                                  (uint32_t)consumed, device_tokens);
         if (e == OC_OK) e = device_tokens ? oc_cuda_fast_take(gpu, 1, &tok)
                                           : oc_cuda_fast_logits(gpu, sess.logits);
-    } else if (consumed < n_ids) {
-        e = oc_llama_prefill(&sess, ids + consumed, n_ids - consumed,
-                             openai_prefill_chunk(st), sess.logits);
+    } else {
+        stream->cached_tokens = consumed;
+        if (stream->timings) stream->prefill_start = oc_clock_mono_sec();
+        if (consumed < n_ids)
+            e = oc_llama_prefill(&sess, ids + consumed, n_ids - consumed,
+                                 openai_prefill_chunk(st), sess.logits);
     }
     if (e != OC_OK) {
         free(ids); oc_llama_session_free(&sess);
@@ -729,6 +760,16 @@ static char *generate_completion_unlocked(OcOpenaiState *st,
         }
         if (oc_tokenizer_is_eog(st->tokenizer, tok)) { stream->stopped = true; break; }
         stream->completion_tokens++;
+        if (stream->timings) {
+            const double now = oc_clock_mono_sec();
+            if (t == 0) {
+                stream->first = now;
+                if (!send_timing(stream, gpu, "prefill", now)) break;
+            } else if (now - stream->last_update >= 0.1 &&
+                       !send_timing(stream, gpu, "decode", now)) {
+                break;
+            }
+        }
         char *piece = NULL;
         if (oc_tokenizer_decode(st->tokenizer, &tok, 1, &piece) == OC_OK && piece) {
             const bool visible = !filter || oc_glimmer_reply_visible(&reply, piece);
@@ -757,6 +798,8 @@ static char *generate_completion_unlocked(OcOpenaiState *st,
         }
         if (e != OC_OK) break;
     }
+    if (stream->timings && stream->connected && e == OC_OK && stream->completion_tokens)
+        send_timing(stream, gpu, "done", oc_clock_mono_sec());
     if (cache && temperature <= 0 && e == OC_OK) {
         cache->ids = ids;
         cache->length = n_ids;
@@ -775,6 +818,8 @@ static char *generate_completion(OcOpenaiState *st, const char *prompt,
                                  int max_tokens, float temperature, float top_p,
                                  OcCompletionStream *stream)
 {
+    stream->timings = stream->connected && oc_http_json_bool_field(stream->request->body, "timings", false);
+    if (stream->timings) stream->submitted = oc_clock_mono_sec();
     pthread_mutex_lock(&g_generation_mutex);
     char *result = generate_completion_unlocked(st, prompt,
                                                 system_prefix_chars,
