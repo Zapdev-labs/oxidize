@@ -725,6 +725,15 @@ static bool fast_mv(OcCudaContext *ctx, const OcCudaWeight *w,
                                     w->cols, w->rows, w->rows, w->cols, s);
 }
 
+static bool fast_argmax(OcCudaContext *ctx, cudaStream_t s)
+{
+    const uint32_t block = 1024;
+    const size_t smem = block * (sizeof(float) + sizeof(uint32_t));
+    k_f_argmax<<<1, block, smem, s>>>(ctx->d_logits, ctx->vocab_size,
+                                       ctx->d_fast_ring, (OcFastState *)ctx->d_fast_state);
+    return cudaGetLastError() == cudaSuccess;
+}
+
 /* Final norm -> lm_head -> scale/softcap -> optional argmax. */
 static bool fast_submit_head(OcCudaContext *ctx, cudaStream_t s, bool argmax,
                              const float *x)
@@ -741,14 +750,7 @@ static bool fast_submit_head(OcCudaContext *ctx, cudaStream_t s, bool argmax,
         k_f_logits<<<(ctx->vocab_size + block - 1) / block, block, 0, s>>>(
             ctx->d_logits, ctx->vocab_size, ctx->logit_scale, ctx->logit_softcap);
     }
-    if (argmax) {
-        const uint32_t ab = 1024u;
-        const size_t smem = ab * (sizeof(float) + sizeof(uint32_t));
-        k_f_argmax<<<1, ab, smem, s>>>(ctx->d_logits, ctx->vocab_size,
-                                       ctx->d_fast_ring,
-                                       (OcFastState *)ctx->d_fast_state);
-    }
-    return cudaGetLastError() == cudaSuccess;
+    return argmax ? fast_argmax(ctx, s) : cudaGetLastError() == cudaSuccess;
 }
 
 /* A graph replay reads its position from st. A prompt tile has a host
@@ -989,6 +991,7 @@ extern "C" OcError oc_cuda_fast_step(OcCudaContext *ctx)
 {
     if (!ctx || !ctx->fast_stream) return OC_ERR_INVALID_ARG;
     cudaStream_t s = fast_stream(ctx);
+    if (ctx->spec) ctx->spec->prompt_len = 0;
     return fast_submit_step(ctx, s, false) ? OC_OK : OC_ERR_BACKEND;
 }
 
@@ -1023,6 +1026,7 @@ extern "C" OcError oc_cuda_fast_decode(OcCudaContext *ctx, uint32_t n)
 {
     if (!ctx || !ctx->fast_stream) return OC_ERR_INVALID_ARG;
     if (n == 0 || n > ctx->fast_ring_cap) return OC_ERR_INVALID_ARG;
+    if (ctx->spec) ctx->spec->prompt_len = 0;
     cudaStream_t s = fast_stream(ctx);
 
     k_f_reset_step<<<1, 1, 0, s>>>((OcFastState *)ctx->d_fast_state);
@@ -1233,14 +1237,20 @@ extern "C" OcError oc_cuda_fast_next(OcCudaContext *ctx, uint32_t pos,
 extern "C" size_t oc_cuda_fast_reusable(const OcCudaContext *ctx, size_t common,
                                          size_t n_ids, size_t high_water)
 {
-    if (!ctx || !ctx->glimmer_kv || !ctx->fast_batch) return 0;
-    /* Narrow projections reduce each token independently. Keep at least
-     * one new row for the head. Rebuild the assistant from the preserved
-     * prompt taps, never from speculative KV or a previous answer. */
+    if (!ctx || !ctx->glimmer_kv || !ctx->fast_batch || !common || !n_ids) return 0;
+    const OcCudaSpec *spec = ctx->spec;
+    if (spec && (!spec->prompt_len || spec->temperature > 0)) return 0;
     size_t pos;
-    if (ctx->spec && ctx->d_output.tiled && ctx->spec->prompt_len < OC_PREFILL_MIN &&
-        n_ids && n_ids < OC_PREFILL_MIN && n_ids <= ctx->spec->cfg->sliding_window) {
-        pos = min(min(common, n_ids - 1), (size_t)ctx->spec->prompt_len);
+    if (spec && common == n_ids && spec->prompt_len == n_ids) {
+        /* Verification uses separate logits and taps. The exact same
+         * prompt can reuse both, subject to the KV overwrite check below. */
+        pos = n_ids;
+    } else if (spec && ctx->d_output.tiled && spec->prompt_len < OC_PREFILL_MIN &&
+               n_ids < OC_PREFILL_MIN && spec->prompt_len <= spec->cfg->sliding_window &&
+               n_ids <= spec->cfg->sliding_window) {
+        /* Narrow projections reduce each token independently. Recompute
+         * the last row if the new prompt is a strict prefix of the old. */
+        pos = min(common, n_ids - 1);
     } else {
         /* Wide quantization can use whole-tile statistics. Only reuse
          * complete tiles and replay enough taps to seed the draft ring. */
@@ -1267,9 +1277,11 @@ extern "C" OcError oc_cuda_fast_prefill(OcCudaContext *ctx,
                                         const uint32_t *ids, size_t n_ids,
                                         uint32_t pos0, bool emit_first)
 {
-    if (!ctx || !ctx->fast_stream || !ids || n_ids == 0)
+    if (!ctx || !ctx->fast_stream || !ids || n_ids > ctx->n_ctx || pos0 > ctx->n_ctx - n_ids)
         return OC_ERR_INVALID_ARG;
-    if (n_ids > ctx->n_ctx || pos0 > ctx->n_ctx - n_ids)
+    OcCudaSpec *spec = emit_first ? ctx->spec : NULL;
+    const bool replay = !n_ids;
+    if (replay && (!spec || spec->temperature > 0 || !pos0 || spec->prompt_len != pos0))
         return OC_ERR_INVALID_ARG;
     for (size_t i = 0; i < n_ids; i++)
         if (ids[i] >= ctx->vocab_size) return OC_ERR_INVALID_ARG;
@@ -1277,13 +1289,12 @@ extern "C" OcError oc_cuda_fast_prefill(OcCudaContext *ctx,
     const uint32_t embd = ctx->n_embd;
     const uint32_t block = FAST_BLOCK;
     const uint32_t T = ctx->fast_batch;
-    OcCudaSpec *spec = emit_first ? ctx->spec : NULL;
     const uint32_t end = pos0 + (uint32_t)n_ids;
     const bool resume = spec && pos0 && pos0 <= spec->prompt_len &&
         spec->prompt_len < OC_PREFILL_MIN && end < OC_PREFILL_MIN &&
-        end <= spec->cfg->sliding_window;
-    const uint32_t keep = resume ? end : spec && n_ids > spec->cfg->sliding_window
-        ? (uint32_t)spec->cfg->sliding_window : (uint32_t)n_ids;
+        spec->prompt_len <= spec->cfg->sliding_window && end <= spec->cfg->sliding_window;
+    const uint32_t available = replay || resume ? end : (uint32_t)n_ids;
+    const uint32_t keep = spec ? min(available, (uint32_t)spec->cfg->sliding_window) : available;
     const uint32_t first = end - keep;
     if (ctx->spec) ctx->spec->prompt_len = 0;
     ctx->verify_steps = 0;
@@ -1321,7 +1332,6 @@ extern "C" OcError oc_cuda_fast_prefill(OcCudaContext *ctx,
         spec->next = 1;
         OcError e = oc_draft_append(spec->draft, spec->prompt_taps, first, keep);
         if (e != OC_OK) return e;
-        spec->prompt_len = end;
     }
 
     /* Seed the decode state: pos = pos0 + n_ids - 1, so the argmax's pos++
@@ -1334,8 +1344,14 @@ extern "C" OcError oc_cuda_fast_prefill(OcCudaContext *ctx,
     }
 
     const bool draw = spec && spec->temperature > 0;
-    if (!fast_submit_head(ctx, s, emit_first && !draw, ctx->d_bx + ((n_ids - 1u) % T) * embd))
+    if (replay) {
+        if (!fast_argmax(ctx, s)) return OC_ERR_BACKEND;
+    } else if (!fast_submit_head(ctx, s, emit_first && !draw,
+                                 ctx->d_bx + ((n_ids - 1u) % T) * embd)) {
         return OC_ERR_BACKEND;
+    }
+    if (spec && !draw && (!first || keep == spec->cfg->sliding_window))
+        spec->prompt_len = end;
     if (draw) {
         spec->origin = pos0 + (uint32_t)n_ids;
         OcError e = oc_target_sample(spec->sampler, ctx->d_logits, 1, nullptr, 0,

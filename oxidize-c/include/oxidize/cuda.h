@@ -280,8 +280,9 @@ bool oc_cuda_fast_supported(const OcCudaContext *ctx);
  * emit_first is set, the last position's token is selected on device into
  * ring slot 0 and the decode state advances (pos=pos0+n_ids) —
  * the first generated token. Otherwise the last position's logits stay in
- * ctx->d_logits for oc_cuda_fast_logits(). Asynchronous: returns after
- * enqueue; call oc_cuda_fast_wait() to time it. */
+ * ctx->d_logits for oc_cuda_fast_logits(). An empty suffix is valid with
+ * emit_first only for a full hit returned by oc_cuda_fast_reusable().
+ * Asynchronous: returns after enqueue; call oc_cuda_fast_wait() to time it. */
 OcError oc_cuda_fast_prefill(OcCudaContext *ctx, const uint32_t *ids,
                              size_t n_ids, uint32_t pos0, bool emit_first);
 

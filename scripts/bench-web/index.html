@@ -60,7 +60,7 @@
     <dialog aria-labelledby="guide-title"><div class="row"><h2 id="guide-title">How timings work</h2><button id="close">Close</button></div>
       <dl>
         <dt>Model TTFT</dt><dd>From entering generation on the server through tokenization to the first model token. It may be a private reasoning token. This excludes network transit.</dd>
-        <dt>Prefill</dt><dd>New prompt tokens per second through the first token. Cached tokens are excluded. Leave reuse off for cold prefill. Reuse requires a trusted server with <code>--cache-prompt</code> and temperature zero.</dd>
+        <dt>Prefill</dt><dd>New prompt tokens per second through the first token. A full cache hit has no new prompt tokens, so no rate is shown. Leave reuse off for cold prefill. Reuse requires a trusted server with <code>--cache-prompt</code> and temperature zero.</dd>
         <dt>Decode</dt><dd>Accepted model tokens after the first, divided by server time through the end of generation. Reasoning counts. Rejected proposals and the stop marker do not. Verifications are DFlash2 target passes.</dd>
         <dt>First visible text and total time</dt><dd>Browser time from submission to the first nonblank answer and to stream completion. Both include the connection. Increase the token limit if reasoning uses up the budget.</dd>
         <dt>Recent runs</dt><dd>Select a prompt to restore it and its settings. The last 20 finished runs, including prompts and answers, can be exported. They are not saved in the browser after a reload.</dd>

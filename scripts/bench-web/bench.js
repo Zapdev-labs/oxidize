@@ -97,9 +97,12 @@ function options() {
     temperature: $('temperature').valueAsNumber, reasoning_effort: $('effort').value,
     seed: $('seed').valueAsNumber || 0, cache_prompt: $('reuse').checked };
 }
+function prefillRate(m) {
+  return m.prompt_tokens === m.cached_tokens ? '—' : number(m.prefill_tps, 1);
+}
 function metrics(m = {}) {
   $('ttft').textContent = number(m.ttft_ms, 1);
-  $('prefill').textContent = number(m.prefill_tps, 1);
+  $('prefill').textContent = prefillRate(m);
   $('decode').textContent = number(m.decode_tokens ? m.decode_tps : null, 1);
   $('input').textContent = number(m.prompt_tokens);
   $('cached').textContent = number(m.cached_tokens);
@@ -150,7 +153,7 @@ function save(record) {
   row.insertCell().append(load);
   const m = record.timings;
   for (const text of [number(m.prompt_tokens), number(m.cached_tokens), number(m.completion_tokens),
-    number(m.ttft_ms, 1), number(m.prefill_tps, 1), number(m.decode_tokens ? m.decode_tps : null, 1),
+    number(m.ttft_ms, 1), prefillRate(m), number(m.decode_tokens ? m.decode_tps : null, 1),
     number(record.visible_ms, 1), number(record.total_ms / 1000, 2)]) row.insertCell().textContent = text;
   finish(record);
 }
@@ -196,6 +199,7 @@ async function start(event) {
       body: JSON.stringify(settings), signal: active.signal });
     if (!res.ok) throw new Error((await res.json()).error);
     for await (const event of events(res.body)) {
+      active.signal.throwIfAborted();
       if (event.error) throw new Error(event.error.message ?? event.error);
       if (event.timings) {
         record.timings = event.timings;
@@ -220,6 +224,7 @@ async function start(event) {
       output.appendData(part);
       if (follow) view.scrollTop = view.scrollHeight;
     }
+    active.signal.throwIfAborted();
     record.total_ms = performance.now() - start;
     if (record.timings?.phase !== 'done' || !record.finish_reason)
       throw new Error('No complete timing record. Check the context limit and the oxidize-c server version.');

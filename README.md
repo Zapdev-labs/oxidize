@@ -130,7 +130,9 @@ question='Write a concise Python function for binary search on a sorted list of 
   DFlash2 samples on the GPU and uses a repeat penalty of 1.
 - `serve --cache-prompt` can reuse matching prefixes on greedy CUDA requests.
   Short DFlash2 prompts reuse individual rows; large prompts reuse whole
-  tiles. **Use only with a trusted single user**: the server retains
+  tiles. An identical DFlash2 prompt can reuse all input rows and first-token
+  logits if the KV window is intact. The answer is still generated anew.
+  **Use only with a trusted single user**: the server retains
   the last prompt and does not separate cache entries by client. Check
   `usage.prompt_tokens_details.cached_tokens` on non-streaming chat responses.
   Leave it off to measure uncached prompts.
