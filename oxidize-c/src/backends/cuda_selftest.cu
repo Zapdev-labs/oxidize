@@ -81,7 +81,7 @@ static bool st_glimmer_attention()
     }
     const struct { unsigned n, start, window; } cases[] = {
         {17, 0, 0}, {7, 279, 33}, {16, capacity - 16, 0}, {1, capacity - 1, 0},
-        {5, 255, 0}, {5, 275, 3}, {5, 510, 16}, {17, 504, 73}, {1, 529, 81},
+        {5, 255, 0}, {5, 275, 3}, {5, 510, 16}, {5, 512, 0}, {17, 504, 73}, {1, 529, 81},
     };
     for (const auto &c : cases) {
         if (!ok) break;

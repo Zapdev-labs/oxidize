@@ -1,7 +1,7 @@
 /* Muse Glimmer SM80 attention. A warp treats the 16 query heads sharing
  * one KV head as the M dimension of a tensor-core GEMM. Four adjacent
- * tokens reuse each staged KV tile during prefill. Decode and verification
- * use the same single-warp loop to preserve the order of reductions.
+ * tokens reuse each staged KV tile during prefill. Verification also
+ * shares fully committed history, never the branch-specific suffix.
  *
  * FP32 online softmax and partial reduction, FP16 operands for QK and PV.
  * No score matrix or KV replication. The caller checks geometry and SM. */
@@ -74,11 +74,17 @@ __device__ __forceinline__ unsigned lower(unsigned end, unsigned window)
     return window && end > window ? end - window : 0;
 }
 
+__host__ __device__ inline unsigned split_size(unsigned span)
+{
+    return max(256u, ((span + T * MaxSplit - 1) / (T * MaxSplit)) * T);
+}
+
 template <unsigned W, bool Branch = false>
 __global__ void block_attn(const float2 *__restrict__ q, const __half *__restrict__ k,
                            const __half *__restrict__ v, float *out, Partial *partials, unsigned n,
                            unsigned pos, const unsigned *d_pos, unsigned win,
-                           unsigned mask, const OcDraftTree *tree)
+                           unsigned mask, const OcDraftTree *tree,
+                           unsigned splits, unsigned split0 = 0)
 {
     __shared__ __align__(16) __half keys[T * D], vals[T * D];
     const unsigned kv = blockIdx.z, b = blockIdx.y * W, warp = threadIdx.x / 32,
@@ -92,12 +98,11 @@ __global__ void block_attn(const float2 *__restrict__ q, const __half *__restric
     const unsigned endkey = W == 1 ? end : pos + last + 1;
     // Graph replay always launches MaxSplit CTAs. Use the same boundaries
     // in verification so a token's rounding is independent of draft length.
-    const unsigned splits = gridDim.x;
+    const unsigned split = split0 + blockIdx.x;
     const unsigned span = endkey - firstkey;
-    const unsigned sz = splits == 1 ? span :
-        max(256u, ((span + T * MaxSplit - 1) / (T * MaxSplit)) * T);
-    const unsigned begin = firstkey + blockIdx.x * sz, finish = min(endkey, begin + sz);
-    const unsigned mid = (t * splits + blockIdx.x) * H + h;
+    const unsigned sz = splits == 1 ? span : split_size(span);
+    const unsigned begin = firstkey + split * sz, finish = min(endkey, begin + sz);
+    const unsigned mid = (t * splits + split) * H + h;
     if (begin >= finish) {
         if (b + warp < n && j == 0) {
             partials[mid].m = partials[mid + 8].m = -FLT_MAX;
@@ -292,15 +297,31 @@ void oc_glimmer_attn(const float *q, const void *k, const void *v, float *out, u
     const float2 *qr = reinterpret_cast<const float2 *>(q);
     const __half *kr = static_cast<const __half *>(k);
     const __half *vr = static_cast<const __half *>(v);
-    if (tree)
-        block_attn<1, true><<<dim3(splits, n, KV), 32, 0, s>>>(
-            qr, kr, vr, out, partials, n, pos, nullptr, window, mask, tree);
-    else if (n <= 16)
+    if (tree) {
+        /* Only global layers have the same starting key across branches.
+         * At a change in split size, the per-depth reductions also start
+         * at different keys. Preserve the target-only partition exactly. */
+        const unsigned sz = split_size(pos + n);
+        unsigned prefix = 0;
+        if (!window && splits > 1 && n >= 5 && sz == split_size(pos + 1))
+            prefix = pos / sz;
+        if (prefix) {
+            if (pos >= 32768 && n >= 8)
+                block_attn<8><<<dim3(prefix, (n + 7) / 8, KV), 256, 0, s>>>(
+                    qr, kr, vr, out, partials, n, pos, nullptr, 0, mask, nullptr, splits);
+            else
+                block_attn<4><<<dim3(prefix, (n + 3) / 4, KV), 128, 0, s>>>(
+                    qr, kr, vr, out, partials, n, pos, nullptr, 0, mask, nullptr, splits);
+        }
+        block_attn<1, true><<<dim3(splits - prefix, n, KV), 32, 0, s>>>(
+            qr, kr, vr, out, partials, n, pos, nullptr, window, mask, tree, splits, prefix);
+    } else if (n <= 16) {
         block_attn<1><<<dim3(splits, n, KV), 32, 0, s>>>(
-            qr, kr, vr, out, partials, n, pos, dpos, window, mask, nullptr);
-    else
+            qr, kr, vr, out, partials, n, pos, dpos, window, mask, nullptr, splits);
+    } else {
         block_attn<4><<<dim3(splits, (n + 3) / 4, KV), 128, 0, s>>>(
-            qr, kr, vr, out, partials, n, pos, dpos, window, mask, nullptr);
+            qr, kr, vr, out, partials, n, pos, dpos, window, mask, nullptr, splits);
+    }
     if (splits > 1)
         merge<<<n * H, D, 0, s>>>(partials, out, splits);
 }
