@@ -7,6 +7,9 @@
  * into the same scratch, never a second copy of the whole model. */
 struct OcCudaPrefill;
 constexpr uint32_t OC_PREFILL_MIN = 256;
+/* These small projections use the original half tile and leave the
+ * preceding integer projection's rescaling factors intact. */
+constexpr uint32_t OC_PREFILL_HALF_ROWS = 256;
 /* width bounds every projection dimension. A zero integer_tokens disables
  * the additional int8 workspace. Prepare each input once before submitting
  * its projections, all on the stream supplied at creation. */
@@ -23,10 +26,13 @@ bool oc_prefill_swiglu(OcCudaPrefill *p, const OcCudaWeight *gate, const OcCudaW
 bool oc_prefill_gate(OcCudaPrefill *p, const OcCudaWeight *gate, const float *attn,
                      float *g, void *half_x, uint32_t tokens);
 bool oc_prefill_expand(const OcCudaWeight *w, void *half_w, cudaStream_t stream);
+/* x == nullptr means the preceding fused norm already wrote half_x.
+ * Channel balancing, when enabled, still needs that tile's statistics. */
 bool oc_prefill_cast(OcCudaPrefill *p, const float *x, void *half_x,
                      uint32_t tokens, uint32_t cols);
 /* Optional consumer for the integer epilogue. The returned device scales
- * are valid until the next projection, or null for FP32 output. */
+ * are valid until the next integer projection or input preparation,
+ * or null for FP32 output. */
 struct OcPrefillScales { const float *x, *w; };
 bool oc_prefill_gemm(OcCudaPrefill *p, const OcCudaWeight *w,
                      const void *half_x, float *out, uint32_t tokens,

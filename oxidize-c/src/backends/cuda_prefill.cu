@@ -28,7 +28,7 @@ struct Gated {
     const float *dg, *du, *dx;
 };
 
-enum class Input { Plain, SwiGLU, Attention };
+enum class Input { Plain, Normalized, SwiGLU, Attention };
 
 template<Input Kind>
 __global__ void balance(const float *x, __half *out, float *s, unsigned n, unsigned k,
@@ -40,23 +40,27 @@ __global__ void balance(const float *x, __half *out, float *s, unsigned n, unsig
     float peak = 1e-8f;
     for (unsigned t = warp; t < n; t += 16) {
         const unsigned i = t * k + col;
-        float value;
-        if constexpr (Kind == Input::Plain) {
-            value = x[i];
+        if constexpr (Kind == Input::Normalized) {
+            peak = fmaxf(peak, fabsf(__half2float(out[i])));
         } else {
-            const float dx = gate.dx[t];
-            const float g = dx * gate.dg[col] * gate.gate[i];
-            if constexpr (Kind == Input::SwiGLU) {
-                const float u = dx * gate.du[col] * gate.up[i];
-                value = g * (1.f / (1.f + expf(-g))) * u;
+            float value;
+            if constexpr (Kind == Input::Plain) {
+                value = x[i];
             } else {
-                const float e = expf(-fabsf(g));
-                value = x[i] * (g >= 0.f ? 1.f / (1.f + e) : e / (1.f + e));
+                const float dx = gate.dx[t];
+                const float g = dx * gate.dg[col] * gate.gate[i];
+                if constexpr (Kind == Input::SwiGLU) {
+                    const float u = dx * gate.du[col] * gate.up[i];
+                    value = g * (1.f / (1.f + expf(-g))) * u;
+                } else {
+                    const float e = expf(-fabsf(g));
+                    value = x[i] * (g >= 0.f ? 1.f / (1.f + e) : e / (1.f + e));
+                }
             }
+            const __half v = __float2half_rn(value);
+            out[i] = v;
+            peak = fmaxf(peak, fabsf(__half2float(v)));
         }
-        const __half v = __float2half_rn(value);
-        out[i] = v;
-        peak = fmaxf(peak, fabsf(__half2float(v)));
     }
     peaks[warp][lane] = peak;
     __syncthreads();
@@ -191,10 +195,14 @@ bool oc_prefill_cast(OcCudaPrefill *p, const float *x, void *half_x,
                      unsigned n, unsigned k)
 {
     if (oc_prefill_int8(p, n)) {
-        balance<Input::Plain><<<k / 32, 512, 0, p->stream>>>(
-            x, (__half *)half_x, p->smooth, n, k);
+        if (x)
+            balance<Input::Plain><<<k / 32, 512, 0, p->stream>>>(
+                x, (__half *)half_x, p->smooth, n, k);
+        else
+            balance<Input::Normalized><<<k / 32, 512, 0, p->stream>>>(
+                nullptr, (__half *)half_x, p->smooth, n, k);
         pack<false>((__half *)half_x, p->smooth, p->qx, p->dx, n, k, p->stream);
-    } else {
+    } else if (x) {
         const size_t count = (size_t)n * k;
         cast_half<<<(count + 511) / 512, 256, 0, p->stream>>>(
             (const float2 *)x, (__half2 *)half_x, count / 2);
@@ -251,7 +259,7 @@ bool oc_prefill_gemm(OcCudaPrefill *p, const OcCudaWeight *w,
 {
     const unsigned m = w->rows, k = w->cols;
     if (defer) *defer = {};
-    if (oc_prefill_int8(p, n) && m > 256) {
+    if (oc_prefill_int8(p, n) && m > OC_PREFILL_HALF_ROWS) {
         if (!project_int8(p, w, p->dw, out, n)) return false;
         if (defer) {
             *defer = {p->dx, p->dw};

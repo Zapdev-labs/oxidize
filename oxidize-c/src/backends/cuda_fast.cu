@@ -250,7 +250,8 @@ __global__ void k_f_residual_rms(float *x, const float *add, const float *w,
  * unnormalized residual stays available for the assistant's feature taps. */
 constexpr unsigned GLIMMER_DIM = 6656;
 __global__ void k_glimmer_post(float *x, float *y, const float *post, const float *next,
-                               float post_eps, float eps, float scale, OcPrefillScales scales)
+                               float post_eps, float eps, float scale, OcPrefillScales scales,
+                               __half *next_tile)
 {
     constexpr unsigned count = GLIMMER_DIM / FAST_BLOCK;
     static_assert(count * FAST_BLOCK == GLIMMER_DIM);
@@ -281,8 +282,11 @@ __global__ void k_glimmer_post(float *x, float *y, const float *post, const floa
     if (!next) return;
     const float inv = rsqrtf(f_block_sum(ss, sums[1]) / GLIMMER_DIM + eps) * scale;
     #pragma unroll
-    for (unsigned i = 0; i < count; i++)
-        y[base + i * FAST_BLOCK] = row[i] * inv * next[lane + i * FAST_BLOCK];
+    for (unsigned i = 0; i < count; i++) {
+        const float z = row[i] * inv * next[lane + i * FAST_BLOCK];
+        if (next_tile) next_tile[base + i * FAST_BLOCK] = __float2half_rn(z);
+        else y[base + i * FAST_BLOCK] = z;
+    }
 }
 
 /* x[i] += y[i] over the whole [n_tok, n] tile. */
@@ -309,7 +313,8 @@ __global__ void k_f_rope_qk(float *q, float *k,
                             float theta, float eps,
                             float yarn_factor, uint32_t yarn_orig_ctx,
                             uint32_t pos0, const OcFastState *st,
-                            size_t tq, size_t tk, bool adjacent, const OcDraftTree *tree)
+                            size_t tq, size_t tk, bool adjacent, const OcDraftTree *tree,
+                            OcPrefillScales qs)
 {
     uint32_t b = blockIdx.x;
     const uint32_t t = blockIdx.y;
@@ -332,6 +337,9 @@ __global__ void k_f_rope_qk(float *q, float *k,
     const uint32_t nthreads = blockDim.x;
     extern __shared__ float red[];
 
+    if (qs.x && blockIdx.x < n_head)
+        for (uint32_t i = tid; i < head_dim; i += nthreads)
+            h[i] = qs.x[t] * qs.w[blockIdx.x * head_dim + i] * ((const int *)h)[i];
     if (bias)
         for (uint32_t i = tid; i < head_dim; i += nthreads) h[i] += bias[i];
     __syncthreads();
@@ -858,9 +866,16 @@ static bool fast_layer(OcCudaContext *ctx, uint32_t l, uint32_t n_tok,
             ctx->d_bx, ctx->d_attn_norm[l], ctx->d_bnormed, embd, eps,
             ctx->norm_scale, embd);
 
+    /* During prefill each fused norm can write the next GEMM's half tile
+     * directly. The first norm and narrow verifier still produce FP32. */
     const float *x = ctx->d_bnormed;
-    if (!fast_qx(ctx, x, embd, n_tok, s) ||
-        !fast_mv(ctx, &ctx->d_attn_q[l], x, ctx->d_bq, n_tok, s))
+    __half *prepared = fused && ctx->prefill && n_tok >= OC_PREFILL_MIN
+        ? (__half *)ctx->d_xh : nullptr;
+    /* K/V must not reuse Q's scale buffers before the rotary kernel. */
+    OcPrefillScales qs = {};
+    if (!fast_qx(ctx, prepared && l ? nullptr : x, embd, n_tok, s) ||
+        !fast_mv(ctx, &ctx->d_attn_q[l], x, ctx->d_bq, n_tok, s,
+                 kd <= OC_PREFILL_HALF_ROWS ? &qs : nullptr))
         return false;
     if (ctx->d_output.tiled && n_tok < OC_PREFILL_MIN) {
         if (!oc_verify_kv(&ctx->d_attn_k[l], &ctx->d_attn_v[l], ctx->d_xh,
@@ -871,7 +886,8 @@ static bool fast_layer(OcCudaContext *ctx, uint32_t l, uint32_t n_tok,
     }
     {
         dim3 grid(nh + nkv, n_tok);
-        k_f_rope_qk<<<grid, block, block * sizeof(float), s>>>(
+        const unsigned threads = ctx->glimmer && hd == 128 ? hd : block;
+        k_f_rope_qk<<<grid, threads, threads * sizeof(float), s>>>(
             ctx->d_bq, ctx->d_bk,
             ctx->d_attn_q_bias ? ctx->d_attn_q_bias[l] : NULL,
             ctx->d_attn_k_bias ? ctx->d_attn_k_bias[l] : NULL,
@@ -879,7 +895,7 @@ static bool fast_layer(OcCudaContext *ctx, uint32_t l, uint32_t n_tok,
             ctx->d_attn_k_norm ? ctx->d_attn_k_norm[l] : NULL,
             nh, nkv, hd, ctx->l_rope_dim ? ctx->l_rope_dim[l] : ctx->rope_dim,
             ctx->rope_theta, eps, ctx->yarn_factor, ctx->yarn_orig_ctx,
-            pos0, st, qd, kd, ctx->glimmer, tree);
+            pos0, st, qd, kd, ctx->glimmer, tree, qs);
     }
 
     {
@@ -941,7 +957,7 @@ static bool fast_layer(OcCudaContext *ctx, uint32_t l, uint32_t n_tok,
     if (fused) {
         k_glimmer_post<<<n_tok, block, 0, s>>>(
             ctx->d_bx, ctx->d_bnormed, ctx->d_post_attn_norm[l], ctx->d_ffn_norm[l],
-            ctx->post_norm_eps, eps, ctx->norm_scale, scales);
+            ctx->post_norm_eps, eps, ctx->norm_scale, scales, prepared);
     } else {
         if (ctx->glimmer)
             k_f_rmsnorm<<<dim3(1, n_tok), block, block * sizeof(float), s>>>(
@@ -952,7 +968,7 @@ static bool fast_layer(OcCudaContext *ctx, uint32_t l, uint32_t n_tok,
             embd, eps, ctx->norm_scale, embd);
     }
 
-    if (!fast_qx(ctx, x, embd, n_tok, s)) return false;
+    if (!fast_qx(ctx, prepared ? nullptr : x, embd, n_tok, s)) return false;
     if (integer) {
         if (!oc_prefill_swiglu(ctx->prefill, &ctx->d_ffn_gate[l], &ctx->d_ffn_up[l],
                                 ctx->d_bg, ctx->d_bu, ctx->d_xh, n_tok))
@@ -972,7 +988,7 @@ static bool fast_layer(OcCudaContext *ctx, uint32_t l, uint32_t n_tok,
         const float *next = l + 1 < ctx->n_layer ? ctx->d_attn_norm[l + 1] : NULL;
         k_glimmer_post<<<n_tok, block, 0, s>>>(
             ctx->d_bx, ctx->d_bnormed, ctx->d_post_ffw_norm[l], next,
-            ctx->post_norm_eps, eps, ctx->norm_scale, scales);
+            ctx->post_norm_eps, eps, ctx->norm_scale, scales, prepared);
     } else {
         if (ctx->glimmer)
             k_f_rmsnorm<<<dim3(1, n_tok), block, block * sizeof(float), s>>>(
