@@ -128,11 +128,29 @@ question='Write a concise Python function for binary search on a sorted list of 
   before the visible answer; raise it if the response ends early. Use
   `--temperature 0.7 --top-k 0 --top-p 0.95 --seed 42` for sampled generation.
   DFlash2 samples on the GPU and uses a repeat penalty of 1.
-- `serve --cache-prompt` can reuse complete matching prompt tiles on greedy
-  CUDA requests. **Use only with a trusted single user**: the server retains
+- `serve --cache-prompt` can reuse matching prefixes on greedy CUDA requests.
+  Short DFlash2 prompts reuse individual rows; large prompts reuse whole
+  tiles. **Use only with a trusted single user**: the server retains
   the last prompt and does not separate cache entries by client. Check
   `usage.prompt_tokens_details.cached_tokens` on non-streaming chat responses.
   Leave it off to measure uncached prompts.
+
+To time a prompt in the browser, keep `serve` running and start the local
+console in another terminal:
+
+```bash
+# Set OXIDIZE_URL to the local end of an SSH tunnel for a remote GPU.
+OXIDIZE_URL=http://127.0.0.1:8080 bun scripts/bench-web/server.ts
+```
+
+Open http://127.0.0.1:18986/ (`PORT` overrides the port). The console uses
+`stream: true, timings: true` on `/v1/chat/completions`. It shows model TTFT
+from the start of generation on the server and measures first visible text
+separately in the browser. Decode includes private reasoning, not rejected
+guesses. Prefix reuse is off by default in the console (`cache_prompt: false`);
+enable it only with a trusted `--cache-prompt` server. JSON exports contain
+the prompts and answers. For an authenticated server set `OXIDIZE_API_KEY`
+on the Bun process, not in the browser.
 
 ### Server
 
