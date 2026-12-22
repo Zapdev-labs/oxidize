@@ -79,14 +79,15 @@ __host__ __device__ inline unsigned split_size(unsigned span)
     return max(256u, ((span + T * MaxSplit - 1) / (T * MaxSplit)) * T);
 }
 
-template <unsigned W, bool Branch = false>
+template <unsigned W, bool Branch = false, bool Overlap = false>
 __global__ void block_attn(const float2 *__restrict__ q, const __half *__restrict__ k,
                            const __half *__restrict__ v, float *out, Partial *partials, unsigned n,
                            unsigned pos, const unsigned *d_pos, unsigned win,
                            unsigned mask, const OcDraftTree *tree,
                            unsigned splits, unsigned split0 = 0)
 {
-    __shared__ __align__(16) __half keys[T * D], vals[T * D];
+    constexpr unsigned Buffers = Overlap ? 2 : 1;
+    __shared__ __align__(16) __half keys[Buffers][T * D], vals[Buffers][T * D];
     const unsigned kv = blockIdx.z, b = blockIdx.y * W, warp = threadIdx.x / 32,
                    lane = threadIdx.x & 31;
     const unsigned h = kv * G + lane / 4, j = 2 * (lane & 3), t = min(n - 1, b + warp);
@@ -123,7 +124,7 @@ __global__ void block_attn(const float2 *__restrict__ q, const __half *__restric
             make_uint4(halves(x.x, x.y), halves(y.x, y.y), halves(u.x, u.y), halves(v1.x, v1.y));
     }
     float ma = -FLT_MAX, mb = -FLT_MAX, la = 0, lb = 0;
-    for (unsigned base = begin; base < finish; base += T) {
+    auto stage = [&](unsigned base, unsigned slot) {
 #pragma unroll
         for (unsigned m = threadIdx.x; m < T * D / 8; m += W * 32) {
 #if __CUDA_ARCH__ >= 800
@@ -133,8 +134,8 @@ __global__ void block_attn(const float2 *__restrict__ q, const __half *__restric
                 key = pos + tree->path[t][key - pos];
             const unsigned offset = ((key & mask) * KV + kv) * D + d;
             const unsigned dest = sm(r, d);
-            unsigned dk = __cvta_generic_to_shared(&keys[dest]),
-                     dv = __cvta_generic_to_shared(&vals[dest]);
+            unsigned dk = __cvta_generic_to_shared(&keys[slot][dest]),
+                     dv = __cvta_generic_to_shared(&vals[slot][dest]);
             unsigned count = base + r < finish ? 16 : 0;
             asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;" ::"r"(dk), "l"(k + offset),
                          "r"(count));
@@ -143,15 +144,29 @@ __global__ void block_attn(const float2 *__restrict__ q, const __half *__restric
 #endif
         }
 #if __CUDA_ARCH__ >= 800
-        asm volatile("cp.async.commit_group;\ncp.async.wait_group 0;" ::);
+        asm volatile("cp.async.commit_group;" ::: "memory");
+#endif
+    };
+    // Prefill overlaps the next KV fetch with this tile's QK, softmax and
+    // PV. At the barrier all warps have finished reading the previous slot,
+    // so it may be overwritten. Short split-KV tasks use just one slot.
+    unsigned slot = 0;
+    if constexpr (Overlap) stage(begin, 0);
+    for (unsigned base = begin; base < finish; base += T) {
+        if constexpr (!Overlap) stage(base, 0);
+#if __CUDA_ARCH__ >= 800
+        asm volatile("cp.async.wait_group 0;" ::: "memory");
 #endif
         __syncthreads();
+        if constexpr (Overlap) {
+            if (base + T < finish) stage(base + T, slot ^ 1);
+        }
         float4 scores[T / 8] = {};
 #pragma unroll
         for (unsigned a = 0; a < 8; a++) {
 #pragma unroll
             for (unsigned m = 0; m < T / 16; m++) {
-                uint4 key = load16<false>(keys, 16 * m, 16 * a, lane);
+                uint4 key = load16<false>(keys[slot], 16 * m, 16 * a, lane);
                 mul(scores[2 * m], qr[a], key.x, key.y);
                 mul(scores[2 * m + 1], qr[a], key.z, key.w);
             }
@@ -203,12 +218,13 @@ __global__ void block_attn(const float2 *__restrict__ q, const __half *__restric
                                           halves(b1.z, b1.w));
 #pragma unroll
             for (unsigned d = 0; d < 8; d++) {
-                const uint4 val = load16<true>(vals, 16 * m, 16 * d, lane);
+                const uint4 val = load16<true>(vals[slot], 16 * m, 16 * d, lane);
                 mul(acc[d * 2], prob, val.x, val.y);
                 mul(acc[d * 2 + 1], prob, val.z, val.w);
             }
         }
-        __syncthreads();
+        if constexpr (Overlap) slot ^= 1;
+        else __syncthreads();
     }
     if (b + warp >= n)
         return;
@@ -319,7 +335,7 @@ void oc_glimmer_attn(const float *q, const void *k, const void *v, float *out, u
         block_attn<1><<<dim3(splits, n, KV), 32, 0, s>>>(
             qr, kr, vr, out, partials, n, pos, dpos, window, mask, nullptr, splits);
     } else {
-        block_attn<4><<<dim3(splits, (n + 3) / 4, KV), 128, 0, s>>>(
+        block_attn<4, false, true><<<dim3(splits, (n + 3) / 4, KV), 128, 0, s>>>(
             qr, kr, vr, out, partials, n, pos, dpos, window, mask, nullptr, splits);
     }
     if (splits > 1)
