@@ -20,7 +20,14 @@ __global__ void cast_half(const float2 *x, __half2 *out, size_t pairs)
  * split keeps rare large activation channels from setting the scale of
  * every other feature. Compute once per input, shared by sibling projections.
  * The small K/V matrices still consume the unscaled half tile. */
-__global__ void balance(const float *x, __half *out, float *s, unsigned n, unsigned k)
+struct Gated {
+    const int *gate, *up;
+    const float *dg, *du, *dx;
+};
+
+template<bool SwiGLU>
+__global__ void balance(const float *x, __half *out, float *s, unsigned n, unsigned k,
+                         Gated ffn = {})
 {
     const unsigned lane = threadIdx.x % 32, warp = threadIdx.x / 32;
     const unsigned col = blockIdx.x * 32 + lane;
@@ -28,7 +35,16 @@ __global__ void balance(const float *x, __half *out, float *s, unsigned n, unsig
     float peak = 1e-8f;
     for (unsigned t = warp; t < n; t += 16) {
         const unsigned i = t * k + col;
-        const __half v = __float2half_rn(x[i]);
+        float value;
+        if constexpr (SwiGLU) {
+            const float dx = ffn.dx[t];
+            const float g = dx * ffn.dg[col] * ffn.gate[i];
+            const float u = dx * ffn.du[col] * ffn.up[i];
+            value = g * (1.f / (1.f + expf(-g))) * u;
+        } else {
+            value = x[i];
+        }
+        const __half v = __float2half_rn(value);
         out[i] = v;
         peak = fmaxf(peak, fabsf(__half2float(v)));
     }
@@ -117,7 +133,7 @@ struct OcCudaPrefill {
     size_t capacity;
     __half *w;
     int8_t *qw, *qx;
-    float *dw, *dx, *smooth;
+    float *dw, *du, *dx, *smooth;
 };
 
 void oc_prefill_destroy(OcCudaPrefill *p)
@@ -137,7 +153,8 @@ OcCudaPrefill *oc_prefill_create(size_t weights, unsigned width, unsigned tokens
     const bool integer = tokens >= Int8Min && width <= MaxCols;
     const size_t activations = (size_t)tokens * width;
     size_t bytes = weights * sizeof(__half);
-    if (integer) bytes += weights + activations + (2 * width + tokens) * sizeof(float);
+    const unsigned scale_count = (tokens + 3u) & ~3u;
+    if (integer) bytes += weights + activations + (3 * width + scale_count) * sizeof(float);
     if (cublasCreate(&p->blas) != CUBLAS_STATUS_SUCCESS ||
         cublasSetStream(p->blas, s) != CUBLAS_STATUS_SUCCESS ||
         cudaMalloc(&p->w, bytes) != cudaSuccess) {
@@ -147,18 +164,24 @@ OcCudaPrefill *oc_prefill_create(size_t weights, unsigned width, unsigned tokens
     if (integer) {
         p->smooth = (float *)(p->w + weights);
         p->dw = p->smooth + width;
-        p->dx = p->dw + width;
-        p->qw = (int8_t *)(p->dx + tokens);
+        p->du = p->dw + width;
+        p->dx = p->du + width;
+        p->qw = (int8_t *)(p->dx + scale_count);
         p->qx = p->qw + weights;
     }
     return p;
 }
 
+bool oc_prefill_int8(const OcCudaPrefill *p, unsigned n)
+{
+    return p && p->qx && n >= Int8Min;
+}
+
 bool oc_prefill_cast(OcCudaPrefill *p, const float *x, void *half_x,
                      unsigned n, unsigned k)
 {
-    if (p->qx && n >= Int8Min) {
-        balance<<<k / 32, 512, 0, p->stream>>>(x, (__half *)half_x, p->smooth, n, k);
+    if (oc_prefill_int8(p, n)) {
+        balance<false><<<k / 32, 512, 0, p->stream>>>(x, (__half *)half_x, p->smooth, n, k);
         pack<false>((__half *)half_x, p->smooth, p->qx, p->dx, n, k, p->stream);
     } else {
         const size_t count = (size_t)n * k;
@@ -168,23 +191,43 @@ bool oc_prefill_cast(OcCudaPrefill *p, const float *x, void *half_x,
     return cudaGetLastError() == cudaSuccess;
 }
 
+/* Row-major X W^T is column-major W^T X; no explicit transposes. */
+static bool project_int8(OcCudaPrefill *p, const OcCudaWeight *w, float *dw,
+                         float *out, unsigned n)
+{
+    const unsigned m = w->rows, k = w->cols;
+    if ((size_t)m * k > p->capacity || !oc_prefill_expand(w, p->w, p->stream)) return false;
+    pack<true>(p->w, p->smooth, p->qw, dw, m, k, p->stream);
+    const int alpha = 1, beta = 0;
+    return cublasGemmEx(p->blas, CUBLAS_OP_T, CUBLAS_OP_N, m, n, k, &alpha,
+                        p->qw, CUDA_R_8I, k, p->qx, CUDA_R_8I, k, &beta, out,
+                        CUDA_R_32I, m, CUBLAS_COMPUTE_32I, CUBLAS_GEMM_DEFAULT)
+        == CUBLAS_STATUS_SUCCESS;
+}
+
+bool oc_prefill_swiglu(OcCudaPrefill *p, const OcCudaWeight *gate, const OcCudaWeight *up,
+                       float *g, float *u, void *half_x, unsigned n)
+{
+    if (!project_int8(p, gate, p->dw, g, n) || !project_int8(p, up, p->du, u, n))
+        return false;
+    const unsigned k = gate->rows;
+    const Gated ffn = {(const int *)g, (const int *)u, p->dw, p->du, p->dx};
+    balance<true><<<k / 32, 512, 0, p->stream>>>(nullptr, (__half *)half_x, p->smooth, n, k, ffn);
+    pack<false>((__half *)half_x, p->smooth, p->qx, p->dx, n, k, p->stream);
+    return cudaGetLastError() == cudaSuccess;
+}
+
 bool oc_prefill_gemm(OcCudaPrefill *p, const OcCudaWeight *w,
                      const void *half_x, float *out, unsigned n)
 {
     const unsigned m = w->rows, k = w->cols;
-    if ((size_t)m * k > p->capacity || !oc_prefill_expand(w, p->w, p->stream)) return false;
-    /* Row-major X W^T is column-major W^T X; no explicit transposes. */
-    if (p->qx && n >= Int8Min && m > 256) {
-        pack<true>(p->w, p->smooth, p->qw, p->dw, m, k, p->stream);
-        const int alpha = 1, beta = 0;
-        if (cublasGemmEx(p->blas, CUBLAS_OP_T, CUBLAS_OP_N, m, n, k, &alpha,
-                         p->qw, CUDA_R_8I, k, p->qx, CUDA_R_8I, k, &beta, out,
-                         CUDA_R_32I, m, CUBLAS_COMPUTE_32I, CUBLAS_GEMM_DEFAULT)
-            != CUBLAS_STATUS_SUCCESS) return false;
+    if (oc_prefill_int8(p, n) && m > 256) {
+        if (!project_int8(p, w, p->dw, out, n)) return false;
         rescale<<<dim3((m + 1023) / 1024, n), 256, 0, p->stream>>>(
             (float4 *)out, (float4 *)p->dw, p->dx, m / 4);
         return cudaGetLastError() == cudaSuccess;
     }
+    if ((size_t)m * k > p->capacity || !oc_prefill_expand(w, p->w, p->stream)) return false;
     const float alpha = 1, beta = 0;
     return cublasGemmEx(p->blas, CUBLAS_OP_T, CUBLAS_OP_N,
                         m, n, k, &alpha, p->w, CUDA_R_16F, k, half_x, CUDA_R_16F, k,

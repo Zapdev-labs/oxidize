@@ -827,14 +827,20 @@ static bool fast_layer(OcCudaContext *ctx, uint32_t l, uint32_t n_tok,
             embd, eps, ctx->norm_scale, embd);
     }
 
-    if (!fast_qx(ctx, x, embd, n_tok, s) ||
-        !fast_mv(ctx, &ctx->d_ffn_gate[l], x, ctx->d_bg, n_tok, s) ||
-        !fast_mv(ctx, &ctx->d_ffn_up[l], x, ctx->d_bu, n_tok, s))
-        return false;
-    k_f_swiglu<<<(n_tok * n_ff + block - 1) / block, block, 0, s>>>(
-        ctx->d_bg, ctx->d_bu, (size_t)n_tok * n_ff);
-    if (!fast_qx(ctx, ctx->d_bg, n_ff, n_tok, s) ||
-        !fast_mv(ctx, &ctx->d_ffn_down[l], ctx->d_bg, ctx->d_bnormed, n_tok, s))
+    if (!fast_qx(ctx, x, embd, n_tok, s)) return false;
+    if (oc_prefill_int8(ctx->prefill, n_tok)) {
+        if (!oc_prefill_swiglu(ctx->prefill, &ctx->d_ffn_gate[l], &ctx->d_ffn_up[l],
+                                ctx->d_bg, ctx->d_bu, ctx->d_xh, n_tok))
+            return false;
+    } else {
+        if (!fast_mv(ctx, &ctx->d_ffn_gate[l], x, ctx->d_bg, n_tok, s) ||
+            !fast_mv(ctx, &ctx->d_ffn_up[l], x, ctx->d_bu, n_tok, s))
+            return false;
+        k_f_swiglu<<<(n_tok * n_ff + block - 1) / block, block, 0, s>>>(
+            ctx->d_bg, ctx->d_bu, (size_t)n_tok * n_ff);
+        if (!fast_qx(ctx, ctx->d_bg, n_ff, n_tok, s)) return false;
+    }
+    if (!fast_mv(ctx, &ctx->d_ffn_down[l], ctx->d_bg, ctx->d_bnormed, n_tok, s))
         return false;
     if (fused) {
         const float *next = l + 1 < ctx->n_layer ? ctx->d_attn_norm[l + 1] : NULL;
@@ -1328,7 +1334,7 @@ extern "C" void oc_cuda_fast_attach(OcCudaContext *ctx)
     const size_t wide = wide_workspace(ctx);
     if (wide) {
         const unsigned tokens = ctx->glimmer_kv ? min(ctx->n_ctx, OC_GLIMMER_TILE) : 0;
-        ctx->prefill = oc_prefill_create(wide, max(embd, n_ff), tokens, s);
+        ctx->prefill = oc_prefill_create(wide, max(qd, max(embd, n_ff)), tokens, s);
     }
     const uint32_t T = min(ctx->n_ctx, ctx->prefill ? OC_GLIMMER_TILE : FAST_BATCH);
     const size_t attn_bytes = ctx->glimmer_kv ? oc_glimmer_attn_scratch(ctx->n_ctx)
