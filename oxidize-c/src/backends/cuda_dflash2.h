@@ -106,6 +106,9 @@ typedef struct OcDraftTree {
     uint32_t accepted;
 } OcDraftTree;
 
+/* Device regression used by --cuda-selftest without a checkpoint. */
+bool oc_draft_lookup_selftest(void);
+
 /* Select n nodes by cumulative conditional log-probability from raw target
  * head scores [n, vocab]. Slot zero is the anchor, not a proposed token. */
 OcError oc_draft_select(OcCudaDraft *draft, const float *d_logits,

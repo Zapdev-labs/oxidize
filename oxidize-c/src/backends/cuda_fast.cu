@@ -69,6 +69,13 @@ typedef struct {
     uint32_t pad;
 } OcFastState;
 
+/* A short exact continuation is cheap to check. Only widen after the
+ * entire first span was accepted. Stay on the same MMA arithmetic as a
+ * single target token, never the dynamically quantized prefill path. */
+constexpr unsigned LookupMatch = 8, LookupProbe = 32, LookupRows = 128;
+static_assert(LookupRows < OC_PREFILL_MIN && LookupRows + 2 <= FAST_RING_CAP);
+static_assert(OC_DRAFT_SLOTS <= LookupProbe);
+
 struct OcCudaSpec {
     OcCudaDraft *draft;
     const OcDFlash2Config *cfg;
@@ -76,9 +83,12 @@ struct OcCudaSpec {
     float *taps;          /* verification block, followed by the prompt window */
     float *prompt_taps;   /* preserved while rejected branches are compacted */
     uint32_t prompt_len;
-    float *logits;  /* reused for draft and target [block, vocab] */
+    float *logits;        /* reused for draft and target [capacity, vocab] */
     OcDraftTree *tree;
-    uint32_t result[OC_DFLASH2_MAX_BLOCK + 1]; /* count followed by winning IDs */
+    uint32_t capacity;
+    uint32_t *history;    /* current prompt + committed target tokens on device */
+    uint32_t match;       /* start of a continuation, zero for a draft tree */
+    uint32_t result[LookupRows + 2]; /* count, winning IDs, match at n + 1 */
     uint32_t next;
     OcTargetSampler *sampler;
     float temperature, top_p;
@@ -92,6 +102,7 @@ static void free_spec(OcCudaSpec *spec)
     oc_draft_destroy(spec->draft);
     oc_target_sampler_free(spec->sampler);
     cudaFree(spec->taps);
+    cudaFree(spec->history);
     cudaFree(spec->logits);
     cudaFree(spec->tree);
     free(spec);
@@ -633,29 +644,102 @@ __global__ void k_spec_first(const uint32_t *ring, OcFastState *st)
     st->step = 1;
 }
 
-__global__ void k_spec_noise(uint32_t *ids, uint32_t anchor, uint32_t mask)
+__global__ void k_spec_noise(uint32_t *ids, uint32_t anchor, uint32_t mask,
+                             const uint32_t *continuation)
 {
-    ids[threadIdx.x] = threadIdx.x ? mask : anchor;
+    const unsigned i = threadIdx.x;
+    ids[i] = i == 0 ? anchor : continuation ? continuation[i - 1] : mask;
+}
+
+/* Find the latest exact suffix with at least a probe's worth of known
+ * successors. Repeated matches are resolved deterministically. The search
+ * and the following D2H copy share the existing verification stream. */
+__global__ void k_spec_lookup(const uint32_t *history, unsigned pos, unsigned n,
+                              uint32_t *result)
+{
+    const unsigned length = pos + result[0] + 1;
+    const unsigned end = blockIdx.x * blockDim.x + threadIdx.x + LookupMatch;
+    if (end + LookupProbe > length) return;
+    #pragma unroll
+    for (unsigned i = 1; i <= LookupMatch; i++)
+        if (history[end - i] != history[length - i]) return;
+    atomicMax(result + n + 1, end);
 }
 
 /* Follow only edges matching the target's prediction. At the first miss
  * the last target token is the next anchor. A path is strictly increasing,
  * so compacting predictions in place never destroys a future source. */
 __global__ void k_spec_accept(const uint32_t *ids, uint32_t n, uint32_t *result,
-                              uint32_t pos, OcFastState *st, OcDraftTree *tree)
+                              uint32_t pos, OcFastState *st, OcDraftTree *tree,
+                              uint32_t *history)
 {
-    unsigned node = 0, count = 1;
-    for (unsigned i = 1; i < n; i++) {
-        if (tree->depth[i] != count || tree->path[i][count - 1] != node ||
-            ids[i] != result[count]) continue;
-        node = i;
-        result[++count] = result[i + 1];
+    unsigned count = 1;
+    if (tree) {
+        unsigned node = 0;
+        for (unsigned i = 1; i < n; i++) {
+            if (tree->depth[i] != count || tree->path[i][count - 1] != node ||
+                ids[i] != result[count]) continue;
+            node = i;
+            result[++count] = result[i + 1];
+        }
+        tree->accepted = node;
+    } else {
+        /* A linear continuation has no alternative branches. The target
+         * correction at the first mismatch is already in result[count]. */
+        while (count < n && ids[count] == result[count]) count++;
     }
-    if (tree) tree->accepted = node;
+    if (history) {
+        history[pos] = ids[0];
+        for (unsigned i = 1; i <= count; i++) history[pos + i] = result[i];
+    }
+    result[n + 1] = 0;
     result[0] = count;
     st->token = result[count];
     st->pos = pos + count;
     st->step = 0;
+}
+
+bool oc_draft_lookup_selftest(void)
+{
+    constexpr unsigned pos = 320, n = LookupRows;
+    struct Fixture {
+        OcFastState state;
+        uint32_t history[pos + n + 1], ids[n], result[n + 2];
+    };
+    Fixture *d = nullptr;
+    if (cudaMalloc(&d, sizeof(Fixture)) != cudaSuccess) return false;
+    bool ok = true;
+    /* A later match after a rejected ID must not resurrect the suffix.
+     * A fully accepted run must retain its target-predicted bonus token. */
+    const unsigned counts[] = {1, LookupMatch + 1, n - 1, n};
+    for (unsigned count : counts) {
+        Fixture h = {};
+        for (unsigned i = 0; i <= n; i++) h.result[i] = 1000 + i;
+        for (unsigned i = 0; i < n; i++) h.ids[i] = h.result[i];
+        if (count < n) h.ids[count] = 42;
+        const unsigned expected = count < LookupMatch ? 0 : min(pos, pos + count + 1 - LookupProbe);
+        if (expected) {
+            /* The second occurrence is the latest eligible one in the prompt. */
+            for (unsigned i = 0; i < LookupMatch; i++) {
+                h.history[i] = h.result[count - LookupMatch + 1 + i];
+                h.history[expected - LookupMatch + i] = h.history[i];
+            }
+        }
+        if (cudaMemcpy(d, &h, sizeof(h), cudaMemcpyHostToDevice) != cudaSuccess) {
+            ok = false;
+            break;
+        }
+        k_spec_accept<<<1, 1>>>(d->ids, n, d->result, pos, &d->state, nullptr, d->history);
+        k_spec_lookup<<<2, 256>>>(d->history, pos, n, d->result);
+        ok = cudaMemcpy(&h, d, sizeof(h), cudaMemcpyDeviceToHost) == cudaSuccess &&
+             h.result[0] == count && h.result[n + 1] == expected &&
+             h.state.pos == pos + count && h.state.token == 1000 + count &&
+             h.history[pos + count] == h.state.token &&
+             (count == n || h.history[pos + count + 1] == 0);
+        if (!ok) break;
+    }
+    cudaFree(d);
+    return ok;
 }
 
 /* Gather the accepted path into contiguous KV and hidden rows. Each thread
@@ -757,7 +841,7 @@ static bool fast_submit_head(OcCudaContext *ctx, cudaStream_t s, bool argmax,
  * position and one row per token. Both paths use exactly the same layer. */
 static bool fast_layer(OcCudaContext *ctx, uint32_t l, uint32_t n_tok,
                        uint32_t pos0, const OcFastState *st, cudaStream_t s,
-                       const OcDraftTree *tree)
+                       const OcDraftTree *tree, bool linear)
 {
     const uint32_t embd = ctx->n_embd;
     const uint32_t hd = ctx->head_dim;
@@ -812,8 +896,13 @@ static bool fast_layer(OcCudaContext *ctx, uint32_t l, uint32_t n_tok,
 
         const uint32_t window = ctx->l_sliding ? ctx->l_sliding[l] : 0u;
         if (ctx->glimmer_kv) {
-            oc_glimmer_attn(ctx->d_bq, kkl, vvl, ctx->d_battn, n_tok, pos0,
-                            st ? &st->pos : NULL, window, span.mask, tree, ctx->d_bscores, s);
+            /* Reuse the verifier's split-KV scratch and reduction order.
+             * A single wide attention launch would use prefill arithmetic. */
+            const unsigned tile = linear ? OC_DRAFT_SLOTS : n_tok;
+            for (unsigned i = 0; i < n_tok; i += tile)
+                oc_glimmer_attn(ctx->d_bq + i * qd, kkl, vvl, ctx->d_battn + i * qd,
+                                min(tile, n_tok - i), pos0 + i, st ? &st->pos : NULL,
+                                window, span.mask, tree, ctx->d_bscores, s);
         } else {
             const size_t nsc = ctx->n_ctx <= FAST_ATTN_SMEM_SCORE_CAP
                              ? ctx->n_ctx : 0u;
@@ -900,14 +989,14 @@ static bool fast_layer(OcCudaContext *ctx, uint32_t l, uint32_t n_tok,
 static bool fast_body(OcCudaContext *ctx, uint32_t n, uint32_t pos0,
                       const OcFastState *st, cudaStream_t s,
                       float *taps = NULL, uint32_t first = 0,
-                      const OcDraftTree *tree = NULL)
+                      const OcDraftTree *tree = NULL, bool linear = false)
 {
     if (ctx->glimmer)
         k_f_rmsnorm<<<dim3(1, n), FAST_BLOCK, FAST_BLOCK * sizeof(float), s>>>(
             ctx->d_bx, NULL, ctx->d_bx, ctx->n_embd, ctx->rms_norm_eps, 1.0f,
             ctx->n_embd);
     for (uint32_t l = 0; l < ctx->n_layer; l++) {
-        if (!fast_layer(ctx, l, n, pos0, st, s, tree)) return false;
+        if (!fast_layer(ctx, l, n, pos0, st, s, tree, linear)) return false;
         if (!taps || pos0 + n <= first) continue;
         const OcDFlash2Config *cfg = ctx->spec->cfg;
         const size_t nt = cfg->n_target_layer_ids;
@@ -1116,13 +1205,20 @@ extern "C" OcError oc_cuda_enable_dflash2(OcCudaContext *ctx, const char *dir,
     spec->cfg = cfg;
     spec->block = block;
     const size_t width = cfg->n_target_layer_ids * ctx->n_embd;
+    const bool lookup = block == OC_DRAFT_SLOTS && ctx->d_output.tiled &&
+                        cfg->sliding_window >= LookupRows && ctx->fast_batch >= LookupRows;
+    const size_t capacity = spec->capacity = lookup ? LookupRows : block;
+    /* The last target prediction is allowed to land just beyond the
+     * final KV row. No new forward pass will be run there. */
+    const size_t history_bytes = ((size_t)ctx->n_ctx + 1) * sizeof(uint32_t);
     if (cudaMalloc(&spec->tree, sizeof(OcDraftTree)) != cudaSuccess ||
-        cudaMalloc(&spec->taps, (cfg->sliding_window + block) * width * sizeof(float)) != cudaSuccess ||
-        cudaMalloc(&spec->logits, (size_t)block * ctx->vocab_size * sizeof(float)) != cudaSuccess) {
+        (lookup && cudaMalloc(&spec->history, history_bytes) != cudaSuccess) ||
+        cudaMalloc(&spec->taps, (cfg->sliding_window + capacity) * width * sizeof(float)) != cudaSuccess ||
+        cudaMalloc(&spec->logits, capacity * ctx->vocab_size * sizeof(float)) != cudaSuccess) {
         free_spec(spec);
         return OC_ERR_OOM;
     }
-    spec->prompt_taps = spec->taps + block * width;
+    spec->prompt_taps = spec->taps + capacity * width;
     ctx->spec = spec;
     oc_log(OC_LOG_INFO, "cuda: DFlash2 enabled, block=%u, context window=%zu",
            block, cfg->sliding_window);
@@ -1164,9 +1260,19 @@ static OcError verify_block(OcCudaContext *ctx, uint32_t anchor,
         OcError e = oc_draft_append(spec->draft, spec->taps, pos - previous, previous);
         if (e != OC_OK) return e;
     }
-    OcDraftTree *tree = n > 1 ? spec->tree : nullptr;
-    k_spec_noise<<<1, n, 0, s>>>(ids, anchor, spec->cfg->mask_token_id);
-    if (n > 1) {
+    uint32_t *history = spec->temperature == 0 && spec->prompt_len ? spec->history : nullptr;
+    const bool linear = history && spec->match && n > spec->block;
+    if (linear) {
+        /* Only a full probe can promote a match to a longer burst. */
+        const unsigned limit = previous >= LookupProbe ? LookupRows : LookupProbe;
+        n = min(n, min(limit, pos + 2 - spec->match));
+    } else {
+        n = min(n, spec->block);
+    }
+    OcDraftTree *tree = !linear && n > 1 ? spec->tree : nullptr;
+    k_spec_noise<<<1, n, 0, s>>>(ids, anchor, spec->cfg->mask_token_id,
+                                  linear ? history + spec->match : nullptr);
+    if (tree) {
         /* The assistant consumes raw input embeddings and the unscaled head.
          * Glimmer's weightless embedding norm belongs to the target only. */
         if (!oc_cuda_mmq_get_row_batch(emb->qtype, emb->data, ids, ctx->d_bx, d, d, n, s))
@@ -1180,7 +1286,7 @@ static OcError verify_block(OcCudaContext *ctx, uint32_t anchor,
         if (e != OC_OK) return e;
     }
     if (!oc_cuda_mmq_get_row_batch(emb->qtype, emb->data, ids, ctx->d_bx, d, d, n, s) ||
-        !fast_body(ctx, n, pos, NULL, s, spec->taps, pos, tree))
+        !fast_body(ctx, n, pos, NULL, s, spec->taps, pos, tree, linear))
         return OC_ERR_BACKEND;
     k_f_rmsnorm<<<dim3(1, n), FAST_BLOCK, FAST_BLOCK * sizeof(float), s>>>(
         ctx->d_bx, ctx->d_final_norm, ctx->d_bnormed, d,
@@ -1200,7 +1306,7 @@ static OcError verify_block(OcCudaContext *ctx, uint32_t anchor,
             spec->logits, v, ctx->d_fast_ring + 1, NULL);
     }
     k_spec_accept<<<1, 1, 0, s>>>(ids, n, ctx->d_fast_ring, pos,
-                                   (OcFastState *)ctx->d_fast_state, tree);
+                                   (OcFastState *)ctx->d_fast_state, tree, history);
     if (tree) {
         const unsigned width = spec->cfg->n_target_layer_ids * d / 4;
         const unsigned threads = max(ctx->n_layer * 32, width);
@@ -1208,9 +1314,12 @@ static OcError verify_block(OcCudaContext *ctx, uint32_t anchor,
             tree, (uint4 *)ctx->d_kv_k, (uint4 *)ctx->d_kv_v, ctx->d_glimmer_kv, pos,
             ctx->n_layer, (float4 *)spec->taps, width);
     }
+    if (history)
+        k_spec_lookup<<<(pos + n + 256) / 256, 256, 0, s>>>(history, pos, n, ctx->d_fast_ring);
     if (cudaGetLastError() != cudaSuccess ||
-        oc_cuda_fast_take(ctx, n + 1, spec->result) != OC_OK)
+        oc_cuda_fast_take(ctx, n + 2, spec->result) != OC_OK)
         return OC_ERR_BACKEND;
+    spec->match = spec->result[n + 1];
     spec->next = 1;
     ctx->verify_steps++;
     return OC_OK;
@@ -1226,7 +1335,7 @@ extern "C" OcError oc_cuda_fast_next(OcCudaContext *ctx, uint32_t pos,
         return e == OC_OK ? oc_cuda_fast_take(ctx, 1, token) : e;
     }
     if (spec->next > spec->result[0]) {
-        const uint32_t n = min(spec->block, min(remaining, ctx->n_ctx - pos));
+        const uint32_t n = min(remaining, ctx->n_ctx - pos);
         OcError e = verify_block(ctx, *token, pos, n);
         if (e != OC_OK) return e;
     }
@@ -1262,7 +1371,7 @@ extern "C" size_t oc_cuda_fast_reusable(const OcCudaContext *ctx, size_t common,
 
     /* Even rejected tree slots have written physical KV rows. Every
      * local layer must still contain the oldest key the suffix can see. */
-    const size_t end = high_water + (ctx->spec ? ctx->spec->block : 0);
+    const size_t end = high_water + (ctx->spec ? ctx->spec->capacity : 0);
     for (unsigned l = 0; l < ctx->n_layer; l++) {
         const unsigned mask = ctx->glimmer_kv[l].mask;
         if (mask == UINT32_MAX) continue;
@@ -1290,7 +1399,8 @@ extern "C" OcError oc_cuda_fast_prefill(OcCudaContext *ctx,
     const uint32_t block = FAST_BLOCK;
     const uint32_t T = ctx->fast_batch;
     const uint32_t end = pos0 + (uint32_t)n_ids;
-    const bool resume = spec && pos0 && pos0 <= spec->prompt_len &&
+    const bool known_prefix = spec && pos0 <= spec->prompt_len;
+    const bool resume = known_prefix && pos0 &&
         spec->prompt_len < OC_PREFILL_MIN && end < OC_PREFILL_MIN &&
         spec->prompt_len <= spec->cfg->sliding_window && end <= spec->cfg->sliding_window;
     const uint32_t available = replay || resume ? end : (uint32_t)n_ids;
@@ -1304,7 +1414,8 @@ extern "C" OcError oc_cuda_fast_prefill(OcCudaContext *ctx,
                                        ? (n_ids - base) : T);
         const uint32_t p0 = pos0 + (uint32_t)base;
 
-        if (cudaMemcpyAsync(ctx->d_bprompt, ids + base,
+        uint32_t *input = spec && spec->history ? spec->history + p0 : ctx->d_bprompt;
+        if (cudaMemcpyAsync(input, ids + base,
                             tn * sizeof(uint32_t),
                             cudaMemcpyHostToDevice, s) != cudaSuccess)
             return OC_ERR_BACKEND;
@@ -1313,13 +1424,13 @@ extern "C" OcError oc_cuda_fast_prefill(OcCudaContext *ctx,
         const OcCudaWeight *emb = &ctx->d_tok_embeddings;
         if (emb->packed) {
             if (!oc_cuda_mmq_get_row_batch(emb->qtype, emb->data,
-                                           ctx->d_bprompt, ctx->d_bx,
+                                           input, ctx->d_bx,
                                            embd, embd, tn, s))
                 return OC_ERR_BACKEND;
         } else {
             dim3 grid((embd + block - 1) / block, tn);
             k_f_embed_f32_batch<<<grid, block, 0, s>>>(
-                (const float *)emb->data, ctx->d_bprompt, ctx->d_bx,
+                (const float *)emb->data, input, ctx->d_bx,
                 embd, embd);
         }
 
@@ -1329,6 +1440,7 @@ extern "C" OcError oc_cuda_fast_prefill(OcCudaContext *ctx,
 
     if (spec) {
         spec->result[0] = 0;
+        spec->match = 0;
         spec->next = 1;
         OcError e = oc_draft_append(spec->draft, spec->prompt_taps, first, keep);
         if (e != OC_OK) return e;
@@ -1350,7 +1462,7 @@ extern "C" OcError oc_cuda_fast_prefill(OcCudaContext *ctx,
                                  ctx->d_bx + ((n_ids - 1u) % T) * embd)) {
         return OC_ERR_BACKEND;
     }
-    if (spec && !draw && (!first || keep == spec->cfg->sliding_window))
+    if (known_prefix && !draw && (!first || keep == spec->cfg->sliding_window))
         spec->prompt_len = end;
     if (draw) {
         spec->origin = pos0 + (uint32_t)n_ids;

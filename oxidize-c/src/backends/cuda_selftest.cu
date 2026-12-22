@@ -255,6 +255,8 @@ OcError oc_cuda_selftest(void)
     if (oc_verify_supported()) {
         if (!st_draft_quantization()) return st_fail("four-bit draft weights");
         fprintf(stderr, "cuda-selftest: BF16 to four-bit assistant tiles OK\n");
+        if (!oc_draft_lookup_selftest()) return st_fail("continuation verification");
+        fprintf(stderr, "cuda-selftest: history lookup, correction and final bonus token OK\n");
         if (!st_target_sample()) return st_fail("target sampling");
         fprintf(stderr, "cuda-selftest: target top-k + nucleus, partial CDF and tree RNG OK\n");
         if (!st_glimmer_attention()) return st_fail("Glimmer attention");
