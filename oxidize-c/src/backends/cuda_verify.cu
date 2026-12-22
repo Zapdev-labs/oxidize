@@ -119,37 +119,70 @@ __device__ __forceinline__ void accumulate(Fragment<uint4> a, const Inputs &x,
     acc.w += w * (s.x * lo.w + s.y * hi.w);
 }
 
-template<class Tile, int W, int N>
-__global__ void project(const Tile *__restrict__ a, const Inputs *__restrict__ b,
-                        float *out, unsigned n, unsigned groups, unsigned stride)
+/* M adjacent output tiles share each activation fragment; N token tiles
+ * share a weight fragment. Keep W and the reduction order independent of
+ * both dimensions. Reuse one shared plane to bound the CTA footprint. */
+template<class Tile, int W, int N, int M = 1, int Unroll = 4>
+__device__ __forceinline__ void project_rows(const Tile *__restrict__ a,
+    const Inputs *__restrict__ b, float *out, unsigned n, unsigned groups,
+    unsigned stride, float4 parts[][N][32])
 {
     const unsigned lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
-    /* Schedule adjacent token tiles against the same weights. In a short
-     * prompt the next CTA can now hit L2 instead of rereading the matrix. */
-    const unsigned row = blockIdx.y * 16 + (lane >> 2);
+    const unsigned row = blockIdx.y * M * 16 + (lane >> 2);
     const unsigned base = blockIdx.x * N;
-    float4 acc[N] = {};
-    #pragma unroll 4
+    const Tile *weights = a + blockIdx.y * M * (groups / 8);
+    const Inputs *x = b + base * groups;
+    float4 acc[M][N] = {};
+    #pragma unroll Unroll
     for (unsigned g = warp; g < groups; g += W) {
-        const auto tile = fragment(a[(blockIdx.y * groups + g) / 8], g & 7, lane);
         #pragma unroll
-        for (unsigned t = 0; t < N; t++)
-            accumulate(tile, b[(base+t)*groups + g], lane, acc[t]);
+        for (unsigned m = 0; m < M; m++) {
+            const auto tile = fragment(weights[(m * groups + g) / 8], g & 7, lane);
+            #pragma unroll
+            for (unsigned t = 0; t < N; t++)
+                accumulate(tile, x[t * groups + g], lane, acc[m][t]);
+        }
     }
+    #pragma unroll
+    for (unsigned m = 0; m < M; m++) {
+        if (m) __syncthreads();
+        #pragma unroll
+        for (unsigned t = 0; t < N; t++) parts[warp][t][lane] = acc[m][t];
+        __syncthreads();
+        if (warp >= N) continue;
+        float4 v = parts[0][warp][lane];
+        #pragma unroll
+        for (unsigned w = 1; w < W; w++) {
+            const float4 p = parts[w][warp][lane];
+            v.x += p.x; v.y += p.y; v.z += p.z; v.w += p.w;
+        }
+        const unsigned t = (base + warp)*8 + (lane & 3)*2;
+        const unsigned r = row + m * 16;
+        if (t < n) { out[t*stride + r] = v.x; out[t*stride + r + 8] = v.z; }
+        if (t+1 < n) { out[(t+1)*stride + r] = v.y; out[(t+1)*stride + r + 8] = v.w; }
+    }
+}
+
+template<class Tile, int W, int N, int M = 1, int Unroll = 4>
+__global__ __launch_bounds__(32 * W)
+void project(const Tile *__restrict__ a, const Inputs *__restrict__ b,
+             float *out, unsigned n, unsigned groups, unsigned stride)
+{
     __shared__ float4 parts[W][N][32];
-    #pragma unroll
-    for (unsigned t = 0; t < N; t++) parts[warp][t][lane] = acc[t];
-    __syncthreads();
-    if (warp >= N) return;
-    float4 v = parts[0][warp][lane];
-    #pragma unroll
-    for (unsigned w = 1; w < W; w++) {
-        const float4 p = parts[w][warp][lane];
-        v.x += p.x; v.y += p.y; v.z += p.z; v.w += p.w;
-    }
-    const unsigned t = (base + warp)*8 + (lane & 3)*2;
-    if (t < n) { out[t*stride + row] = v.x; out[t*stride + row + 8] = v.z; }
-    if (t+1 < n) { out[(t+1)*stride + row] = v.y; out[(t+1)*stride + row + 8] = v.w; }
+    project_rows<Tile,W,N,M,Unroll>(a, b, out, n, groups, stride, parts);
+}
+
+/* Each 256-row GQA projection alone has only 16 CTAs. Schedule both in
+ * one grid, retaining separate output strides and the same K reduction. */
+template<class V>
+__global__ void project_kv(const Q4Tile *k, const V *v, const Inputs *x,
+                           float *keys, float *values, unsigned n, unsigned groups)
+{
+    __shared__ float4 parts[16][2][32];
+    if (!blockIdx.z)
+        project_rows<Q4Tile,16,2>(k, x, keys, n, groups, 256, parts);
+    else
+        project_rows<V,16,2>(v, x, values, n, groups, 256, parts);
 }
 
 /* One warp per token and 32 columns. Match k_mmq_quant_x's reduction order
@@ -418,13 +451,25 @@ void launch_pack(const OcCudaWeight *w, const float4 *s, char4 *out, float *dw, 
         pack_int8<Tile,wide><<<w->rows / 2, PackThreads, 0, stream>>>(tiles, s, out, dw, w->cols);
 }
 
+constexpr unsigned ReuseMin = 49;
+
 template<class Tile, int W>
 void launch(const OcCudaWeight *w, const Inputs *b, float *out, uint32_t n, cudaStream_t s)
 {
     const Tile *a = (const Tile *)w->data;
     const dim3 grid((n+15)/16, w->rows/16);
-    if (n <= 8) project<Tile,W,1><<<grid,32*W,0,s>>>(a,b,out,n,w->cols/32,w->rows);
-    else project<Tile,W,2><<<grid,32*W,0,s>>>(a,b,out,n,w->cols/32,w->rows);
+    if (n <= 8) {
+        project<Tile,W,1><<<grid,32*W,0,s>>>(a,b,out,n,w->cols/32,w->rows);
+    } else if (n >= ReuseMin && w->rows >= 1024 && !(w->rows % 64)) {
+        constexpr unsigned M = sizeof(Tile) == sizeof(Q4Tile) ? 4 : 2;
+        const dim3 wide((n+31)/32, w->rows/(16*M));
+        project<Tile,W,4,M,1><<<wide,32*W,0,s>>>(a,b,out,n,w->cols/32,w->rows);
+    } else if (w->rows >= 16384 && !(w->rows % 32) && w->cols <= 8192) {
+        const dim3 pair(grid.x, grid.y / 2);
+        project<Tile,W,2,2,2><<<pair,32*W,0,s>>>(a,b,out,n,w->cols/32,w->rows);
+    } else {
+        project<Tile,W,2><<<grid,32*W,0,s>>>(a,b,out,n,w->cols/32,w->rows);
+    }
 }
 } // namespace
 
@@ -502,8 +547,27 @@ bool oc_verify_inputs(const float *x, void *out, uint32_t tokens,
                       uint32_t cols, cudaStream_t s)
 {
     const unsigned groups = cols/32;
-    const unsigned tiles = tokens <= 8 ? 1 : 2*((tokens+15)/16);
+    const unsigned tiles = tokens <= 8 ? 1 : tokens < ReuseMin
+        ? 2*((tokens+15)/16) : 4*((tokens+31)/32);
     pack_inputs<<<dim3(groups,tiles),256,0,s>>>(x, (Inputs *)out, groups, tokens);
+    return cudaGetLastError() == cudaSuccess;
+}
+
+bool oc_verify_kv(const OcCudaWeight *k, const OcCudaWeight *v, const void *x,
+                  float *keys, float *values, uint32_t tokens, cudaStream_t s)
+{
+    if (tokens <= 8 || k->rows != 256 || v->rows != 256 || k->qtype == OC_QUANT_Q6_K)
+        return oc_verify_project(k, x, keys, tokens, s) &&
+               oc_verify_project(v, x, values, tokens, s);
+    const dim3 grid((tokens + 15) / 16, 16, 2);
+    const Q4Tile *a = (const Q4Tile *)k->data;
+    const Inputs *b = (const Inputs *)x;
+    if (v->qtype == OC_QUANT_Q6_K)
+        project_kv<<<grid,512,0,s>>>(a, (const Q6Tile *)v->data, b,
+                                     keys, values, tokens, k->cols/32);
+    else
+        project_kv<<<grid,512,0,s>>>(a, (const Q4Tile *)v->data, b,
+                                     keys, values, tokens, k->cols/32);
     return cudaGetLastError() == cudaSuccess;
 }
 

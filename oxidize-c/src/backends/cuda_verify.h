@@ -19,8 +19,12 @@ bool oc_verify_expand(const OcCudaWeight *w, void *out, cudaStream_t stream);
 bool oc_verify_pack_int8(const OcCudaWeight *w, const float *smooth, int8_t *out,
                          float *scales, cudaStream_t stream);
 /* Reuse the half-activation arena: each group of 8 x 32 inputs packs into
- * 320 bytes, versus 512 as half. Round token capacity up to 16. */
+ * 320 bytes, versus 512 as half. Round arena capacity up to 16 tokens;
+ * even a 32-token tile at 49+ tokens still fits in that allocation. */
 bool oc_verify_inputs(const float *x, void *out, uint32_t tokens,
                       uint32_t cols, cudaStream_t stream);
 bool oc_verify_project(const OcCudaWeight *w, const void *x, float *out,
                        uint32_t tokens, cudaStream_t stream);
+/* Project the same packed input into the two GQA caches. */
+bool oc_verify_kv(const OcCudaWeight *k, const OcCudaWeight *v, const void *x,
+                  float *keys, float *values, uint32_t tokens, cudaStream_t stream);

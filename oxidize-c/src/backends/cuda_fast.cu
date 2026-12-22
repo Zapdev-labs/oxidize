@@ -73,7 +73,9 @@ struct OcCudaSpec {
     OcCudaDraft *draft;
     const OcDFlash2Config *cfg;
     uint32_t block;
-    float *taps;    /* [window, taps, hidden] for prefill or verification */
+    float *taps;          /* verification block, followed by the prompt window */
+    float *prompt_taps;   /* preserved while rejected branches are compacted */
+    uint32_t prompt_len;
     float *logits;  /* reused for draft and target [block, vocab] */
     OcDraftTree *tree;
     uint32_t result[OC_DFLASH2_MAX_BLOCK + 1]; /* count followed by winning IDs */
@@ -772,10 +774,15 @@ static bool fast_layer(OcCudaContext *ctx, uint32_t l, uint32_t n_tok,
 
     const float *x = ctx->d_bnormed;
     if (!fast_qx(ctx, x, embd, n_tok, s) ||
-        !fast_mv(ctx, &ctx->d_attn_q[l], x, ctx->d_bq, n_tok, s) ||
-        !fast_mv(ctx, &ctx->d_attn_k[l], x, ctx->d_bk, n_tok, s) ||
-        !fast_mv(ctx, &ctx->d_attn_v[l], x, ctx->d_bv, n_tok, s))
+        !fast_mv(ctx, &ctx->d_attn_q[l], x, ctx->d_bq, n_tok, s))
         return false;
+    if (ctx->d_output.tiled && n_tok < OC_PREFILL_MIN) {
+        if (!oc_verify_kv(&ctx->d_attn_k[l], &ctx->d_attn_v[l], ctx->d_xh,
+                          ctx->d_bk, ctx->d_bv, n_tok, s)) return false;
+    } else if (!fast_mv(ctx, &ctx->d_attn_k[l], x, ctx->d_bk, n_tok, s) ||
+               !fast_mv(ctx, &ctx->d_attn_v[l], x, ctx->d_bv, n_tok, s)) {
+        return false;
+    }
     {
         dim3 grid(nh + nkv, n_tok);
         k_f_rope_qk<<<grid, block, block * sizeof(float), s>>>(
@@ -890,7 +897,7 @@ static bool fast_layer(OcCudaContext *ctx, uint32_t l, uint32_t n_tok,
  * SafeTensors config index decoder block outputs, not the embedding input. */
 static bool fast_body(OcCudaContext *ctx, uint32_t n, uint32_t pos0,
                       const OcFastState *st, cudaStream_t s,
-                      OcCudaSpec *spec = NULL, uint32_t first = 0,
+                      float *taps = NULL, uint32_t first = 0,
                       const OcDraftTree *tree = NULL)
 {
     if (ctx->glimmer)
@@ -899,13 +906,14 @@ static bool fast_body(OcCudaContext *ctx, uint32_t n, uint32_t pos0,
             ctx->n_embd);
     for (uint32_t l = 0; l < ctx->n_layer; l++) {
         if (!fast_layer(ctx, l, n, pos0, st, s, tree)) return false;
-        if (!spec || pos0 + n <= first) continue;
-        const size_t nt = spec->cfg->n_target_layer_ids;
+        if (!taps || pos0 + n <= first) continue;
+        const OcDFlash2Config *cfg = ctx->spec->cfg;
+        const size_t nt = cfg->n_target_layer_ids;
         for (size_t k = 0; k < nt; k++) {
-            if (l != spec->cfg->target_layer_ids[k]) continue;
+            if (l != cfg->target_layer_ids[k]) continue;
             const size_t start = max(pos0, first);
             const size_t row = ctx->n_embd * sizeof(float);
-            float *dst = spec->taps + ((start - first) * nt + k) * ctx->n_embd;
+            float *dst = taps + ((start - first) * nt + k) * ctx->n_embd;
             if (cudaMemcpy2DAsync(dst, row * nt, ctx->d_bx + (start - pos0) * ctx->n_embd,
                                   row, row, pos0 + n - start, cudaMemcpyDeviceToDevice,
                                   s) != cudaSuccess) return false;
@@ -1105,11 +1113,12 @@ extern "C" OcError oc_cuda_enable_dflash2(OcCudaContext *ctx, const char *dir,
     spec->block = block;
     const size_t width = cfg->n_target_layer_ids * ctx->n_embd;
     if (cudaMalloc(&spec->tree, sizeof(OcDraftTree)) != cudaSuccess ||
-        cudaMalloc(&spec->taps, cfg->sliding_window * width * sizeof(float)) != cudaSuccess ||
+        cudaMalloc(&spec->taps, (cfg->sliding_window + block) * width * sizeof(float)) != cudaSuccess ||
         cudaMalloc(&spec->logits, (size_t)block * ctx->vocab_size * sizeof(float)) != cudaSuccess) {
         free_spec(spec);
         return OC_ERR_OOM;
     }
+    spec->prompt_taps = spec->taps + block * width;
     ctx->spec = spec;
     oc_log(OC_LOG_INFO, "cuda: DFlash2 enabled, block=%u, context window=%zu",
            block, cfg->sliding_window);
@@ -1167,7 +1176,7 @@ static OcError verify_block(OcCudaContext *ctx, uint32_t anchor,
         if (e != OC_OK) return e;
     }
     if (!oc_cuda_mmq_get_row_batch(emb->qtype, emb->data, ids, ctx->d_bx, d, d, n, s) ||
-        !fast_body(ctx, n, pos, NULL, s, spec, pos, tree))
+        !fast_body(ctx, n, pos, NULL, s, spec->taps, pos, tree))
         return OC_ERR_BACKEND;
     k_f_rmsnorm<<<dim3(1, n), FAST_BLOCK, FAST_BLOCK * sizeof(float), s>>>(
         ctx->d_bx, ctx->d_final_norm, ctx->d_bnormed, d,
@@ -1225,11 +1234,20 @@ extern "C" size_t oc_cuda_fast_reusable(const OcCudaContext *ctx, size_t common,
                                          size_t n_ids, size_t high_water)
 {
     if (!ctx || !ctx->glimmer_kv || !ctx->fast_batch) return 0;
-    /* Prompt quantization uses whole-tile statistics. Never reuse a
-     * partial tile, and recompute enough taps to reseed the draft ring. */
-    const size_t refresh = ctx->spec ? ctx->spec->cfg->sliding_window : 1;
-    if (n_ids <= refresh) return 0;
-    const size_t pos = min(common, n_ids - refresh) / ctx->fast_batch * ctx->fast_batch;
+    /* Narrow projections reduce each token independently. Keep at least
+     * one new row for the head. Rebuild the assistant from the preserved
+     * prompt taps, never from speculative KV or a previous answer. */
+    size_t pos;
+    if (ctx->spec && ctx->d_output.tiled && ctx->spec->prompt_len < OC_PREFILL_MIN &&
+        n_ids && n_ids < OC_PREFILL_MIN && n_ids <= ctx->spec->cfg->sliding_window) {
+        pos = min(min(common, n_ids - 1), (size_t)ctx->spec->prompt_len);
+    } else {
+        /* Wide quantization can use whole-tile statistics. Only reuse
+         * complete tiles and replay enough taps to seed the draft ring. */
+        const size_t refresh = ctx->spec ? ctx->spec->cfg->sliding_window : 1;
+        if (n_ids <= refresh) return 0;
+        pos = min(common, n_ids - refresh) / ctx->fast_batch * ctx->fast_batch;
+    }
     if (!pos) return 0;
 
     /* Even rejected tree slots have written physical KV rows. Every
@@ -1260,9 +1278,14 @@ extern "C" OcError oc_cuda_fast_prefill(OcCudaContext *ctx,
     const uint32_t block = FAST_BLOCK;
     const uint32_t T = ctx->fast_batch;
     OcCudaSpec *spec = emit_first ? ctx->spec : NULL;
-    const uint32_t keep = spec && n_ids > spec->cfg->sliding_window
+    const uint32_t end = pos0 + (uint32_t)n_ids;
+    const bool resume = spec && pos0 && pos0 <= spec->prompt_len &&
+        spec->prompt_len < OC_PREFILL_MIN && end < OC_PREFILL_MIN &&
+        end <= spec->cfg->sliding_window;
+    const uint32_t keep = resume ? end : spec && n_ids > spec->cfg->sliding_window
         ? (uint32_t)spec->cfg->sliding_window : (uint32_t)n_ids;
-    const uint32_t first = pos0 + (uint32_t)n_ids - keep;
+    const uint32_t first = end - keep;
+    if (ctx->spec) ctx->spec->prompt_len = 0;
     ctx->verify_steps = 0;
 
     for (size_t base = 0; base < n_ids; base += T) {
@@ -1289,14 +1312,16 @@ extern "C" OcError oc_cuda_fast_prefill(OcCudaContext *ctx,
                 embd, embd);
         }
 
-        if (!fast_body(ctx, tn, p0, NULL, s, spec, first)) return OC_ERR_BACKEND;
+        if (!fast_body(ctx, tn, p0, NULL, s, spec ? spec->prompt_taps : NULL, first))
+            return OC_ERR_BACKEND;
     }
 
     if (spec) {
         spec->result[0] = 0;
         spec->next = 1;
-        OcError e = oc_draft_append(spec->draft, spec->taps, first, keep);
+        OcError e = oc_draft_append(spec->draft, spec->prompt_taps, first, keep);
         if (e != OC_OK) return e;
+        spec->prompt_len = end;
     }
 
     /* Seed the decode state: pos = pos0 + n_ids - 1, so the argmax's pos++

@@ -494,7 +494,7 @@ OcError oc_cuda_selftest(void)
 
     /* ── Q4_K + Q6_K int8-mma batched GEMM (prefill path) ──────────── */
     {
-        const size_t rows = 512, cols = 512, n_tok = 128, ng = cols / 32;
+        const size_t rows = 1024, cols = 512, n_tok = 128, ng = cols / 32;
         float *x = (float *)malloc(n_tok * cols * sizeof(float));
         float *want = (float *)malloc(n_tok * rows * sizeof(float));
         float *got = (float *)malloc(n_tok * rows * sizeof(float));
@@ -603,7 +603,7 @@ OcError oc_cuda_selftest(void)
                 d_w = (uint8_t *)w.data;
                 ok = ok && cudaMemcpy(d_x, x, n_tok * cols * sizeof(float),
                                        cudaMemcpyHostToDevice) == cudaSuccess;
-                const uint32_t sizes[] = {1, 7, 8, 15, 16, 17, 127};
+                const uint32_t sizes[] = {1, 7, 8, 15, 16, 17, 48, 49, 64, 65, 127};
                 for (uint32_t len : sizes) {
                     if (!ok) break;
                     ok = oc_verify_inputs(d_x, d_xh, len, cols, NULL) &&
@@ -630,7 +630,7 @@ OcError oc_cuda_selftest(void)
             free(packed); free(dev_packed); free(src);
             if (!ok)
                 return st_fail(ty == 0 ? "gemm_xq q4_k" : "gemm_xq q6_k");
-            fprintf(stderr, "cuda-selftest: %s MMA GEMM 128x512x512 OK\n",
+            fprintf(stderr, "cuda-selftest: %s MMA GEMM 128x1024x512 OK\n",
                     ty == 0 ? "Q4_K" : "Q6_K");
         }
         free(x); free(want); free(got); free(deq); free(xq_s);
