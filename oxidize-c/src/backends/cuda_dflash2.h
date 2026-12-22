@@ -97,17 +97,21 @@ OcError oc_draft_append(OcCudaDraft *draft, const float *d_concat,
 OcError oc_draft_forward(OcCudaDraft *draft, const float *d_noise,
                          uint32_t pos, uint32_t n, float *d_hidden);
 
-/* Greedy selector path over the latest forward.
- *
- *   d_logits  [n, vocab] device FP32 raw target-head logits (row 0 = anchor)
- *   anchor    the last committed token id (path start, codebook row)
- *   d_ids     [n] device out: d_ids[0] = anchor, d_ids[1..n-1] = proposal
- *
- * Per row 1..n-1: top-k (selector_top_k) candidates from d_logits, then a
- * greedy walk choosing argmax_k <A[pred] * proj(h), B[cand_k]> + unary_k,
- * with pred starting at anchor. */
+/* Verification slots are topologically ordered. path[t][j] gives the
+ * physical slot at logical depth j on t's path, including the anchor and
+ * t itself. The target writes the final accepted slot during verification. */
+#define OC_DRAFT_SLOTS 16
+typedef struct OcDraftTree {
+    uint8_t depth[OC_DRAFT_SLOTS];
+    uint8_t path[OC_DRAFT_SLOTS][OC_DRAFT_SLOTS];
+    uint32_t accepted;
+} OcDraftTree;
+
+/* Select n nodes by cumulative conditional log-probability from raw target
+ * head scores [n, vocab]. Slot zero is the anchor, not a proposed token. */
 OcError oc_draft_select(OcCudaDraft *draft, const float *d_logits,
-                        uint32_t anchor, uint32_t n, uint32_t *d_ids);
+                        uint32_t anchor, uint32_t n, uint32_t *d_ids,
+                        OcDraftTree *tree);
 
 #ifdef __cplusplus
 }

@@ -1,11 +1,12 @@
 /* Muse Glimmer SM80 attention. A warp treats the 16 query heads sharing
  * one KV head as the M dimension of a tensor-core GEMM. Four adjacent
- * tokens reuse each staged KV tile during prompt and draft verification;
- * a one-token decode uses the same loop with a single warp.
+ * tokens reuse each staged KV tile during prefill. Decode and verification
+ * use the same single-warp loop to preserve the order of reductions.
  *
  * FP32 online softmax and partial reduction, FP16 operands for QK and PV.
  * No score matrix or KV replication. The caller checks geometry and SM. */
 #include "cuda_glimmer_attn.h"
+#include "cuda_dflash2.h"
 #include <cuda_fp16.h>
 #include <stdint.h>
 #include <math.h>
@@ -73,21 +74,22 @@ __device__ __forceinline__ unsigned lower(unsigned end, unsigned window)
     return window && end > window ? end - window : 0;
 }
 
-template <unsigned W>
+template <unsigned W, bool Branch = false>
 __global__ void block_attn(const float2 *__restrict__ q, const __half *__restrict__ k,
                            const __half *__restrict__ v, float *out, Partial *partials, unsigned n,
-                           unsigned pos, const unsigned *d_pos, unsigned win)
+                           unsigned pos, const unsigned *d_pos, unsigned win,
+                           const OcDraftTree *tree)
 {
     __shared__ __align__(16) __half keys[T * D], vals[T * D];
     const unsigned kv = blockIdx.z, b = blockIdx.y * W, warp = threadIdx.x / 32,
                    lane = threadIdx.x & 31;
     const unsigned h = kv * G + lane / 4, j = 2 * (lane & 3), t = min(n - 1, b + warp);
-    const unsigned p = d_pos ? d_pos[t] : pos + t;
+    const unsigned p = Branch ? pos + tree->depth[t] : (d_pos ? d_pos[t] : pos + t);
     const unsigned end = p + 1, start = lower(end, win);
     // Cover the union of the warps' key ranges, then mask per token.
     const unsigned last = min(b + W, n) - 1;
-    const unsigned firstkey = lower((d_pos ? d_pos[b] : pos + b) + 1, win);
-    const unsigned endkey = (d_pos ? d_pos[last] : pos + last) + 1;
+    const unsigned firstkey = W == 1 ? start : lower(pos + b + 1, win);
+    const unsigned endkey = W == 1 ? end : pos + last + 1;
     // Graph replay always launches MaxSplit CTAs. Use the same boundaries
     // in verification so a token's rounding is independent of draft length.
     const unsigned splits = gridDim.x;
@@ -120,7 +122,11 @@ __global__ void block_attn(const float2 *__restrict__ q, const __half *__restric
 #pragma unroll
         for (unsigned m = threadIdx.x; m < T * D / 8; m += W * 32) {
 #if __CUDA_ARCH__ >= 800
-            const unsigned r = m / 16, d = (m & 15) * 8, offset = ((base + r) * KV + kv) * D + d;
+            const unsigned r = m / 16, d = (m & 15) * 8;
+            unsigned key = base + r;
+            if (Branch && key >= pos && key < finish)
+                key = pos + tree->path[t][key - pos];
+            const unsigned offset = (key * KV + kv) * D + d;
             const unsigned dest = sm(r, d);
             unsigned dk = __cvta_generic_to_shared(&keys[dest]),
                      dv = __cvta_generic_to_shared(&vals[dest]);
@@ -270,7 +276,8 @@ size_t oc_glimmer_attn_scratch(uint32_t n_ctx)
 }
 
 void oc_glimmer_attn(const float *q, const void *k, const void *v, float *out, unsigned n,
-                     unsigned pos, const unsigned *dpos, unsigned window, void *ptr, cudaStream_t s)
+                     unsigned pos, const unsigned *dpos, unsigned window,
+                     const OcDraftTree *tree, void *ptr, cudaStream_t s)
 {
     if (!n)
         return;
@@ -285,12 +292,15 @@ void oc_glimmer_attn(const float *q, const void *k, const void *v, float *out, u
     const float2 *qr = reinterpret_cast<const float2 *>(q);
     const __half *kr = static_cast<const __half *>(k);
     const __half *vr = static_cast<const __half *>(v);
-    if (n <= 16)
-        block_attn<1>
-            <<<dim3(splits, n, KV), 32, 0, s>>>(qr, kr, vr, out, partials, n, pos, dpos, window);
+    if (tree)
+        block_attn<1, true><<<dim3(splits, n, KV), 32, 0, s>>>(
+            qr, kr, vr, out, partials, n, pos, nullptr, window, tree);
+    else if (n <= 16)
+        block_attn<1><<<dim3(splits, n, KV), 32, 0, s>>>(
+            qr, kr, vr, out, partials, n, pos, dpos, window, nullptr);
     else
-        block_attn<4><<<dim3(splits, (n + 3) / 4, KV), 128, 0, s>>>(qr, kr, vr, out, partials, n,
-                                                                    pos, dpos, window);
+        block_attn<4><<<dim3(splits, (n + 3) / 4, KV), 128, 0, s>>>(
+            qr, kr, vr, out, partials, n, pos, dpos, window, nullptr);
     if (splits > 1)
         merge<<<n * H, D, 0, s>>>(partials, out, splits);
 }

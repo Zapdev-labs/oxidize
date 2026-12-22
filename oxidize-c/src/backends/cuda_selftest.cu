@@ -9,6 +9,7 @@
 #include "oxidize/cuda_kernels.h"
 #include "oxidize/cuda_mmq.h"
 #include "cuda_glimmer_attn.h"
+#include "cuda_dflash2.h"
 #include <cuda_fp16.h>
 #include "cuda_prefill.h"
 #include "cuda_verify.h"
@@ -52,11 +53,21 @@ static bool st_glimmer_attention()
     float *dq = NULL, *out = NULL;
     __half *dk = NULL, *dv = NULL;
     unsigned *pos = NULL;
+    OcDraftTree tree = {}, *dt = NULL;
+    /* Root, two siblings, then one descendant on each branch. */
+    const unsigned parents[] = {0, 0, 0, 1, 2};
+    for (unsigned i = 1; i < 5; i++) {
+        tree.depth[i] = tree.depth[parents[i]] + 1;
+        memcpy(tree.path[i], tree.path[parents[i]], tree.depth[i]);
+        tree.path[i][tree.depth[i]] = i;
+    }
     void *scratch = NULL;
     bool ok = q && got && k && v &&
         cudaMalloc(&dq, qbytes) == cudaSuccess && cudaMalloc(&out, qbytes) == cudaSuccess &&
         cudaMalloc(&dk, cache) == cudaSuccess && cudaMalloc(&dv, cache) == cudaSuccess &&
         cudaMalloc(&pos, sizeof(*pos)) == cudaSuccess &&
+        cudaMalloc(&dt, sizeof(tree)) == cudaSuccess &&
+        cudaMemcpy(dt, &tree, sizeof(tree), cudaMemcpyHostToDevice) == cudaSuccess &&
         cudaMalloc(&scratch, oc_glimmer_attn_scratch(capacity)) == cudaSuccess;
     if (ok) {
         for (unsigned i = 0; i < 17 * width; i++) q[i] = (int(i % 79) - 39) / 32.f;
@@ -70,6 +81,7 @@ static bool st_glimmer_attention()
     }
     const struct { unsigned n, start, window; } cases[] = {
         {17, 0, 0}, {7, 279, 33}, {16, capacity - 16, 0}, {1, capacity - 1, 0},
+        {5, 255, 0}, {5, 275, 3},
     };
     for (const auto &c : cases) {
         if (!ok) break;
@@ -79,18 +91,21 @@ static bool st_glimmer_attention()
             ok = false;
             break;
         }
+        const bool branch = c.n == 5;
         oc_glimmer_attn(dq, dk, dv, out, c.n, graph ? 0 : c.start,
-                         graph ? pos : NULL, c.window, scratch, NULL);
+                         graph ? pos : NULL, c.window, branch ? dt : NULL, scratch, NULL);
         ok = cudaMemcpy(got, out, c.n * width * sizeof(float),
                         cudaMemcpyDeviceToHost) == cudaSuccess;
         for (unsigned t = 0; ok && t < c.n; t++) {
-            const unsigned end = c.start + t + 1;
+            const unsigned end = c.start + (branch ? tree.depth[t] : t) + 1;
             const unsigned first = c.window && end > c.window ? end - c.window : 0;
             for (unsigned h = 0; ok && h < 32; h++) {
                 const unsigned base = t * width + h * 128;
                 float expected[128] = {}, denom = 0;
                 for (unsigned p = first; p < end; p++) {
-                    const unsigned idx = p * stride + (h / 16) * 128;
+                    const unsigned key = branch && p >= c.start ?
+                        c.start + tree.path[t][p - c.start] : p;
+                    const unsigned idx = key * stride + (h / 16) * 128;
                     float dot = 0;
                     for (unsigned d = 0; d < 128; d++)
                         dot += q[base + d] * __half2float(k[idx + d]);
@@ -105,7 +120,7 @@ static bool st_glimmer_attention()
         }
     }
     cudaFree(dq); cudaFree(out); cudaFree(dk); cudaFree(dv);
-    cudaFree(pos); cudaFree(scratch);
+    cudaFree(pos); cudaFree(scratch); cudaFree(dt);
     free(q); free(got); free(k); free(v);
     return ok;
 }

@@ -76,6 +76,7 @@ struct OcCudaSpec {
     uint32_t block;
     float *taps;    /* [window, taps, hidden] for prefill or verification */
     float *logits;  /* reused for draft and target [block, vocab] */
+    OcDraftTree *tree;
     uint32_t result[OC_DFLASH2_MAX_BLOCK + 1]; /* count followed by winning IDs */
     uint32_t next;
 };
@@ -86,6 +87,7 @@ static void free_spec(OcCudaSpec *spec)
     oc_draft_destroy(spec->draft);
     cudaFree(spec->taps);
     cudaFree(spec->logits);
+    cudaFree(spec->tree);
     free(spec);
 }
 
@@ -248,11 +250,11 @@ __global__ void k_f_rope_qk(float *q, float *k,
                             float theta, float eps,
                             float yarn_factor, uint32_t yarn_orig_ctx,
                             uint32_t pos0, const OcFastState *st,
-                            size_t tq, size_t tk, bool adjacent)
+                            size_t tq, size_t tk, bool adjacent, const OcDraftTree *tree)
 {
     uint32_t b = blockIdx.x;
     const uint32_t t = blockIdx.y;
-    const int64_t pos = st ? (int64_t)st->pos : (int64_t)(pos0 + t);
+    const int64_t pos = st ? st->pos : pos0 + (tree ? tree->depth[t] : t);
 
     float *h;
     const float *bias, *norm;
@@ -581,17 +583,46 @@ __global__ void k_spec_noise(uint32_t *ids, uint32_t anchor, uint32_t mask)
     ids[threadIdx.x] = threadIdx.x ? mask : anchor;
 }
 
-/* Score row i predicts input i+1. A mismatch commits the target prediction,
- * never the proposed ID. If all match there is one bonus prediction. */
+/* Follow only edges matching the target's prediction. At the first miss
+ * the last target token is the next anchor. A path is strictly increasing,
+ * so compacting predictions in place never destroys a future source. */
 __global__ void k_spec_accept(const uint32_t *ids, uint32_t n, uint32_t *result,
-                              uint32_t pos, OcFastState *st)
+                              uint32_t pos, OcFastState *st, OcDraftTree *tree)
 {
-    uint32_t committed = 1;
-    while (committed < n && result[committed] == ids[committed]) committed++;
-    result[0] = committed;
-    st->token = result[committed];
-    st->pos = pos + committed;
+    unsigned node = 0, count = 1;
+    for (unsigned i = 1; i < n; i++) {
+        if (tree->depth[i] != count || tree->path[i][count - 1] != node ||
+            ids[i] != result[count]) continue;
+        node = i;
+        result[++count] = result[i + 1];
+    }
+    if (tree) tree->accepted = node;
+    result[0] = count;
+    st->token = result[count];
+    st->pos = pos + count;
     st->step = 0;
+}
+
+/* Gather the accepted path into contiguous KV and hidden rows. Each thread
+ * owns a fixed column across all rows, making the forward copy overlap-safe. */
+__global__ void k_spec_compact(const OcDraftTree *tree, uint4 *k, uint4 *v,
+                               size_t stride, uint32_t pos, uint32_t layers,
+                               float4 *taps, uint32_t width)
+{
+    const unsigned last = tree->accepted, depth = tree->depth[last];
+    if (depth == last) return;
+    const unsigned tid = blockIdx.x * blockDim.x + threadIdx.x;
+    const unsigned c = tid % 32; // 256 half values per KV row
+    const size_t base = (size_t)(tid / 32) * stride + pos;
+    for (unsigned i = 1; i <= depth; i++) {
+        const unsigned src = tree->path[last][i];
+        if (src == i) continue;
+        if (tid < layers * 32) {
+            k[(base + i) * 32 + c] = k[(base + src) * 32 + c];
+            v[(base + i) * 32 + c] = v[(base + src) * 32 + c];
+        }
+        if (tid < width) taps[i * width + tid] = taps[src * width + tid];
+    }
 }
 
 /* ─── Launch helpers ─────────────────────────────────────────────────────── */
@@ -665,7 +696,8 @@ static bool fast_submit_head(OcCudaContext *ctx, cudaStream_t s, bool argmax,
 /* A graph replay reads its position from st. A prompt tile has a host
  * position and one row per token. Both paths use exactly the same layer. */
 static bool fast_layer(OcCudaContext *ctx, uint32_t l, uint32_t n_tok,
-                       uint32_t pos0, const OcFastState *st, cudaStream_t s)
+                       uint32_t pos0, const OcFastState *st, cudaStream_t s,
+                       const OcDraftTree *tree)
 {
     const uint32_t embd = ctx->n_embd;
     const uint32_t hd = ctx->head_dim;
@@ -700,7 +732,7 @@ static bool fast_layer(OcCudaContext *ctx, uint32_t l, uint32_t n_tok,
             ctx->d_attn_k_norm ? ctx->d_attn_k_norm[l] : NULL,
             nh, nkv, hd, ctx->l_rope_dim ? ctx->l_rope_dim[l] : ctx->rope_dim,
             ctx->rope_theta, eps, ctx->yarn_factor, ctx->yarn_orig_ctx,
-            pos0, st, qd, kd, ctx->glimmer);
+            pos0, st, qd, kd, ctx->glimmer, tree);
     }
 
     {
@@ -724,7 +756,7 @@ static bool fast_layer(OcCudaContext *ctx, uint32_t l, uint32_t n_tok,
         const uint32_t window = ctx->l_sliding ? ctx->l_sliding[l] : 0u;
         if (ctx->glimmer_flash) {
             oc_glimmer_attn(ctx->d_bq, kkl, vvl, ctx->d_battn, n_tok, pos0,
-                            st ? &st->pos : NULL, window, ctx->d_bscores, s);
+                            st ? &st->pos : NULL, window, tree, ctx->d_bscores, s);
         } else {
             const size_t nsc = ctx->n_ctx <= FAST_ATTN_SMEM_SCORE_CAP
                              ? ctx->n_ctx : 0u;
@@ -778,14 +810,15 @@ static bool fast_layer(OcCudaContext *ctx, uint32_t l, uint32_t n_tok,
  * SafeTensors config index decoder block outputs, not the embedding input. */
 static bool fast_body(OcCudaContext *ctx, uint32_t n, uint32_t pos0,
                       const OcFastState *st, cudaStream_t s,
-                      OcCudaSpec *spec = NULL, uint32_t first = 0)
+                      OcCudaSpec *spec = NULL, uint32_t first = 0,
+                      const OcDraftTree *tree = NULL)
 {
     if (ctx->glimmer)
         k_f_rmsnorm<<<dim3(1, n), FAST_BLOCK, FAST_BLOCK * sizeof(float), s>>>(
             ctx->d_bx, NULL, ctx->d_bx, ctx->n_embd, ctx->rms_norm_eps, 1.0f,
             ctx->n_embd);
     for (uint32_t l = 0; l < ctx->n_layer; l++) {
-        if (!fast_layer(ctx, l, n, pos0, st, s)) return false;
+        if (!fast_layer(ctx, l, n, pos0, st, s, tree)) return false;
         if (!spec || pos0 + n <= first) continue;
         const size_t nt = spec->cfg->n_target_layer_ids;
         for (size_t k = 0; k < nt; k++) {
@@ -961,7 +994,7 @@ extern "C" OcError oc_cuda_enable_dflash2(OcCudaContext *ctx, const char *dir,
 {
     /* Enable only before the first decode. All target projections were
      * already prepared at attach, independently of draft selection. */
-    if (!oc_cuda_fast_supported(ctx) || !ctx->glimmer || ctx->spec || ctx->fast_graph ||
+    if (!oc_cuda_fast_supported(ctx) || !ctx->glimmer_flash || ctx->spec || ctx->fast_graph ||
         !ctx->d_tok_embeddings.packed || !dir || !*dir) return OC_ERR_INVALID_ARG;
     OcCudaSpec *spec = (OcCudaSpec *)calloc(1, sizeof(*spec));
     if (!spec) return OC_ERR_OOM;
@@ -977,7 +1010,7 @@ extern "C" OcError oc_cuda_enable_dflash2(OcCudaContext *ctx, const char *dir,
     if (!block) block = (uint32_t)cfg->block_size;
     if (cfg->hidden_size != ctx->n_embd || cfg->vocab_size != ctx->vocab_size ||
         cfg->num_target_layers != ctx->n_layer || cfg->mask_token_id >= ctx->vocab_size ||
-        block < 2 || block > cfg->block_size || block > OC_DFLASH2_MAX_BLOCK ||
+        block < 2 || block > cfg->block_size || block > OC_DRAFT_SLOTS ||
         block > ctx->fast_batch || block > cfg->sliding_window) {
         free_spec(spec);
         return OC_ERR_MODEL;
@@ -991,7 +1024,8 @@ extern "C" OcError oc_cuda_enable_dflash2(OcCudaContext *ctx, const char *dir,
     spec->cfg = cfg;
     spec->block = block;
     const size_t width = cfg->n_target_layer_ids * ctx->n_embd;
-    if (cudaMalloc(&spec->taps, cfg->sliding_window * width * sizeof(float)) != cudaSuccess ||
+    if (cudaMalloc(&spec->tree, sizeof(OcDraftTree)) != cudaSuccess ||
+        cudaMalloc(&spec->taps, cfg->sliding_window * width * sizeof(float)) != cudaSuccess ||
         cudaMalloc(&spec->logits, (size_t)block * ctx->vocab_size * sizeof(float)) != cudaSuccess) {
         free_spec(spec);
         return OC_ERR_OOM;
@@ -1018,6 +1052,7 @@ static OcError verify_block(OcCudaContext *ctx, uint32_t anchor,
         OcError e = oc_draft_append(spec->draft, spec->taps, pos - previous, previous);
         if (e != OC_OK) return e;
     }
+    OcDraftTree *tree = n > 1 ? spec->tree : nullptr;
     k_spec_noise<<<1, n, 0, s>>>(ids, anchor, spec->cfg->mask_token_id);
     if (n > 1) {
         /* The assistant consumes raw input embeddings and the unscaled head.
@@ -1029,11 +1064,11 @@ static OcError verify_block(OcCudaContext *ctx, uint32_t anchor,
         if (!fast_qx(ctx, ctx->d_bnormed, d, n, s) ||
             !fast_mv(ctx, &ctx->d_output, ctx->d_bnormed, spec->logits, n, s))
             return OC_ERR_BACKEND;
-        e = oc_draft_select(spec->draft, spec->logits, anchor, n, ids);
+        e = oc_draft_select(spec->draft, spec->logits, anchor, n, ids, tree);
         if (e != OC_OK) return e;
     }
     if (!oc_cuda_mmq_get_row_batch(emb->qtype, emb->data, ids, ctx->d_bx, d, d, n, s) ||
-        !fast_body(ctx, n, pos, NULL, s, spec, pos))
+        !fast_body(ctx, n, pos, NULL, s, spec, pos, tree))
         return OC_ERR_BACKEND;
     k_f_rmsnorm<<<dim3(1, n), FAST_BLOCK, FAST_BLOCK * sizeof(float), s>>>(
         ctx->d_bx, ctx->d_final_norm, ctx->d_bnormed, d,
@@ -1046,7 +1081,14 @@ static OcError verify_block(OcCudaContext *ctx, uint32_t anchor,
     k_f_argmax<<<n, 1024, 1024 * (sizeof(float) + sizeof(uint32_t)), s>>>(
         spec->logits, v, ctx->d_fast_ring + 1, NULL);
     k_spec_accept<<<1, 1, 0, s>>>(ids, n, ctx->d_fast_ring, pos,
-                                   (OcFastState *)ctx->d_fast_state);
+                                   (OcFastState *)ctx->d_fast_state, tree);
+    if (tree) {
+        const unsigned width = spec->cfg->n_target_layer_ids * d / 4;
+        const unsigned threads = max(ctx->n_layer * 32, width);
+        k_spec_compact<<<(threads + 255) / 256, 256, 0, s>>>(
+            tree, (uint4 *)ctx->d_kv_k, (uint4 *)ctx->d_kv_v, ctx->n_ctx, pos,
+            ctx->n_layer, (float4 *)spec->taps, width);
+    }
     if (cudaGetLastError() != cudaSuccess ||
         oc_cuda_fast_take(ctx, n + 1, spec->result) != OC_OK)
         return OC_ERR_BACKEND;

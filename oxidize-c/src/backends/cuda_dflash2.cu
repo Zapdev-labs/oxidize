@@ -1,5 +1,5 @@
 /*
- * cuda_dflash2.cu - device DFlash2 draft backbone + greedy selector.
+ * cuda_dflash2.cu - device DFlash2 backbone and candidate tree.
  *
  * The draft checkpoint is a 5-layer Qwen3-style backbone (BF16) with no
  * embedding table and no lm_head: token identity arrives as raw target
@@ -56,8 +56,7 @@
         }                                                                   \
     } while (0)
 
-/* At most one warp per candidate in the walk and one 1024-logit partition
- * per thread in the merge. */
+/* One 1024-logit partition per thread in the merge. */
 #define D2_TOPK_THREADS 256
 #define D2_VOCAB_TILE (4 * D2_TOPK_THREADS)
 #define D2_NORM_THREADS 256
@@ -387,51 +386,66 @@ __global__ void k_d2_merge(const float *values, const unsigned *ids,
     }
 }
 
-/* Greedy lattice walk over rows 0..rows-1 of the selector. One warp per
- * candidate scores <A[pred] * proj_h, B[cand]>; thread 0 then takes the
- * argmax and advances pred. ids[0] = anchor, ids[p + 1] = chosen id. */
-__global__ void k_d2_walk(const float *__restrict__ proj_h,
-                          const __nv_bfloat16 *__restrict__ pred_cb,
-                          const __nv_bfloat16 *__restrict__ succ_cb,
-                          const uint32_t *__restrict__ cand,
-                          const float *__restrict__ unary, uint32_t anchor,
-                          uint32_t rows, uint32_t k, uint32_t rank,
-                          uint32_t *__restrict__ ids)
+/* Expand the most probable outstanding edge, not necessarily a child of
+ * the last proposal. A parent's log probability upper-bounds every
+ * descendant, so this best-first traversal always includes all ancestors.
+ * One CTA keeps two pending edges per thread (16 parents x up to 32
+ * successors). Different branches at one depth share the same hidden row,
+ * but use their own predecessor codebook vector. */
+__global__ void k_d2_tree(const float *proj, const __nv_bfloat16 *pred_cb,
+                          const __nv_bfloat16 *succ_cb, const uint32_t *cand,
+                          const float *unary, uint32_t anchor, unsigned n,
+                          unsigned k, unsigned rank, uint32_t *ids, OcDraftTree *tree)
 {
-    extern __shared__ float smem[];
-    float *sA = smem;            /* [rank] predecessor row * proj */
-    float *sP = smem + rank;      /* [rank] projected hidden      */
-    float *sScore = smem + 2 * rank; /* [k] edge scores          */
-    uint32_t *sPred = (uint32_t *)(smem + 2 * rank + k); /* path start */
-
-    const uint32_t lane = threadIdx.x & 31u;
-    const uint32_t kk = threadIdx.x >> 5;
-    if (threadIdx.x == 0u) { sPred[0] = anchor; ids[0] = anchor; }
+    const unsigned tid = threadIdx.x, row = tid / 16, col = tid % 16;
+    const unsigned edge = tid / 8, lane = tid % 8;
+    __shared__ float logp[32];
+    D2Best lo = {-INFINITY, row * 32 + col}, hi = {-INFINITY, row * 32 + col + 16};
+    float prefix = 0;
+    if (!tid) {
+        ids[0] = anchor;
+        tree->depth[0] = tree->path[0][0] = 0;
+    }
     __syncthreads();
-    for (uint32_t p = 0; p < rows; p++) {
-        const uint32_t pred = sPred[0];
-        for (uint32_t r = threadIdx.x; r < rank; r += blockDim.x) {
-            sA[r] = d2_bf16f(pred_cb[(size_t)pred * rank + r]);
-            sP[r] = proj_h[(size_t)p * rank + r];
-        }
-        __syncthreads();
-        float acc = 0.0f;
-        if (kk < k) {
-            const __nv_bfloat16 *brow = succ_cb + (size_t)cand[p * k + kk] * rank;
-            for (uint32_t r = lane; r < rank; r += 32u)
-                acc += (sA[r] * sP[r]) * d2_bf16f(brow[r]);
+    for (unsigned i = 0; i + 1 < n; i++) {
+        const unsigned depth = tree->depth[i];
+        float x = 0;
+        if (edge < k) {
+            const unsigned next = cand[depth * k + edge];
+            for (unsigned r = lane; r < rank; r += 8)
+                x += (d2_bf16f(pred_cb[ids[i] * rank + r]) * proj[depth * rank + r])
+                   * d2_bf16f(succ_cb[next * rank + r]);
         }
         #pragma unroll
-        for (int off = 16; off > 0; off >>= 1)
-            acc += __shfl_down_sync(0xffffffffu, acc, off);
-        if (lane == 0u) sScore[kk] = acc + unary[p * k + kk];
+        for (unsigned d = 4; d; d >>= 1) x += __shfl_down_sync(~0u, x, d, 8);
+        if (!lane) logp[edge] = edge < k ? x + unary[depth * k + edge] : -INFINITY;
         __syncthreads();
-        if (threadIdx.x == 0u) {
-            uint32_t best = 0u;
-            for (uint32_t j = 1; j < k; j++)
-                if (sScore[j] > sScore[best]) best = j;
-            sPred[0] = cand[p * k + best];
-            ids[p + 1] = sPred[0];
+        if (tid < 32) {
+            float m = logp[tid];
+            #pragma unroll
+            for (unsigned d = 16; d; d >>= 1)
+                m = fmaxf(m, __shfl_xor_sync(~0u, m, d));
+            const float centered = logp[tid] - m;
+            float sum = expf(centered);
+            #pragma unroll
+            for (unsigned d = 16; d; d >>= 1) sum += __shfl_xor_sync(~0u, sum, d);
+            logp[tid] = prefix + centered - logf(sum);
+        }
+        __syncthreads();
+        if (row == i) {
+            lo.score = logp[col];
+            hi.score = logp[col + 16];
+        }
+        D2Best win = d2_winner(better(lo, hi));
+        if (lo.token == win.token) lo.score = -INFINITY;
+        if (hi.token == win.token) hi.score = -INFINITY;
+        prefix = win.score;
+        const unsigned parent = win.token / 32, level = tree->depth[parent];
+        if (tid <= level) tree->path[i + 1][tid] = tree->path[parent][tid];
+        if (!tid) {
+            tree->depth[i + 1] = level + 1;
+            tree->path[i + 1][level + 1] = i + 1;
+            ids[i + 1] = cand[level * k + win.token % 32];
         }
         __syncthreads();
     }
@@ -596,7 +610,8 @@ static OcError d2_load_mat(OcCudaDraft *d, const OcSafetensorsFile *f,
         return OC_ERR_FORMAT;
     }
     size_t elems = rows * cols;
-    if (!d2_tensor_elems(t, elems)) {
+    if (t->n_dims != 2 || t->shape[0] != rows || t->shape[1] != cols ||
+        !d2_tensor_elems(t, elems)) {
         oc_log_error("cuda_dflash2: shape mismatch for %s", name);
         return OC_ERR_FORMAT;
     }
@@ -1205,9 +1220,9 @@ OcError oc_draft_forward(OcCudaDraft *d, const float *d_noise, uint32_t pos,
 /* ─── Selector ────────────────────────────────────────────────────── */
 
 OcError oc_draft_select(OcCudaDraft *d, const float *d_logits, uint32_t anchor,
-                        uint32_t n, uint32_t *d_ids)
+                        uint32_t n, uint32_t *d_ids, OcDraftTree *tree)
 {
-    if (!d || !d_logits || !d_ids || n < 2 || n > d->block)
+    if (!d || !d_logits || !d_ids || !tree || n < 2 || n > d->block || n > OC_DRAFT_SLOTS)
         return OC_ERR_INVALID_ARG;
     if (anchor >= d->vocab || d->last_rows < n) return OC_ERR_INVALID_ARG;
     const size_t rows = n - 1, H = d->H, rank = d->rank, k = d->top_k;
@@ -1221,10 +1236,8 @@ OcError oc_draft_select(OcCudaDraft *d, const float *d_logits, uint32_t anchor,
         d_logits + d->vocab, d->vocab, k, d->w_tkv, d->w_tki);
     k_d2_merge<<<rows, D2_TOPK_THREADS, 0, d->stream>>>(
         d->w_tkv, d->w_tki, partitions, k, d->w_cand, d->w_unary);
-    const uint32_t threads = 32u * (uint32_t)k;
-    const size_t smem = (2 * rank + k + 1) * sizeof(float);
-    k_d2_walk<<<1, threads, smem, d->stream>>>(
-        d->w_proj_h, d->pred_cb, d->succ_cb, d->w_cand, d->w_unary, anchor,
-        (uint32_t)rows, (uint32_t)k, (uint32_t)rank, d_ids);
+    k_d2_tree<<<1, 256, 0, d->stream>>>(
+        d->w_proj_h, d->pred_cb, d->succ_cb, d->w_cand, d->w_unary,
+        anchor, n, (uint32_t)k, (uint32_t)rank, d_ids, tree);
     return cudaGetLastError() == cudaSuccess ? OC_OK : OC_ERR_BACKEND;
 }
