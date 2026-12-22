@@ -364,7 +364,7 @@ static bool extract_messages_content(const char *json, OcChatTemplate template,
         char setting[16];
         const char *effort = find_json_string_field(json, "reasoning_effort", setting, sizeof setting);
         if (oc_tokenizer_apply_glimmer_template(turns, message_count, true,
-                                                 effort, &rendered) != OC_OK) goto invalid;
+                effort ? effort : OC_GLIMMER_CHAT_EFFORT, &rendered) != OC_OK) goto invalid;
         const size_t len = strlen(rendered);
         if (len < out_cap) memcpy(out, rendered, len + 1);
         free(rendered);
@@ -942,7 +942,7 @@ static void handle_chat_completion(OcOpenaiState *st, const OcHttpRequest *req,
         return;
     }
     int max_tokens = find_json_int_field(req->body, "max_tokens",
-                                         template == OC_CHAT_GLIMMER ? 1024 : 128);
+        template == OC_CHAT_GLIMMER ? OC_GLIMMER_CHAT_TOKENS : 128);
     double temp = find_json_double_field(req->body, "temperature", 0.0);
     double top_p = find_json_double_field(req->body, "top_p", 0.95);
     OcCompletionStream stream_ctx = {
@@ -1107,7 +1107,7 @@ static void handle_responses(OcOpenaiState *st, const OcHttpRequest *req,
     }
     const bool glimmer = st->model && st->model->arch == OC_ARCH_MUSE_GLIMMER;
     int max_tokens = find_json_int_field(req->body, "max_output_tokens",
-        find_json_int_field(req->body, "max_tokens", glimmer ? 1024 : 128));
+        find_json_int_field(req->body, "max_tokens", glimmer ? OC_GLIMMER_CHAT_TOKENS : 128));
     double temp = find_json_double_field(req->body, "temperature", 0.0);
     double top_p = find_json_double_field(req->body, "top_p", 0.95);
     OcCompletionStream stream_ctx = {0};
@@ -1116,7 +1116,8 @@ static void handle_responses(OcOpenaiState *st, const OcHttpRequest *req,
         OcChatMessage input = {"user", prompt};
         char setting[16];
         const char *effort = find_json_string_field(req->body, "reasoning_effort", setting, sizeof setting);
-        if (oc_tokenizer_apply_glimmer_template(&input, 1, true, effort, &rendered) != OC_OK) {
+        if (oc_tokenizer_apply_glimmer_template(&input, 1, true,
+                effort ? effort : OC_GLIMMER_CHAT_EFFORT, &rendered) != OC_OK) {
             *out_body = oc_openai_error_json("invalid input", "invalid_request_error");
             *out_status = 400; return;
         }

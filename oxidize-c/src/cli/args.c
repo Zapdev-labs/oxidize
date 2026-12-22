@@ -165,7 +165,11 @@ static bool parse_value_flag(OcCliArgs *a, const char *arg, const char *val,
     if (match(arg, "--model"))          { a->model_path = val; *consumed_val = true; }
     else if (match(arg, "--prompt"))     { a->prompt = val; *consumed_val = true; }
     else if (match(arg, "--prompt-file")){ a->prompt_file = val; *consumed_val = true; }
-    else if (match(arg, "--n-predict"))  { a->n_predict = val[0] == '-' ? 0u : (uint32_t)strtoul(val, NULL, 10); *consumed_val = true; }
+    else if (match(arg, "--n-predict")) {
+        if (!oc_parse_u32(val, &a->n_predict)) cli_bad_value(arg, val);
+        a->n_predict_set = true;
+        *consumed_val = true;
+    }
     else if (match(arg, "--ctx"))        { a->n_ctx = val[0] == '-' ? 0u : (uint32_t)strtoul(val, NULL, 10); *consumed_val = true; }
     else if (match(arg, "--kv") || match(arg, "--kv-type")) { a->kv_type = val; *consumed_val = true; }
     else if (match(arg, "--kv-k-bits")) {
@@ -279,7 +283,7 @@ void oc_cli_parse_args(int argc, char **argv, OcCliArgs *a)
 
         bool consumed_val = false;
         const char *val = (i + 1 < argc) ? argv[i + 1] : NULL;
-        if ((match(arg, "--exl3") || match(arg, "--draft-model") ||
+        if ((match(arg, "--exl3") || match(arg, "--draft-model") || match(arg, "--n-predict") ||
              match(arg, "--draft-tokens") || match(arg, "--spec-type") ||
              match(arg, "--reasoning-effort")) && (!val || val[0] == '-')) {
             cli_bad_value(arg, val);
@@ -335,7 +339,7 @@ bool oc_cli_context_parse(int argc, char **argv, OcCliContext *ctx)
         if (match(arg, "--gpu"))        { ctx->gpu = true; continue; }
 
         const char *val = (i + 1 < argc) ? argv[i + 1] : NULL;
-        if ((match(arg, "--exl3") || match(arg, "--expert-type") ||
+        if ((match(arg, "--exl3") || match(arg, "--expert-type") || match(arg, "--n-predict") ||
              match(arg, "--draft-tokens") || match(arg, "--draft-model") ||
              match(arg, "--spec-type") || match(arg, "--reasoning-effort")) &&
             (!val || val[0] == '-')) {
@@ -352,7 +356,11 @@ bool oc_cli_context_parse(int argc, char **argv, OcCliContext *ctx)
         if      (match(arg, "--model"))          { ctx->model_path = val; i++; }
         else if (match(arg, "--prompt"))         { ctx->prompt = val; i++; }
         else if (match(arg, "--prompt-file"))    { ctx->prompt_file = val; i++; }
-        else if (match(arg, "--n-predict"))      { ctx->n_predict = (uint32_t)strtoul(val, NULL, 10); i++; }
+        else if (match(arg, "--n-predict")) {
+            if (!oc_parse_u32(val, &ctx->n_predict)) cli_bad_value(arg, val);
+            ctx->n_predict_set = true;
+            i++;
+        }
         else if (match(arg, "--ctx"))            { ctx->n_ctx = (uint32_t)strtoul(val, NULL, 10); i++; }
         else if (match(arg, "--kv") || match(arg, "--kv-type")) { ctx->kv_type = val; i++; }
         else if (match(arg, "--kv-k-bits")) {

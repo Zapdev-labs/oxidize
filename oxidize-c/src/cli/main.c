@@ -111,7 +111,7 @@ static void print_help(void)
 "  --exl3 PATH            EXL3 SafeTensors file/directory over matching GGUF (CPU)\n"
 "  --prompt TEXT          Prompt text (also accepted as positional arg)\n"
 "  --prompt-file PATH     Read prompt from a file\n"
-"  --n-predict N          Max tokens to generate (default 128)\n"
+"  --n-predict N          Max tokens (128; Glimmer --chat: 2048)\n"
 "  --ctx N                Cap KV context below the model's advertised length\n"
 "  --kv, --kv-type T      f32 | q8 | rq | rq:K,V  KV cache type (default:\n"
 "                         q8 when ctx>=8192, rq when ctx>=131072)\n"
@@ -156,7 +156,7 @@ static void print_help(void)
 "  --lora PATH            Edge0 Recover-LoRA safetensors (unmerged, scale α/r=2)\n"
 "  --experts-per-tok K    Override MoE top-k (Edge0 adapters were trained at 4)\n"
 "  --chat                 Wrap the prompt as a user turn (GGUF chat template)\n"
-"  --reasoning-effort E   Glimmer --chat: low|medium|high|xhigh (default xhigh)\n"
+"  --reasoning-effort E   Glimmer --chat: low|medium|high|xhigh (default low)\n"
 "  -v, --verbose          Verbose logging\n"
 "  -h, --help             Show this help\n"
 "  --version              Print version and exit\n",
@@ -517,8 +517,10 @@ static OcError run_generation(const OcCliArgs *args)
         return e;
     }
 
-    oc_log(OC_LOG_INFO, "prompt: %zu tokens, generating up to %d",
-           n_ids, args->n_predict);
+    const bool glimmer_chat = args->chat && model.arch == OC_ARCH_MUSE_GLIMMER;
+    const uint32_t limit = glimmer_chat && !args->n_predict_set
+                         ? OC_GLIMMER_CHAT_TOKENS : args->n_predict;
+    oc_log(OC_LOG_INFO, "prompt: %zu tokens, generating up to %u", n_ids, limit);
 
     /* Build sampler config. */
     OcSamplerConfig scfg = OC_SAMPLER_DEFAULT;
@@ -643,17 +645,16 @@ static OcError run_generation(const OcCliArgs *args)
         memset(&mtp_stats, 0, sizeof mtp_stats);
         /* Harvest each graph immediately: waiting for a large block here
          * delays streaming and performs extra forwards beyond EOG. */
-        const bool glimmer_chat = args->chat && model.arch == OC_ARCH_MUSE_GLIMMER;
         OcGlimmerReply reply = {0};
         uint32_t greedy_token = 0;
         if (fast_greedy) e = oc_cuda_fast_take(&cuda_ctx, 1, &greedy_token);
         double decode_start = oc_clock_mono_sec();
-        while (emitted < (size_t)args->n_predict && !eos_reached && e == OC_OK) {
+        while (emitted < limit && !eos_reached && e == OC_OK) {
             uint32_t sampled;
             if (k2_mtp) {
                 uint32_t toks[8];
                 size_t n = 0;
-                size_t want = (size_t)args->n_predict - emitted;
+                size_t want = limit - emitted;
                 if (want > 8) want = 8;
                 uint32_t k = args->draft_tokens > 0 ? (uint32_t)args->draft_tokens : 1u;
                 e = oc_llama_mtp_step(&sess, k, logits, toks, want, &n, &mtp_stats);
@@ -675,7 +676,7 @@ static OcError run_generation(const OcCliArgs *args)
                         free(piece);
                     }
                     emitted++;
-                    if (emitted >= (size_t)args->n_predict) break;
+                    if (emitted >= limit) break;
                 }
                 continue;
             }
@@ -685,7 +686,7 @@ static OcError run_generation(const OcCliArgs *args)
                 !(args->spec_type && strcmp(args->spec_type, "none") == 0)) {
                 uint32_t toks[8];
                 size_t n = 0;
-                size_t want = (size_t)args->n_predict - emitted;
+                size_t want = limit - emitted;
                 if (want > 8) want = 8;
                 OcDsparkConfig dcfg;
                 oc_dspark_config_init(&dcfg);
@@ -710,7 +711,7 @@ static OcError run_generation(const OcCliArgs *args)
                     emitted++;
                     if (recent_len < RECENT_CAP) recent[recent_len++] = sampled;
                     else recent[emitted % RECENT_CAP] = sampled;
-                    if (emitted >= (size_t)args->n_predict) break;
+                    if (emitted >= limit) break;
                 }
                 continue;
             }
@@ -718,7 +719,7 @@ static OcError run_generation(const OcCliArgs *args)
                 if (emitted) {
                     if (sess.pos >= (int64_t)cuda_ctx.n_ctx) break;
                     e = oc_cuda_fast_next(&cuda_ctx, (uint32_t)sess.pos,
-                                          args->n_predict - (uint32_t)emitted,
+                                          limit - (uint32_t)emitted,
                                           &greedy_token);
                     if (e != OC_OK) break;
                     sess.pos++;
@@ -746,7 +747,7 @@ static OcError run_generation(const OcCliArgs *args)
             else recent[emitted % RECENT_CAP] = sampled;
 
             if (use_cuda && emitted == 1) decode_start = oc_clock_mono_sec();
-            if (fast_greedy || (use_cuda && emitted == args->n_predict)) continue;
+            if (fast_greedy || (use_cuda && emitted == limit)) continue;
             if (fast_cuda) {
                 if (sess.pos >= (int64_t)cuda_ctx.n_ctx) {
                     oc_log(OC_LOG_WARN,
@@ -890,6 +891,7 @@ int main(int argc, char **argv)
             args.prompt = ctx.prompt;
             args.prompt_file = ctx.prompt_file;
             args.n_predict = ctx.n_predict;
+            args.n_predict_set = ctx.n_predict_set;
             args.n_ctx = ctx.n_ctx;
             args.kv_type = ctx.kv_type;
             args.kv_compress = ctx.kv_compress;

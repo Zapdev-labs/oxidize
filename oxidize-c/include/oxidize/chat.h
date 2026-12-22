@@ -63,6 +63,11 @@ size_t oc_chat_render_messages(OcChatTemplate template,
                                size_t n_msgs,
                                char *out, size_t out_cap);
 
+/* Interactive defaults. The raw tokenizer still reproduces the official
+ * xhigh template when no effort is supplied. Budget includes private tokens. */
+#define OC_GLIMMER_CHAT_EFFORT "low"
+#define OC_GLIMMER_CHAT_TOKENS 2048u
+
 /* Zero-initialize after pre-filling Glimmer's open assistant header.
  * Feed every decoded token, including the message delimiters. */
 typedef struct {

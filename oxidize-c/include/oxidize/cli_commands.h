@@ -196,6 +196,7 @@ typedef struct OcCliContext {
     const char        *draft_model;
     const char        *spec_type;
     const char        *reasoning_effort; /* Glimmer chat: low|medium|high|xhigh */
+    bool               n_predict_set;  /* preserve explicit short chat budgets */
 } OcCliContext;
 
 /* Default cap on the KV context when --ctx is not given.

@@ -17,6 +17,7 @@ typedef struct OcCliArgs {
     const char *prompt;
     const char *prompt_file;
     uint32_t   n_predict;
+    bool       n_predict_set;
     /* --ctx N: cap the KV cache context below the model's advertised
      * context_length. Long-context models make this mandatory rather than a
      * tuning knob — Gemma 4 advertises 262144, which at its 4096-element KV

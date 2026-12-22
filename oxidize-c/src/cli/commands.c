@@ -41,6 +41,7 @@
 #include "oxidize/log.h"
 #include "oxidize/merge.h"
 #include "oxidize/inkling_api.h"
+#include "oxidize/chat.h"
 #include "oxidize/openai.h"
 #include "oxidize/perplexity.h"
 #include "oxidize/prune.h"
@@ -498,7 +499,7 @@ void oc_cli_command_help_for(OcCliCommand cmd)
                "OPTIONS:\n"
                "  --prompt TEXT         Prompt text\n"
                "  --prompt-file PATH    Read prompt from file\n"
-               "  --n-predict N         Max tokens to generate (default 128)\n"
+               "  --n-predict N         Max tokens (128; Glimmer --chat: 2048)\n"
                "  --temperature T       Sampling temperature (0 = greedy)\n"
                "  --top-k K             Top-K sampling\n"
                "  --top-p P             Top-P / nucleus sampling\n"
@@ -515,7 +516,7 @@ void oc_cli_command_help_for(OcCliCommand cmd)
                "  --backend cuda        GPU-resident target and KV cache\n"
                "  --spec-type dflash2 --draft-model DIR [--draft-tokens 2..16]\n"
                "  --draft-tokens N      K2/Qwen4 MTP: default 1, capped at 4; DSpark: up to 16\n"
-               "  --reasoning-effort E  Glimmer --chat: low|medium|high|xhigh (default xhigh)\n"
+               "  --reasoning-effort E  Glimmer --chat: low|medium|high|xhigh (default low)\n"
                "  --chat                Wrap the prompt as one user turn\n");
         break;
     case OC_CLI_CMD_CHAT:
@@ -736,7 +737,8 @@ OcError oc_cli_chat_turn(const OcGgufFile *gguf, const char *prompt,
     const OcChatMessage msg = {"user", prompt};
     const OcTemplateKind kind = oc_tokenizer_detect_template(gguf);
     if (kind == OC_TEMPLATE_GLIMMER)
-        return oc_tokenizer_apply_glimmer_template(&msg, 1, true, effort, rendered);
+        return oc_tokenizer_apply_glimmer_template(&msg, 1, true,
+            effort ? effort : OC_GLIMMER_CHAT_EFFORT, rendered);
     if (effort) return OC_ERR_INVALID_ARG;
     return oc_tokenizer_apply_chat_template(&msg, 1, kind, true, rendered);
 }
