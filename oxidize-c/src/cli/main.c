@@ -138,7 +138,8 @@ static void print_help(void)
 "  --repeat-penalty P     Repeat penalty (default 1.1; --mtp forces 1)\n"
 "  --seed N               RNG seed (0 = deterministic default)\n"
 "  --spec-type TYPE       none | mtp | dspark | dflash2\n"
-"  --draft-model DIR      Glimmer DFlash2 assistant (CUDA greedy, no penalty)\n"
+"  --draft-model DIR      Glimmer DFlash2 assistant (CUDA greedy or top-k/p,\n"
+"                         no penalty; --top-k 0 for full nucleus sampling)\n"
 "  --draft-tokens N       Block size (DFlash2: 2..16 incl. anchor, default 16)\n"
 "  --mtp                  K2-Horizon: MTP speculative decoding (greedy, opt-in;\n"
 "                         forces --repeat-penalty 1, needs --temperature 0)\n"
@@ -221,9 +222,15 @@ static OcError run_generation(const OcCliArgs *args)
     }
     const bool dflash = wants_dflash2(args);
     if (dflash && (!args->draft_model || !args->backend || strcmp(args->backend, "cuda") ||
-                   (args->temperature > 0.0f && !args->bench) || args->draft_tokens == 1)) {
+                   args->draft_tokens == 1)) {
         fprintf(stderr, "error: DFlash2 requires --backend cuda --draft-model DIR "
-                        "--temperature 0 and a block size of 2..16\n");
+                        "and a block size of 2..16\n");
+        return OC_ERR_INVALID_ARG;
+    }
+    if (dflash && !args->bench && args->temperature > 0 &&
+        (args->min_p > 0 || args->mirostat_tau > 0 || !(args->top_p > 0 && args->top_p <= 1))) {
+        fprintf(stderr, "error: DFlash2 sampling supports top-k and 0 < top-p <= 1, "
+                        "not min-p or Mirostat\n");
         return OC_ERR_INVALID_ARG;
     }
     const char *prompt = args->prompt;
@@ -552,17 +559,15 @@ static OcError run_generation(const OcCliArgs *args)
     uint32_t recent[RECENT_CAP];
     size_t recent_len = 0;
 
-    /* CUDA fast path: whole-token device-resident decode + batched prefill.
-     * Greedy-without-penalty additionally keeps the sampling on the GPU —
-     * a repeat-penalized greedy still computes on the fast path but samples
-     * on the host so the penalty sees the logits. */
+    /* DFlash2 samples the target directly. Other samplers that need
+     * history or penalties still consume host logits. */
     const bool fast_cuda = use_cuda && oc_cuda_fast_supported(&cuda_ctx);
-    const bool fast_greedy = fast_cuda &&
-        scfg.type == OC_SAMPLER_GREEDY && repeat_penalty == 1.0f;
+    const bool device_tokens = fast_cuda &&
+        (dflash || (scfg.type == OC_SAMPLER_GREEDY && repeat_penalty == 1.0f));
     if (fast_cuda) {
         oc_log(OC_LOG_INFO, "cuda: fast path%s",
-               fast_greedy ? " (device-resident greedy decode)"
-                           : " (batched prefill, host sampling)");
+               device_tokens ? " (device-resident token selection)"
+                             : " (batched prefill, host sampling)");
     }
 
     /* Prefill. Every prompt token is known up front, so on CPU they go
@@ -577,16 +582,17 @@ static OcError run_generation(const OcCliArgs *args)
     const double prefill_start = oc_clock_mono_sec();
     if (use_cuda) {
         if (fast_cuda) {
-            /* One async submission for the whole prompt: batched weight
-             * sweeps, no per-token sync. emit_first leaves the first
-             * generated token in the device ring for greedy decode. */
-            e = oc_cuda_fast_prefill(&cuda_ctx, ids, n_ids,
-                                     (uint32_t)sess.pos, fast_greedy);
+            if (dflash)
+                e = oc_cuda_dflash2_sampling(&cuda_ctx, scfg.temperature,
+                                              scfg.top_k, scfg.top_p, scfg.seed);
+            if (e == OC_OK)
+                e = oc_cuda_fast_prefill(&cuda_ctx, ids, n_ids,
+                                         (uint32_t)sess.pos, device_tokens);
             if (e == OC_OK) {
                 sess.pos += (int64_t)n_ids;
                 e = oc_cuda_fast_wait(&cuda_ctx);
             }
-            if (e == OC_OK && !fast_greedy)
+            if (e == OC_OK && !device_tokens)
                 e = oc_cuda_fast_logits(&cuda_ctx, logits);
         } else {
         uint32_t advertised = args->prefill_chunk_size;
@@ -646,8 +652,8 @@ static OcError run_generation(const OcCliArgs *args)
         /* Harvest each graph immediately: waiting for a large block here
          * delays streaming and performs extra forwards beyond EOG. */
         OcGlimmerReply reply = {0};
-        uint32_t greedy_token = 0;
-        if (fast_greedy) e = oc_cuda_fast_take(&cuda_ctx, 1, &greedy_token);
+        uint32_t device_token = 0;
+        if (device_tokens) e = oc_cuda_fast_take(&cuda_ctx, 1, &device_token);
         double decode_start = oc_clock_mono_sec();
         while (emitted < limit && !eos_reached && e == OC_OK) {
             uint32_t sampled;
@@ -715,16 +721,16 @@ static OcError run_generation(const OcCliArgs *args)
                 }
                 continue;
             }
-            if (fast_greedy) {
+            if (device_tokens) {
                 if (emitted) {
                     if (sess.pos >= (int64_t)cuda_ctx.n_ctx) break;
                     e = oc_cuda_fast_next(&cuda_ctx, (uint32_t)sess.pos,
                                           limit - (uint32_t)emitted,
-                                          &greedy_token);
+                                          &device_token);
                     if (e != OC_OK) break;
                     sess.pos++;
                 }
-                sampled = greedy_token;
+                sampled = device_token;
             } else {
                 sampled = oc_sample(logits, model.cfg.vocab_size, &scfg,
                                     recent, recent_len);
@@ -747,7 +753,7 @@ static OcError run_generation(const OcCliArgs *args)
             else recent[emitted % RECENT_CAP] = sampled;
 
             if (use_cuda && emitted == 1) decode_start = oc_clock_mono_sec();
-            if (fast_greedy || (use_cuda && emitted == limit)) continue;
+            if (device_tokens || (use_cuda && emitted == limit)) continue;
             if (fast_cuda) {
                 if (sess.pos >= (int64_t)cuda_ctx.n_ctx) {
                     oc_log(OC_LOG_WARN,

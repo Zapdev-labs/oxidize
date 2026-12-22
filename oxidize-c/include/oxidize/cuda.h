@@ -215,7 +215,7 @@ typedef struct OcCudaContext {
     uint32_t *d_bprompt;
     uint32_t  fast_batch;
     struct OcCudaPrefill *prefill; /* wide Q4_K/Q6_K prompt GEMMs only */
-    struct OcCudaSpec *spec;       /* optional greedy DFlash2 verifier */
+    struct OcCudaSpec *spec;       /* optional DFlash2 verifier */
     uint32_t verify_steps;         /* reset by prefill */
     /* int8-activation scratch for the dp4a matvecs (cuda_mmq.h xq path):
      * quantized activations, per-group float2 {scale, exact fp32 sum} pairs,
@@ -277,8 +277,8 @@ bool oc_cuda_fast_supported(const OcCudaContext *ctx);
 
 /* Submit the whole prompt asynchronously. Tokens are batched fast_batch at a
  * time so each weight row feeds n_tok activations per DRAM fetch. When
- * emit_first is set, the last position's logits are argmaxed on device into
- * ring slot 0 and the decode state advances (token=best, pos=pos0+n_ids) —
+ * emit_first is set, the last position's token is selected on device into
+ * ring slot 0 and the decode state advances (pos=pos0+n_ids) —
  * the first generated token. Otherwise the last position's logits stay in
  * ctx->d_logits for oc_cuda_fast_logits(). Asynchronous: returns after
  * enqueue; call oc_cuda_fast_wait() to time it. */
@@ -305,9 +305,15 @@ OcError oc_cuda_fast_take(OcCudaContext *ctx, uint32_t n, uint32_t *out);
  * prefill. A block includes its anchor; zero selects the checkpoint size. */
 OcError oc_cuda_enable_dflash2(OcCudaContext *ctx, const char *dir, uint32_t block);
 
+/* Configure a DFlash2 sequence before prefill. Temperature 0 (default)
+ * restores greedy decoding. Otherwise apply top-k (0 = full vocabulary)
+ * then top-p on the target. The seed advances by logical position only. */
+OcError oc_cuda_dflash2_sampling(OcCudaContext *ctx, float temperature,
+                                 uint32_t top_k, float top_p, uint64_t seed);
+
 /* After prefill(emit_first=true) and take(1), pass the last emitted token
  * in *token, its absolute position and the remaining generation budget.
- * Returns one target-greedy token, drawing from a verified prefix if present. */
+ * Returns one target token, drawing from a verified prefix if present. */
 OcError oc_cuda_fast_next(OcCudaContext *ctx, uint32_t pos, uint32_t remaining,
                           uint32_t *token);
 

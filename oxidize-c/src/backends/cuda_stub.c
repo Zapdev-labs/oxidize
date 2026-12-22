@@ -66,6 +66,13 @@ OcError oc_cuda_enable_dflash2(OcCudaContext *ctx, const char *dir, uint32_t blo
     return OC_ERR_BACKEND;
 }
 
+OcError oc_cuda_dflash2_sampling(OcCudaContext *ctx, float temperature,
+                                 uint32_t top_k, float top_p, uint64_t seed)
+{
+    (void)ctx; (void)temperature; (void)top_k; (void)top_p; (void)seed;
+    return OC_ERR_BACKEND;
+}
+
 OcError oc_cuda_fast_next(OcCudaContext *ctx, uint32_t pos, uint32_t remaining,
                           uint32_t *token)
 {

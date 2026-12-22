@@ -41,6 +41,7 @@
 #include "oxidize/quant.h"
 #include "cuda_prefill.h"
 #include "cuda_dflash2.h"
+#include "cuda_target_sample.h"
 #include "cuda_verify.h"
 #include "cuda_glimmer_attn.h"
 
@@ -78,12 +79,17 @@ struct OcCudaSpec {
     OcDraftTree *tree;
     uint32_t result[OC_DFLASH2_MAX_BLOCK + 1]; /* count followed by winning IDs */
     uint32_t next;
+    OcTargetSampler *sampler;
+    float temperature, top_p;
+    uint32_t top_k, origin;
+    uint64_t seed;
 };
 
 static void free_spec(OcCudaSpec *spec)
 {
     if (!spec) return;
     oc_draft_destroy(spec->draft);
+    oc_target_sampler_free(spec->sampler);
     cudaFree(spec->taps);
     cudaFree(spec->logits);
     cudaFree(spec->tree);
@@ -613,6 +619,13 @@ __global__ void k_f_argmax(const float *logits, uint32_t n,
     }
 }
 
+__global__ void k_spec_first(const uint32_t *ring, OcFastState *st)
+{
+    st->token = ring[0];
+    st->pos++;
+    st->step = 1;
+}
+
 __global__ void k_spec_noise(uint32_t *ids, uint32_t anchor, uint32_t mask)
 {
     ids[threadIdx.x] = threadIdx.x ? mask : anchor;
@@ -1088,6 +1101,25 @@ extern "C" OcError oc_cuda_enable_dflash2(OcCudaContext *ctx, const char *dir,
     return OC_OK;
 }
 
+extern "C" OcError oc_cuda_dflash2_sampling(OcCudaContext *ctx, float temperature,
+                                             uint32_t top_k, float top_p, uint64_t seed)
+{
+    if (!ctx || !ctx->spec || !isfinite(temperature) || temperature < 0 ||
+        (temperature > 0 && !(top_p > 0 && top_p <= 1)))
+        return OC_ERR_INVALID_ARG;
+    OcCudaSpec *spec = ctx->spec;
+    if (temperature > 0 && !spec->sampler) {
+        OcError e = oc_target_sampler_create(&spec->sampler, ctx->vocab_size,
+                                              spec->block, fast_stream(ctx));
+        if (e != OC_OK) return e;
+    }
+    spec->temperature = temperature;
+    spec->top_k = top_k;
+    spec->top_p = top_p;
+    spec->seed = seed;
+    return OC_OK;
+}
+
 static OcError verify_block(OcCudaContext *ctx, uint32_t anchor,
                             uint32_t pos, uint32_t n)
 {
@@ -1130,8 +1162,15 @@ static OcError verify_block(OcCudaContext *ctx, uint32_t anchor,
         return OC_ERR_BACKEND;
     k_f_logits<<<((size_t)n * v + 255) / 256, 256, 0, s>>>(
         spec->logits, n * v, ctx->logit_scale, ctx->logit_softcap);
-    k_f_argmax<<<n, 1024, 1024 * (sizeof(float) + sizeof(uint32_t)), s>>>(
-        spec->logits, v, ctx->d_fast_ring + 1, NULL);
+    if (spec->temperature > 0) {
+        OcError e = oc_target_sample(spec->sampler, spec->logits, n, tree,
+                                     pos - spec->origin + 1, spec->temperature,
+                                     spec->top_k, spec->top_p, spec->seed, ctx->d_fast_ring + 1);
+        if (e != OC_OK) return e;
+    } else {
+        k_f_argmax<<<n, 1024, 1024 * (sizeof(float) + sizeof(uint32_t)), s>>>(
+            spec->logits, v, ctx->d_fast_ring + 1, NULL);
+    }
     k_spec_accept<<<1, 1, 0, s>>>(ids, n, ctx->d_fast_ring, pos,
                                    (OcFastState *)ctx->d_fast_state, tree);
     if (tree) {
@@ -1254,8 +1293,19 @@ extern "C" OcError oc_cuda_fast_prefill(OcCudaContext *ctx,
             return OC_ERR_BACKEND;
     }
 
-    return fast_submit_head(ctx, s, emit_first, ctx->d_bx + ((n_ids - 1u) % T) * embd)
-         ? OC_OK : OC_ERR_BACKEND;
+    const bool draw = spec && spec->temperature > 0;
+    if (!fast_submit_head(ctx, s, emit_first && !draw, ctx->d_bx + ((n_ids - 1u) % T) * embd))
+        return OC_ERR_BACKEND;
+    if (draw) {
+        spec->origin = pos0 + (uint32_t)n_ids;
+        OcError e = oc_target_sample(spec->sampler, ctx->d_logits, 1, nullptr, 0,
+                                     spec->temperature, spec->top_k, spec->top_p,
+                                     spec->seed, ctx->d_fast_ring);
+        if (e != OC_OK) return e;
+        k_spec_first<<<1, 1, 0, s>>>(ctx->d_fast_ring, (OcFastState *)ctx->d_fast_state);
+        if (cudaGetLastError() != cudaSuccess) return OC_ERR_BACKEND;
+    }
+    return OC_OK;
 }
 
 /* ─── Attach / detach ────────────────────────────────────────────────────── */

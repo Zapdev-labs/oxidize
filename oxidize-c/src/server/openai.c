@@ -611,10 +611,15 @@ static char *generate_completion_unlocked(OcOpenaiState *st,
     }
     OcLlamaSession sess = {0};
     OcCudaContext *gpu = st->cuda;
-    const bool device_greedy = gpu && temperature <= 0;
+    const bool device_tokens = gpu && (gpu->spec || temperature <= 0);
+    if (gpu && gpu->spec) {
+        const uint64_t seed = (uint64_t)find_json_int_field(stream->request->body, "seed", 0);
+        if (oc_cuda_dflash2_sampling(gpu, temperature, 0, top_p, seed) != OC_OK)
+            return NULL;
+    }
     const bool filter = stream->chat && st->model->arch == OC_ARCH_MUSE_GLIMMER;
     OcGlimmerReply reply = {0};
-    if (gpu && !device_greedy) {
+    if (gpu && !device_tokens) {
         sess.logits = malloc(st->model->cfg.vocab_size * sizeof(float));
         if (!sess.logits) return NULL;
     } else if (!gpu && openai_session_init(st, &sess) != OC_OK) {
@@ -641,7 +646,7 @@ static char *generate_completion_unlocked(OcOpenaiState *st,
         }
     }
     stream->prompt_tokens = n_ids;
-    if (!device_greedy) {
+    if (!device_tokens) {
         uint32_t *grown = realloc(ids, (n_ids + (size_t)max_tokens) * sizeof(*ids));
         if (!grown) {
             free(ids);
@@ -680,7 +685,7 @@ static char *generate_completion_unlocked(OcOpenaiState *st,
     if (gpu) {
         if (cache) {
             size_t common = 0;
-            if (device_greedy) {
+            if (temperature <= 0) {
                 while (common < cache->length && common < n_ids &&
                        cache->ids[common] == ids[common]) common++;
                 consumed = oc_cuda_fast_reusable(gpu, common, n_ids, cache->high_water);
@@ -694,8 +699,8 @@ static char *generate_completion_unlocked(OcOpenaiState *st,
             stream->cached_tokens = consumed;
         }
         e = oc_cuda_fast_prefill(gpu, ids + consumed, n_ids - consumed,
-                                 (uint32_t)consumed, device_greedy);
-        if (e == OC_OK) e = device_greedy ? oc_cuda_fast_take(gpu, 1, &tok)
+                                 (uint32_t)consumed, device_tokens);
+        if (e == OC_OK) e = device_tokens ? oc_cuda_fast_take(gpu, 1, &tok)
                                           : oc_cuda_fast_logits(gpu, sess.logits);
     } else if (consumed < n_ids) {
         e = oc_llama_prefill(&sess, ids + consumed, n_ids - consumed,
@@ -713,7 +718,7 @@ static char *generate_completion_unlocked(OcOpenaiState *st,
 
     size_t n_hist = n_ids;
     for (int t = 0; t < max_tokens; t++) {
-        if (device_greedy) {
+        if (device_tokens) {
             if (t > 0) {
                 e = oc_cuda_fast_next(gpu, (uint32_t)n_ids+t-1, max_tokens-t, &tok);
                 if (e != OC_OK) break;
@@ -742,7 +747,7 @@ static char *generate_completion_unlocked(OcOpenaiState *st,
             free(piece);
             if (!keep_generating) break;
         }
-        if (device_greedy || t+1 == max_tokens) continue;
+        if (device_tokens || t+1 == max_tokens) continue;
         if (gpu) {
             e = oc_cuda_fast_feed(gpu, tok);
             if (e == OC_OK) e = oc_cuda_fast_step(gpu);
@@ -752,7 +757,7 @@ static char *generate_completion_unlocked(OcOpenaiState *st,
         }
         if (e != OC_OK) break;
     }
-    if (cache && device_greedy && e == OC_OK) {
+    if (cache && temperature <= 0 && e == OC_OK) {
         cache->ids = ids;
         cache->length = n_ids;
         const size_t end = n_ids + stream->completion_tokens;
@@ -1136,7 +1141,7 @@ static void handle_responses(OcOpenaiState *st, const OcHttpRequest *req,
         find_json_int_field(req->body, "max_tokens", glimmer ? OC_GLIMMER_CHAT_TOKENS : 128));
     double temp = find_json_double_field(req->body, "temperature", 0.0);
     double top_p = find_json_double_field(req->body, "top_p", 0.95);
-    OcCompletionStream stream_ctx = {0};
+    OcCompletionStream stream_ctx = {.request = req};
     char *rendered = NULL;
     if (glimmer) {
         OcChatMessage input = {"user", prompt};

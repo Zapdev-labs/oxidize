@@ -10,6 +10,7 @@
 #include "oxidize/cuda_mmq.h"
 #include "cuda_glimmer_attn.h"
 #include "cuda_dflash2.h"
+#include "cuda_target_sample.h"
 #include <cuda_fp16.h>
 #include "cuda_prefill.h"
 #include "cuda_verify.h"
@@ -170,10 +171,61 @@ static bool st_wide_int8(const OcCudaWeight &w, const uint8_t *packed, size_t ro
     return ok;
 }
 
+/* Temperature 1/2 gives masses 4:3:2:1 in descending token order.
+ * Seed 0 draws 0.88331 at depth 0 and 0.43153 at depth 1. The siblings
+ * must agree regardless of physical slot. The flat last row exercises
+ * stable ties and renormalization across a partial final CDF chunk. */
+static bool st_target_sample()
+{
+    constexpr unsigned V = 2051, rows = 4;
+    float logits[rows * V] = {}, *d_logits = nullptr;
+    for (unsigned row = 0; row < 3; row++) {
+        for (unsigned i = 0; i < V; i++)
+            logits[row * V + i] = i < V - 4 ? -120.f : 0.5f * logf(float(i - (V - 5)));
+    }
+    unsigned *tokens = nullptr, got[rows];
+    OcDraftTree tree = {}, *d_tree = nullptr;
+    tree.depth[1] = tree.depth[2] = 1;
+    OcTargetSampler *sampler = nullptr;
+    bool ok = cudaMalloc(&d_logits, sizeof(logits)) == cudaSuccess &&
+        cudaMalloc(&tokens, sizeof(got)) == cudaSuccess &&
+        cudaMalloc(&d_tree, sizeof(tree)) == cudaSuccess &&
+        cudaMemcpy(d_tree, &tree, sizeof(tree), cudaMemcpyHostToDevice) == cudaSuccess &&
+        cudaMemcpy(d_logits, logits, sizeof(logits), cudaMemcpyHostToDevice) == cudaSuccess &&
+        oc_target_sampler_create(&sampler, V, rows, nullptr) == OC_OK;
+    const struct {
+        unsigned k;
+        float p;
+        unsigned expected[rows];
+    } cases[] = {
+        {0, 1.f, {V - 3, V - 2, V - 2, 1811}},
+        {0, .65f, {V - 2, V - 1, V - 1, 1178}},
+        {2, 1.f, {V - 2, V - 1, V - 1, 1}},
+        {2, .5f, {V - 1, V - 1, V - 1, 0}},
+    };
+    for (const auto &test : cases) {
+        ok = ok && oc_target_sample(sampler, d_logits, rows, d_tree, 0, .5f,
+                                     test.k, test.p, 0, tokens) == OC_OK &&
+            cudaMemcpy(got, tokens, sizeof(got), cudaMemcpyDeviceToHost) == cudaSuccess &&
+            memcmp(got, test.expected, sizeof(got)) == 0;
+    }
+    /* One token left: no tree, but stream position must not reset. */
+    ok = ok && oc_target_sample(sampler, d_logits, 1, nullptr, 2, .5f, 0, 1.f, 0, tokens) == OC_OK &&
+        cudaMemcpy(got, tokens, sizeof(*got), cudaMemcpyDeviceToHost) == cudaSuccess &&
+        got[0] == V - 1;
+    oc_target_sampler_free(sampler);
+    cudaFree(d_logits);
+    cudaFree(tokens);
+    cudaFree(d_tree);
+    return ok;
+}
+
 OcError oc_cuda_selftest(void)
 {
     if (!oc_cuda_available()) return OC_ERR_BACKEND;
     if (oc_verify_supported()) {
+        if (!st_target_sample()) return st_fail("target sampling");
+        fprintf(stderr, "cuda-selftest: target top-k + nucleus, partial CDF and tree RNG OK\n");
         if (!st_glimmer_attention()) return st_fail("Glimmer attention");
         fprintf(stderr, "cuda-selftest: Glimmer GQA causal, window and split KV OK\n");
     }
