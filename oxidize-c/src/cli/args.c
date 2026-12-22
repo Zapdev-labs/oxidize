@@ -209,8 +209,14 @@ static bool parse_value_flag(OcCliArgs *a, const char *arg, const char *val,
     else if (match(arg, "--rate-limit"))  { a->rate_limit_rpm = atoi(val); *consumed_val = true; }
     else if (match(arg, "--cors-origin")) { a->cors_origin = val; *consumed_val = true; }
     else if (match(arg, "--draft-model"))  { a->draft_model = val; *consumed_val = true; }
-    else if (match(arg, "--draft-tokens")) { a->draft_tokens = atoi(val); *consumed_val = true; }
+    else if (match(arg, "--draft-tokens")) {
+        uint32_t n;
+        if (!oc_parse_u32(val, &n) || n > 16) cli_bad_value(arg, val);
+        else a->draft_tokens = (int)n;
+        *consumed_val = true;
+    }
     else if (match(arg, "--spec-type"))    { a->spec_type = val; *consumed_val = true; }
+    else if (match(arg, "--reasoning-effort")) { a->reasoning_effort = val; *consumed_val = true; }
     else if (match(arg, "--mtp-model"))    { a->mtp_model = val; *consumed_val = true; }
     else if (match(arg, "--quantize"))     { a->quantize_input = val; *consumed_val = true; }
     else if (match(arg, "--output"))       { a->quantize_output = val; *consumed_val = true; }
@@ -273,7 +279,9 @@ void oc_cli_parse_args(int argc, char **argv, OcCliArgs *a)
 
         bool consumed_val = false;
         const char *val = (i + 1 < argc) ? argv[i + 1] : NULL;
-        if (match(arg, "--exl3") && (!val || val[0] == '-')) {
+        if ((match(arg, "--exl3") || match(arg, "--draft-model") ||
+             match(arg, "--draft-tokens") || match(arg, "--spec-type") ||
+             match(arg, "--reasoning-effort")) && (!val || val[0] == '-')) {
             cli_bad_value(arg, val);
             continue;
         }
@@ -288,6 +296,8 @@ void oc_cli_parse_args(int argc, char **argv, OcCliArgs *a)
             a->prompt = arg;
         }
     }
+    if (a->reasoning_effort && !a->chat)
+        cli_bad_value("--reasoning-effort requires --chat", a->reasoning_effort);
 }
 
 /* ─── Subcommand parsing ──────────────────────────────────────────────────
@@ -325,7 +335,9 @@ bool oc_cli_context_parse(int argc, char **argv, OcCliContext *ctx)
         if (match(arg, "--gpu"))        { ctx->gpu = true; continue; }
 
         const char *val = (i + 1 < argc) ? argv[i + 1] : NULL;
-        if ((match(arg, "--exl3") || match(arg, "--expert-type") || match(arg, "--draft-tokens")) &&
+        if ((match(arg, "--exl3") || match(arg, "--expert-type") ||
+             match(arg, "--draft-tokens") || match(arg, "--draft-model") ||
+             match(arg, "--spec-type") || match(arg, "--reasoning-effort")) &&
             (!val || val[0] == '-')) {
             cli_bad_value(arg, val);
             continue;
@@ -366,6 +378,9 @@ bool oc_cli_context_parse(int argc, char **argv, OcCliContext *ctx)
             i++;
         }
         else if (match(arg, "--mtp-model"))      { ctx->mtp_model = val; i++; }
+        else if (match(arg, "--draft-model"))    { ctx->draft_model = val; i++; }
+        else if (match(arg, "--spec-type"))      { ctx->spec_type = val; i++; }
+        else if (match(arg, "--reasoning-effort")) { ctx->reasoning_effort = val; i++; }
         else if (match(arg, "--draft-tokens")) {
             uint32_t n;
             if (!oc_parse_u32(val, &n) || n > 16) cli_bad_value(arg, val);
@@ -464,5 +479,7 @@ bool oc_cli_context_parse(int argc, char **argv, OcCliContext *ctx)
         }
         else if (arg[0] != '-' && ctx->prompt == NULL) { ctx->prompt = arg; }
     }
+    if (ctx->reasoning_effort && !ctx->chat)
+        cli_bad_value("--reasoning-effort requires --chat", ctx->reasoning_effort);
     return true;
 }

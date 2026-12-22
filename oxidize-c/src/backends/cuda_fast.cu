@@ -40,10 +40,15 @@
 #include "oxidize/log.h"
 #include "oxidize/quant.h"
 #include "cuda_prefill.h"
+#include "cuda_dflash2.h"
+#include "cuda_verify.h"
+#include "cuda_glimmer_attn.h"
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 #include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #define FAST_BLOCK         256u
@@ -64,6 +69,25 @@ typedef struct {
     uint32_t step;
     uint32_t pad;
 } OcFastState;
+
+struct OcCudaSpec {
+    OcCudaDraft *draft;
+    const OcDFlash2Config *cfg;
+    uint32_t block;
+    float *taps;    /* [window, taps, hidden] for prefill or verification */
+    float *logits;  /* reused for draft and target [block, vocab] */
+    uint32_t result[OC_DFLASH2_MAX_BLOCK + 1]; /* count followed by winning IDs */
+    uint32_t next;
+};
+
+static void free_spec(OcCudaSpec *spec)
+{
+    if (!spec) return;
+    oc_draft_destroy(spec->draft);
+    cudaFree(spec->taps);
+    cudaFree(spec->logits);
+    free(spec);
+}
 
 /* ─── Reductions ─────────────────────────────────────────────────────────── */
 
@@ -510,6 +534,7 @@ __global__ void k_f_argmax(const float *logits, uint32_t n,
 {
     extern __shared__ float sred[];
     uint32_t *ired = (uint32_t *)(sred + blockDim.x);
+    logits += (size_t)blockIdx.x * n;
 
     const uint32_t tid = threadIdx.x;
     float bv = -INFINITY;
@@ -539,12 +564,34 @@ __global__ void k_f_argmax(const float *logits, uint32_t n,
                 idx = ired[w];
             }
         }
+        if (!st) {
+            ring[blockIdx.x] = idx;
+            return;
+        }
         const uint32_t slot = st->step;
         ring[slot] = idx;
         st->token = idx;
         st->pos++;
         st->step = slot + 1u;
     }
+}
+
+__global__ void k_spec_noise(uint32_t *ids, uint32_t anchor, uint32_t mask)
+{
+    ids[threadIdx.x] = threadIdx.x ? mask : anchor;
+}
+
+/* Score row i predicts input i+1. A mismatch commits the target prediction,
+ * never the proposed ID. If all match there is one bonus prediction. */
+__global__ void k_spec_accept(const uint32_t *ids, uint32_t n, uint32_t *result,
+                              uint32_t pos, OcFastState *st)
+{
+    uint32_t committed = 1;
+    while (committed < n && result[committed] == ids[committed]) committed++;
+    result[0] = committed;
+    st->token = result[committed];
+    st->pos = pos + committed;
+    st->step = 0;
 }
 
 /* ─── Launch helpers ─────────────────────────────────────────────────────── */
@@ -563,6 +610,8 @@ static bool fast_qx(OcCudaContext *ctx, const float *d_x, size_t cols,
 {
     if (ctx->prefill && n_tok >= WIDE_MIN)
         return oc_prefill_cast(d_x, ctx->d_xh, cols * n_tok, s);
+    if (ctx->d_output.tiled)
+        return oc_verify_inputs(d_x, ctx->d_xh, n_tok, cols, s);
     return oc_cuda_mmq_quantize_x(d_x, ctx->d_xq, ctx->d_xs,
                                   ctx->d_xqsum, ctx->d_xh, n_tok, cols, cols, s);
 }
@@ -575,6 +624,8 @@ static bool fast_mv(OcCudaContext *ctx, const OcCudaWeight *w,
 {
     if (ctx->prefill && n >= WIDE_MIN)
         return oc_prefill_gemm(ctx->prefill, w, ctx->d_xh, out, n);
+    if (w->tiled)
+        return oc_verify_project(w, ctx->d_xh, out, n, s);
     if (oc_cuda_mmq_xq_supported(w->qtype, w->cols))
         return oc_cuda_mmq_matvec_xq(w->qtype, w->data, ctx->d_xq, ctx->d_xs,
                                      ctx->d_xqsum, ctx->d_xh, out, n, w->rows,
@@ -670,18 +721,24 @@ static bool fast_layer(OcCudaContext *ctx, uint32_t l, uint32_t n_tok,
                     + (size_t)l * ctx->n_ctx * ctx->kv_row;
         __half *vvl = (__half *)ctx->d_kv_v
                     + (size_t)l * ctx->n_ctx * ctx->kv_row;
-        const size_t nsc = ctx->n_ctx <= FAST_ATTN_SMEM_SCORE_CAP
-                         ? ctx->n_ctx : 0u;
-        const size_t asmem = ((size_t)hd + FAST_ATTN_THREADS + nsc)
-                           * sizeof(float);
-        /* Scores are reused across tiles, independent of the GEMM width. */
-        for (uint32_t t = 0; t < n_tok; t += FAST_BATCH) {
-            const uint32_t rows = min(n_tok - t, FAST_BATCH);
-            k_f_attention<<<dim3(nh, rows), FAST_ATTN_THREADS, asmem, s>>>(
-                ctx->d_bq + t * qd, kkl, vvl, ctx->d_battn + t * qd, ctx->d_bscores,
-                ctx->n_ctx, nh, nkv, hd,
-                ctx->attn_scale > 0.0f ? ctx->attn_scale : rsqrtf((float)hd),
-                ctx->kv_row, pos0 + t, st, qd, qd, ctx->l_sliding ? ctx->l_sliding[l] : 0u);
+        const uint32_t window = ctx->l_sliding ? ctx->l_sliding[l] : 0u;
+        if (ctx->glimmer_flash) {
+            oc_glimmer_attn(ctx->d_bq, kkl, vvl, ctx->d_battn, n_tok, pos0,
+                            st ? &st->pos : NULL, window, ctx->d_bscores, s);
+        } else {
+            const size_t nsc = ctx->n_ctx <= FAST_ATTN_SMEM_SCORE_CAP
+                             ? ctx->n_ctx : 0u;
+            const size_t asmem = ((size_t)hd + FAST_ATTN_THREADS + nsc)
+                               * sizeof(float);
+            /* Scores are reused across tiles, independent of the GEMM width. */
+            for (uint32_t t = 0; t < n_tok; t += FAST_BATCH) {
+                const uint32_t rows = min(n_tok - t, FAST_BATCH);
+                k_f_attention<<<dim3(nh, rows), FAST_ATTN_THREADS, asmem, s>>>(
+                    ctx->d_bq + t * qd, kkl, vvl, ctx->d_battn + t * qd, ctx->d_bscores,
+                    ctx->n_ctx, nh, nkv, hd,
+                    ctx->attn_scale > 0.0f ? ctx->attn_scale : rsqrtf((float)hd),
+                    ctx->kv_row, pos0 + t, st, qd, qd, window);
+            }
         }
     }
 
@@ -717,15 +774,30 @@ static bool fast_layer(OcCudaContext *ctx, uint32_t l, uint32_t n_tok,
     return cudaGetLastError() == cudaSuccess;
 }
 
+/* Capture only rows inside the assistant window. target_layer_ids in the
+ * SafeTensors config index decoder block outputs, not the embedding input. */
 static bool fast_body(OcCudaContext *ctx, uint32_t n, uint32_t pos0,
-                      const OcFastState *st, cudaStream_t s)
+                      const OcFastState *st, cudaStream_t s,
+                      OcCudaSpec *spec = NULL, uint32_t first = 0)
 {
     if (ctx->glimmer)
         k_f_rmsnorm<<<dim3(1, n), FAST_BLOCK, FAST_BLOCK * sizeof(float), s>>>(
             ctx->d_bx, NULL, ctx->d_bx, ctx->n_embd, ctx->rms_norm_eps, 1.0f,
             ctx->n_embd);
-    for (uint32_t l = 0; l < ctx->n_layer; l++)
+    for (uint32_t l = 0; l < ctx->n_layer; l++) {
         if (!fast_layer(ctx, l, n, pos0, st, s)) return false;
+        if (!spec || pos0 + n <= first) continue;
+        const size_t nt = spec->cfg->n_target_layer_ids;
+        for (size_t k = 0; k < nt; k++) {
+            if (l != spec->cfg->target_layer_ids[k]) continue;
+            const size_t start = max(pos0, first);
+            const size_t row = ctx->n_embd * sizeof(float);
+            float *dst = spec->taps + ((start - first) * nt + k) * ctx->n_embd;
+            if (cudaMemcpy2DAsync(dst, row * nt, ctx->d_bx + (start - pos0) * ctx->n_embd,
+                                  row, row, pos0 + n - start, cudaMemcpyDeviceToDevice,
+                                  s) != cudaSuccess) return false;
+        }
+    }
     return true;
 }
 
@@ -854,6 +926,153 @@ extern "C" OcError oc_cuda_fast_decode(OcCudaContext *ctx, uint32_t n)
     return cudaGetLastError() == cudaSuccess ? OC_OK : OC_ERR_BACKEND;
 }
 
+/* The embedding lookup retains the original packed GGUF layout. Convert
+ * only the matrix projections, one at a time, to limit peak device memory. */
+static bool prepare_verifier(OcCudaContext *ctx)
+{
+    /* All narrow projections consume the same activation format. The wide
+     * path already checked each layer's K quant; only repack an untied,
+     * compatible head and complete 16-row tiles. */
+    const OcCudaWeight &head = ctx->d_output;
+    if (!ctx->glimmer_flash || !ctx->prefill || head.tiled ||
+        head.data == ctx->d_tok_embeddings.data || head.rows % 16 ||
+        (head.qtype != OC_QUANT_Q4_K_S && head.qtype != OC_QUANT_Q4_K_M &&
+         head.qtype != OC_QUANT_Q6_K)) return true;
+    for (uint32_t l = 0; l < ctx->n_layer; l++) {
+        OcCudaWeight *weights[] = {
+            &ctx->d_attn_q[l], &ctx->d_attn_k[l], &ctx->d_attn_v[l],
+            &ctx->d_attn_gate[l], &ctx->d_attn_output[l], &ctx->d_ffn_gate[l],
+            &ctx->d_ffn_up[l], &ctx->d_ffn_down[l], l == 0 ? &ctx->d_output : NULL,
+        };
+        for (OcCudaWeight *w : weights) {
+            if (!w) continue;
+            const size_t bytes = w->rows * w->row_bytes;
+            if (!oc_verify_repack(w, fast_stream(ctx))) return false;
+            ctx->vram_weight_bytes = ctx->vram_weight_bytes - bytes + w->rows * w->row_bytes;
+        }
+    }
+    oc_log(OC_LOG_INFO, "cuda: integer MMA verifier, %.1f MiB of target weights",
+           ctx->vram_weight_bytes / (1024.0 * 1024.0));
+    return true;
+}
+
+extern "C" OcError oc_cuda_enable_dflash2(OcCudaContext *ctx, const char *dir,
+                                           uint32_t block)
+{
+    /* Enable only before the first decode. All target projections were
+     * already prepared at attach, independently of draft selection. */
+    if (!oc_cuda_fast_supported(ctx) || !ctx->glimmer || ctx->spec || ctx->fast_graph ||
+        !ctx->d_tok_embeddings.packed || !dir || !*dir) return OC_ERR_INVALID_ARG;
+    OcCudaSpec *spec = (OcCudaSpec *)calloc(1, sizeof(*spec));
+    if (!spec) return OC_ERR_OOM;
+    const size_t len = strlen(dir) + sizeof("/model.safetensors");
+    char *paths = (char *)malloc(2 * len);
+    if (!paths) { free(spec); return OC_ERR_OOM; }
+    snprintf(paths, len, "%s/model.safetensors", dir);
+    snprintf(paths + len, len, "%s/config.json", dir);
+    OcError e = oc_draft_create(&spec->draft, paths, paths + len, fast_stream(ctx));
+    free(paths);
+    if (e != OC_OK) { free(spec); return e; }
+    const OcDFlash2Config *cfg = oc_draft_config(spec->draft);
+    if (!block) block = (uint32_t)cfg->block_size;
+    if (cfg->hidden_size != ctx->n_embd || cfg->vocab_size != ctx->vocab_size ||
+        cfg->num_target_layers != ctx->n_layer || cfg->mask_token_id >= ctx->vocab_size ||
+        block < 2 || block > cfg->block_size || block > OC_DFLASH2_MAX_BLOCK ||
+        block > ctx->fast_batch || block > cfg->sliding_window) {
+        free_spec(spec);
+        return OC_ERR_MODEL;
+    }
+    for (size_t i = 0; i < cfg->n_target_layer_ids; i++) {
+        if (cfg->target_layer_ids[i] >= ctx->n_layer) {
+            free_spec(spec);
+            return OC_ERR_MODEL;
+        }
+    }
+    spec->cfg = cfg;
+    spec->block = block;
+    const size_t width = cfg->n_target_layer_ids * ctx->n_embd;
+    if (cudaMalloc(&spec->taps, cfg->sliding_window * width * sizeof(float)) != cudaSuccess ||
+        cudaMalloc(&spec->logits, (size_t)block * ctx->vocab_size * sizeof(float)) != cudaSuccess) {
+        free_spec(spec);
+        return OC_ERR_OOM;
+    }
+    ctx->spec = spec;
+    oc_log(OC_LOG_INFO, "cuda: DFlash2 enabled, block=%u, context window=%zu",
+           block, cfg->sliding_window);
+    return OC_OK;
+}
+
+static OcError verify_block(OcCudaContext *ctx, uint32_t anchor,
+                            uint32_t pos, uint32_t n)
+{
+    OcCudaSpec *spec = ctx->spec;
+    cudaStream_t s = fast_stream(ctx);
+    const OcCudaWeight *emb = &ctx->d_tok_embeddings;
+    const uint32_t d = ctx->n_embd, v = ctx->vocab_size;
+    uint32_t *ids = ctx->d_bprompt;
+
+    /* Append the committed rows of the preceding verify only. Rejected
+     * target KV rows sit beyond pos and are overwritten before use. */
+    const uint32_t previous = spec->result[0];
+    if (previous) {
+        OcError e = oc_draft_append(spec->draft, spec->taps, pos - previous, previous);
+        if (e != OC_OK) return e;
+    }
+    k_spec_noise<<<1, n, 0, s>>>(ids, anchor, spec->cfg->mask_token_id);
+    if (n > 1) {
+        /* The assistant consumes raw input embeddings and the unscaled head.
+         * Glimmer's weightless embedding norm belongs to the target only. */
+        if (!oc_cuda_mmq_get_row_batch(emb->qtype, emb->data, ids, ctx->d_bx, d, d, n, s))
+            return OC_ERR_BACKEND;
+        OcError e = oc_draft_forward(spec->draft, ctx->d_bx, pos, n, ctx->d_bnormed);
+        if (e != OC_OK) return e;
+        if (!fast_qx(ctx, ctx->d_bnormed, d, n, s) ||
+            !fast_mv(ctx, &ctx->d_output, ctx->d_bnormed, spec->logits, n, s))
+            return OC_ERR_BACKEND;
+        e = oc_draft_select(spec->draft, spec->logits, anchor, n, ids);
+        if (e != OC_OK) return e;
+    }
+    if (!oc_cuda_mmq_get_row_batch(emb->qtype, emb->data, ids, ctx->d_bx, d, d, n, s) ||
+        !fast_body(ctx, n, pos, NULL, s, spec, pos))
+        return OC_ERR_BACKEND;
+    k_f_rmsnorm<<<dim3(1, n), FAST_BLOCK, FAST_BLOCK * sizeof(float), s>>>(
+        ctx->d_bx, ctx->d_final_norm, ctx->d_bnormed, d,
+        ctx->rms_norm_eps, ctx->norm_scale, d);
+    if (!fast_qx(ctx, ctx->d_bnormed, d, n, s) ||
+        !fast_mv(ctx, &ctx->d_output, ctx->d_bnormed, spec->logits, n, s))
+        return OC_ERR_BACKEND;
+    k_f_logits<<<((size_t)n * v + 255) / 256, 256, 0, s>>>(
+        spec->logits, n * v, ctx->logit_scale, ctx->logit_softcap);
+    k_f_argmax<<<n, 1024, 1024 * (sizeof(float) + sizeof(uint32_t)), s>>>(
+        spec->logits, v, ctx->d_fast_ring + 1, NULL);
+    k_spec_accept<<<1, 1, 0, s>>>(ids, n, ctx->d_fast_ring, pos,
+                                   (OcFastState *)ctx->d_fast_state);
+    if (cudaGetLastError() != cudaSuccess ||
+        oc_cuda_fast_take(ctx, n + 1, spec->result) != OC_OK)
+        return OC_ERR_BACKEND;
+    spec->next = 1;
+    ctx->verify_steps++;
+    return OC_OK;
+}
+
+extern "C" OcError oc_cuda_fast_next(OcCudaContext *ctx, uint32_t pos,
+                                      uint32_t remaining, uint32_t *token)
+{
+    if (!ctx || !token || !remaining || pos >= ctx->n_ctx) return OC_ERR_INVALID_ARG;
+    OcCudaSpec *spec = ctx->spec;
+    if (!spec) {
+        OcError e = oc_cuda_fast_decode(ctx, 1);
+        return e == OC_OK ? oc_cuda_fast_take(ctx, 1, token) : e;
+    }
+    if (spec->next > spec->result[0]) {
+        const uint32_t n = min(spec->block, min(remaining, ctx->n_ctx - pos));
+        OcError e = verify_block(ctx, *token, pos, n);
+        if (e != OC_OK) return e;
+    }
+    *token = spec->result[spec->next++];
+    return OC_OK;
+}
+
 extern "C" OcError oc_cuda_fast_prefill(OcCudaContext *ctx,
                                         const uint32_t *ids, size_t n_ids,
                                         uint32_t pos0, bool emit_first)
@@ -868,6 +1087,11 @@ extern "C" OcError oc_cuda_fast_prefill(OcCudaContext *ctx,
     const uint32_t embd = ctx->n_embd;
     const uint32_t block = FAST_BLOCK;
     const uint32_t T = ctx->fast_batch;
+    OcCudaSpec *spec = emit_first ? ctx->spec : NULL;
+    const uint32_t keep = spec && n_ids > spec->cfg->sliding_window
+        ? (uint32_t)spec->cfg->sliding_window : (uint32_t)n_ids;
+    const uint32_t first = pos0 + (uint32_t)n_ids - keep;
+    ctx->verify_steps = 0;
 
     for (size_t base = 0; base < n_ids; base += T) {
         const uint32_t tn = (uint32_t)((n_ids - base < T)
@@ -893,7 +1117,14 @@ extern "C" OcError oc_cuda_fast_prefill(OcCudaContext *ctx,
                 embd, embd);
         }
 
-        if (!fast_body(ctx, tn, p0, NULL, s)) return OC_ERR_BACKEND;
+        if (!fast_body(ctx, tn, p0, NULL, s, spec, first)) return OC_ERR_BACKEND;
+    }
+
+    if (spec) {
+        spec->result[0] = 0;
+        spec->next = 1;
+        OcError e = oc_draft_append(spec->draft, spec->taps, first, keep);
+        if (e != OC_OK) return e;
     }
 
     /* Seed the decode state: pos = pos0 + n_ids - 1, so the argmax's pos++
@@ -1009,6 +1240,14 @@ extern "C" void oc_cuda_fast_attach(OcCudaContext *ctx)
     const size_t wide = wide_workspace(ctx);
     if (wide) ctx->prefill = oc_prefill_create(wide, s);
     const uint32_t T = min(ctx->n_ctx, ctx->prefill ? WIDE_BATCH : FAST_BATCH);
+    ctx->glimmer_flash = ctx->glimmer && ctx->n_head == 32 && ctx->n_head_kv == 2 &&
+        ctx->head_dim == 128 && (ctx->attn_scale <= 0 ||
+         fabsf(ctx->attn_scale - rsqrtf(128.0f)) < 1e-7f) && oc_verify_supported();
+    const size_t attn_bytes = ctx->glimmer_flash ? oc_glimmer_attn_scratch(ctx->n_ctx)
+        : (size_t)min(T, FAST_BATCH) * ctx->n_head * ctx->n_ctx * sizeof(float);
+    /* Use precisely the same reductions with and without a draft. Pack
+     * before graph capture, which retains the projection addresses. */
+    if (!prepare_verifier(ctx)) goto fail;
 
 #define FAST_ALLOC(ptr, bytes)                                              \
     do {                                                                    \
@@ -1026,8 +1265,7 @@ extern "C" void oc_cuda_fast_attach(OcCudaContext *ctx)
     FAST_ALLOC(ctx->d_battn,   (size_t)T * qd * sizeof(float));
     FAST_ALLOC(ctx->d_bg,      (size_t)T * n_ff * sizeof(float));
     FAST_ALLOC(ctx->d_bu,      (size_t)T * n_ff * sizeof(float));
-    FAST_ALLOC(ctx->d_bscores, (size_t)min(T, FAST_BATCH) * ctx->n_head * ctx->n_ctx
-                               * sizeof(float));
+    if (attn_bytes) FAST_ALLOC(ctx->d_bscores, attn_bytes);
     FAST_ALLOC(ctx->d_bprompt, T * sizeof(uint32_t));
 
     /* int8-activation scratch for the dp4a matvecs. Sized for the widest
@@ -1039,9 +1277,11 @@ extern "C" void oc_cuda_fast_attach(OcCudaContext *ctx)
         const uint32_t mg = max_cols / 32u;
         ctx->xq_max_groups = mg;
         const size_t groups = (size_t)min(T, WIDE_MIN) * mg;
-        FAST_ALLOC(ctx->d_xq,    groups * 32u);
-        FAST_ALLOC(ctx->d_xs,    groups * 2u * sizeof(float));
-        FAST_ALLOC(ctx->d_xqsum, groups * 2u * sizeof(int32_t));
+        if (!ctx->d_output.tiled) {
+            FAST_ALLOC(ctx->d_xq,    groups * 32u);
+            FAST_ALLOC(ctx->d_xs,    groups * 2u * sizeof(float));
+            FAST_ALLOC(ctx->d_xqsum, groups * 2u * sizeof(int32_t));
+        }
         FAST_ALLOC(ctx->d_xh,    (size_t)T * mg * 64u);
     }
 #undef FAST_ALLOC
@@ -1067,6 +1307,8 @@ extern "C" void oc_cuda_fast_detach(OcCudaContext *ctx)
         cudaGraphDestroy((cudaGraph_t)ctx->fast_graph);
         ctx->fast_graph = NULL;
     }
+    free_spec(ctx->spec);
+    ctx->spec = NULL;
     oc_prefill_destroy(ctx->prefill);
     ctx->prefill = NULL;
     cudaFree(ctx->d_fast_state); ctx->d_fast_state = NULL;

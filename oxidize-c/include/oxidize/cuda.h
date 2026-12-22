@@ -198,6 +198,7 @@ typedef struct OcCudaContext {
      * init when the model shape qualifies (dense llama-family, all weights
      * packed); fast_ok=false otherwise and the CLI keeps the old path. */
     bool      fast_ok;
+    bool      glimmer_flash;     /* 32:2 GQA, head_dim=128, Ampere or later */
     void     *fast_stream;       /* one non-blocking stream for all fast work */
     void     *d_fast_state;      /* opaque 16-byte device state struct        */
     uint32_t *d_fast_ring;       /* emitted-token ring on device              */
@@ -212,6 +213,8 @@ typedef struct OcCudaContext {
     uint32_t *d_bprompt;
     uint32_t  fast_batch;
     struct OcCudaPrefill *prefill; /* wide Q4_K/Q6_K prompt GEMMs only */
+    struct OcCudaSpec *spec;       /* optional greedy DFlash2 verifier */
+    uint32_t verify_steps;         /* reset by prefill */
     /* int8-activation scratch for the dp4a matvecs (cuda_mmq.h xq path):
      * quantized activations, per-group float2 {scale, exact fp32 sum} pairs,
      * and per-16 int8 sums. One shared scratch, consumed immediately after
@@ -219,7 +222,7 @@ typedef struct OcCudaContext {
     int8_t   *d_xq;
     float    *d_xs;             /* float2 per group: {scale, sum} */
     int32_t  *d_xqsum;
-    void     *d_xh;             /* __half per element: xq*scale (mma path)  */
+    void     *d_xh;             /* half activations or integer MMA tiles     */
     uint32_t  xq_max_groups;    /* groups the scratch is sized for          */
     /* Device memory accounting, filled during init (for --verbose reporting). */
     size_t vram_weight_bytes;   /* all weight tensors                       */
@@ -289,6 +292,16 @@ OcError oc_cuda_fast_decode(OcCudaContext *ctx, uint32_t n);
 
 /* Wait for the fast stream, then copy the first n ring tokens to out. */
 OcError oc_cuda_fast_take(OcCudaContext *ctx, uint32_t n, uint32_t *out);
+
+/* Attach the BF16 assistant directory to a compatible Glimmer target before
+ * prefill. A block includes its anchor; zero selects the checkpoint size. */
+OcError oc_cuda_enable_dflash2(OcCudaContext *ctx, const char *dir, uint32_t block);
+
+/* After prefill(emit_first=true) and take(1), pass the last emitted token
+ * in *token, its absolute position and the remaining generation budget.
+ * Returns one target-greedy token, drawing from a verified prefix if present. */
+OcError oc_cuda_fast_next(OcCudaContext *ctx, uint32_t pos, uint32_t remaining,
+                          uint32_t *token);
 
 /* Wait for the fast stream, then copy logits[vocab_size] to host. */
 OcError oc_cuda_fast_logits(OcCudaContext *ctx, float *out);

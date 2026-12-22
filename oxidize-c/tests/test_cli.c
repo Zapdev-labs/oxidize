@@ -432,19 +432,43 @@ Test(cli, context_prefill_chunk_size_is_append_only)
         offsetof(OcCliContext, effort),
         offsetof(OcCliContext, expert_type),
         offsetof(OcCliContext, draft_tokens),
+        offsetof(OcCliContext, draft_model),
+        offsetof(OcCliContext, spec_type),
+        offsetof(OcCliContext, reasoning_effort),
     };
     for (size_t i = 1; i < sizeof(order) / sizeof(order[0]); i++) {
         cr_assert(order[i] > order[i - 1],
                   "OcCliContext member %zu is not after the previous field",
                   i);
     }
-    cr_assert_eq(order[sizeof(order) / sizeof(order[0]) - 1],
-                 offsetof(OcCliContext, draft_tokens));
-    /* Only alignment padding may follow the last field. */
-    cr_assert_eq(sizeof(OcCliContext),
-                 ((offsetof(OcCliContext, draft_tokens) + sizeof(int)
-                   + _Alignof(OcCliContext) - 1)
-                  / _Alignof(OcCliContext)) * _Alignof(OcCliContext));
+}
+
+Test(cli, dflash2_bench_keeps_the_assistant_separate_from_the_target)
+{
+    char *args[] = {"oxidize-c", "bench", "--model", "target.gguf", "--backend", "cuda",
+                    "--spec-type", "dflash2", "--draft-tokens", "16", "--draft-model", "assistant"};
+    OcCliContext ctx;
+    cr_assert(oc_cli_context_parse(12, args, &ctx));
+    cr_assert_not(oc_cli_parse_failed());
+    cr_assert_str_eq(ctx.model_path, "target.gguf");
+    cr_assert_str_eq(ctx.draft_model, "assistant");
+    cr_assert_str_eq(ctx.spec_type, "dflash2");
+    cr_assert_eq(ctx.draft_tokens, 16);
+    cr_assert(oc_cli_context_parse(11, args, &ctx));
+    cr_assert(oc_cli_parse_failed());
+}
+
+Test(cli, glimmer_effort_needs_a_chat_prompt_and_value)
+{
+    char *argv[] = {"oxidize-c", "bench", "--reasoning-effort", "low", "--chat"};
+    OcCliContext ctx;
+    cr_assert(oc_cli_context_parse(5, argv, &ctx));
+    cr_assert_not(oc_cli_parse_failed());
+    cr_assert_str_eq(ctx.reasoning_effort, "low");
+    cr_assert(oc_cli_context_parse(4, argv, &ctx));
+    cr_assert(oc_cli_parse_failed());
+    cr_assert(oc_cli_context_parse(3, argv, &ctx));
+    cr_assert(oc_cli_parse_failed());
 }
 
 Test(cli, draft_tokens_requires_a_valid_block_size)

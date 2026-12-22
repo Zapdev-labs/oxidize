@@ -56,6 +56,7 @@ typedef struct OcOpenaiState {
     OcSchedConfig  sched;
     OcKvCacheType  kv_type;
     bool           kv_set;     /* true when kv_type is an explicit choice */
+    struct OcCudaContext *cuda; /* borrowed; shared under the generation lock */
 } OcOpenaiState;
 
 /* ─── Operational endpoints ───────────────────────────────────────────────

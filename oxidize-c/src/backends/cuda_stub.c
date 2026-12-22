@@ -53,6 +53,19 @@ OcError oc_cuda_fast_take(OcCudaContext *ctx, uint32_t n, uint32_t *out)
     (void)ctx; (void)n; (void)out; return OC_ERR_BACKEND;
 }
 
+OcError oc_cuda_enable_dflash2(OcCudaContext *ctx, const char *dir, uint32_t block)
+{
+    (void)ctx; (void)dir; (void)block;
+    return OC_ERR_BACKEND;
+}
+
+OcError oc_cuda_fast_next(OcCudaContext *ctx, uint32_t pos, uint32_t remaining,
+                          uint32_t *token)
+{
+    (void)ctx; (void)pos; (void)remaining; (void)token;
+    return OC_ERR_BACKEND;
+}
+
 OcError oc_cuda_fast_logits(OcCudaContext *ctx, float *out)
 {
     (void)ctx; (void)out; return OC_ERR_BACKEND;

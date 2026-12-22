@@ -193,6 +193,9 @@ typedef struct OcCliContext {
     float              effort;
     const char        *expert_type;     /* --expert-type nvfp4|nv3 (inkling-convert) */
     int                draft_tokens;   /* --draft-tokens K (0 = default) */
+    const char        *draft_model;
+    const char        *spec_type;
+    const char        *reasoning_effort; /* Glimmer chat: low|medium|high|xhigh */
 } OcCliContext;
 
 /* Default cap on the KV context when --ctx is not given.
