@@ -563,6 +563,7 @@ void oc_cli_command_help_for(OcCliCommand cmd)
                "  --port PORT           Bind port (default 8080)\n"
                "  --auto                Apply autotune plan to scheduler/KV\n"
                "  --backend cuda        Keep the model and KV cache on GPU\n"
+               "  --cache-prompt        Reuse the last Glimmer CUDA prompt (single user only)\n"
                "  --spec-type dflash2 --draft-model DIR [--draft-tokens 2..16]\n"
                "  --prefill-chunk-size N Prefill chunk (overrides plan; not used for Inkling)\n\n"
                "With an Inkling-2 GGUF (from inkling-convert) it serves the Inkling chat API\n"
@@ -1826,8 +1827,13 @@ static OcError cli_serve_inkling(OcCliContext *ctx)
 
 OcError oc_cli_run_serve(OcCliContext *ctx)
 {
-    if (ctx->model_path && oc_inkling_gguf_is_inkling(ctx->model_path)) return cli_serve_inkling(ctx);
     const bool cuda = ctx->backend && !strcmp(ctx->backend, "cuda");
+    const bool inkling = ctx->model_path && oc_inkling_gguf_is_inkling(ctx->model_path);
+    if (ctx->cache_prompt && (!cuda || inkling)) {
+        cli_error("--cache-prompt requires Glimmer with --backend cuda");
+        return OC_ERR_INVALID_ARG;
+    }
+    if (inkling) return cli_serve_inkling(ctx);
     if (!cuda && ctx->spec_type && !strcmp(ctx->spec_type, "dflash2")) {
         cli_error("DFlash2 generation requires --backend cuda");
         return OC_ERR_INVALID_ARG;
@@ -1837,6 +1843,7 @@ OcError oc_cli_run_serve(OcCliContext *ctx)
         return OC_ERR_INVALID_ARG;
     }
     OcCudaContext gpu = {0};
+    OcCudaPromptCache cache = {0};
 
     OcError e;
     OcOpenaiState st;
@@ -1882,6 +1889,15 @@ OcError oc_cli_run_serve(OcCliContext *ctx)
                 goto release_model;
             }
             st.cuda = &gpu;
+            if (ctx->cache_prompt) {
+                if (!gpu.glimmer_kv) {
+                    cli_error("--cache-prompt requires the Glimmer SM80+ attention path");
+                    e = OC_ERR_BACKEND;
+                    goto release_model;
+                }
+                st.cuda_prompt = &cache;
+                progress(ctx, "cache-prompt: sharing the last prompt across requests; single-user only");
+            }
         } else if (ctx->auto_tune) {
             OcCpuInfo cpu;
             OcModelFingerprint fp;
@@ -1968,6 +1984,7 @@ OcError oc_cli_run_serve(OcCliContext *ctx)
 
     oc_middleware_free(&mw);
 release_model:
+    free(cache.ids);
     if (st.cuda) oc_cuda_free(st.cuda);
     if (st.model_loaded) {
         free(st.model_id);

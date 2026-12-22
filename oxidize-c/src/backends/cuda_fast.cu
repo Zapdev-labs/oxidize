@@ -1167,6 +1167,30 @@ extern "C" OcError oc_cuda_fast_next(OcCudaContext *ctx, uint32_t pos,
     return OC_OK;
 }
 
+extern "C" size_t oc_cuda_fast_reusable(const OcCudaContext *ctx, size_t common,
+                                         size_t n_ids, size_t high_water)
+{
+    if (!ctx || !ctx->glimmer_kv || !ctx->fast_batch) return 0;
+    /* Prompt quantization uses whole-tile statistics. Never reuse a
+     * partial tile, and recompute enough taps to reseed the draft ring. */
+    const size_t refresh = ctx->spec ? ctx->spec->cfg->sliding_window : 1;
+    if (n_ids <= refresh) return 0;
+    const size_t pos = min(common, n_ids - refresh) / ctx->fast_batch * ctx->fast_batch;
+    if (!pos) return 0;
+
+    /* Even rejected tree slots have written physical KV rows. Every
+     * local layer must still contain the oldest key the suffix can see. */
+    const size_t end = high_water + (ctx->spec ? ctx->spec->block : 0);
+    for (unsigned l = 0; l < ctx->n_layer; l++) {
+        const unsigned mask = ctx->glimmer_kv[l].mask;
+        if (mask == UINT32_MAX) continue;
+        const size_t window = ctx->l_sliding[l];
+        const size_t first = pos + 1 > window ? pos + 1 - window : 0;
+        if (end > first + mask + 1) return 0;
+    }
+    return pos;
+}
+
 extern "C" OcError oc_cuda_fast_prefill(OcCudaContext *ctx,
                                         const uint32_t *ids, size_t n_ids,
                                         uint32_t pos0, bool emit_first)

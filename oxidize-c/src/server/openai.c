@@ -472,7 +472,7 @@ typedef struct OcCompletionStream {
     bool chat;
     bool sent_role;
     bool connected;
-    size_t prompt_tokens, completion_tokens;
+    size_t prompt_tokens, completion_tokens, cached_tokens;
     bool stopped;
 } OcCompletionStream;
 
@@ -676,8 +676,25 @@ static char *generate_completion_unlocked(OcOpenaiState *st,
     }
     uint32_t tok = 0;
     OcError e = OC_OK;
+    OcCudaPromptCache *cache = st->cuda_prompt;
     if (gpu) {
-        e = oc_cuda_fast_prefill(gpu, ids, n_ids, 0, device_greedy);
+        if (cache) {
+            size_t common = 0;
+            if (device_greedy) {
+                while (common < cache->length && common < n_ids &&
+                       cache->ids[common] == ids[common]) common++;
+                consumed = oc_cuda_fast_reusable(gpu, common, n_ids, cache->high_water);
+            }
+            /* Any new forward, including sampled and failed requests,
+             * can overwrite the old KV. Re-arm only after success. */
+            free(cache->ids);
+            cache->ids = NULL;
+            cache->length = 0;
+            if (!consumed) cache->high_water = 0;
+            stream->cached_tokens = consumed;
+        }
+        e = oc_cuda_fast_prefill(gpu, ids + consumed, n_ids - consumed,
+                                 (uint32_t)consumed, device_greedy);
         if (e == OC_OK) e = device_greedy ? oc_cuda_fast_take(gpu, 1, &tok)
                                           : oc_cuda_fast_logits(gpu, sess.logits);
     } else if (consumed < n_ids) {
@@ -735,7 +752,14 @@ static char *generate_completion_unlocked(OcOpenaiState *st,
         }
         if (e != OC_OK) break;
     }
-    free(ids);
+    if (cache && device_greedy && e == OC_OK) {
+        cache->ids = ids;
+        cache->length = n_ids;
+        const size_t end = n_ids + stream->completion_tokens;
+        if (end > cache->high_water) cache->high_water = end;
+    } else {
+        free(ids);
+    }
     oc_llama_session_free(&sess);
     if (e != OC_OK) { free(result); return NULL; }
     return result;
@@ -900,10 +924,11 @@ static void handle_completion(OcOpenaiState *st, const OcHttpRequest *req,
     snprintf(buf, cap,
         "{\"id\":\"cmpl-oxidize\",\"object\":\"text_completion\",\"created\":0,"
         "\"model\":\"%s\",\"choices\":[{\"text\":\"%s\",\"index\":0,\"finish_reason\":\"%s\"}],"
-        "\"usage\":{\"prompt_tokens\":%zu,\"completion_tokens\":%zu,\"total_tokens\":%zu}}",
+        "\"usage\":{\"prompt_tokens\":%zu,\"completion_tokens\":%zu,\"total_tokens\":%zu,"
+        "\"prompt_tokens_details\":{\"cached_tokens\":%zu}}}",
         escaped_model, escaped_text, stream_ctx.stopped ? "stop" : "length",
         stream_ctx.prompt_tokens, stream_ctx.completion_tokens,
-        stream_ctx.prompt_tokens + stream_ctx.completion_tokens);
+        stream_ctx.prompt_tokens + stream_ctx.completion_tokens, stream_ctx.cached_tokens);
     free(escaped_text);
     free(escaped_model);
     *out_status = 200;
@@ -984,10 +1009,11 @@ static void handle_chat_completion(OcOpenaiState *st, const OcHttpRequest *req,
         "{\"id\":\"chatcmpl-oxidize\",\"object\":\"chat.completion\",\"created\":0,"
         "\"model\":\"%s\",\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\","
         "\"content\":\"%s\"},\"finish_reason\":\"%s\"}],"
-        "\"usage\":{\"prompt_tokens\":%zu,\"completion_tokens\":%zu,\"total_tokens\":%zu}}",
+        "\"usage\":{\"prompt_tokens\":%zu,\"completion_tokens\":%zu,\"total_tokens\":%zu,"
+        "\"prompt_tokens_details\":{\"cached_tokens\":%zu}}}",
         escaped_model, escaped_text, stream_ctx.stopped ? "stop" : "length",
         stream_ctx.prompt_tokens, stream_ctx.completion_tokens,
-        stream_ctx.prompt_tokens + stream_ctx.completion_tokens);
+        stream_ctx.prompt_tokens + stream_ctx.completion_tokens, stream_ctx.cached_tokens);
     free(escaped_text);
     free(escaped_model);
     *out_status = 200;
@@ -1143,9 +1169,10 @@ static void handle_responses(OcOpenaiState *st, const OcHttpRequest *req,
         "{\"id\":\"resp-oxidize\",\"object\":\"response\",\"created\":0,"
         "\"model\":\"%s\",\"output\":[{\"type\":\"message\",\"role\":\"assistant\","
         "\"content\":[{\"type\":\"output_text\",\"text\":\"%s\"}]}],"
-        "\"status\":\"%s\",\"usage\":{\"input_tokens\":%zu,\"output_tokens\":%zu}}",
+        "\"status\":\"%s\",\"usage\":{\"input_tokens\":%zu,\"output_tokens\":%zu,"
+        "\"input_tokens_details\":{\"cached_tokens\":%zu}}}",
         escaped_model, escaped, stream_ctx.stopped ? "completed" : "incomplete",
-        stream_ctx.prompt_tokens, stream_ctx.completion_tokens);
+        stream_ctx.prompt_tokens, stream_ctx.completion_tokens, stream_ctx.cached_tokens);
     free(escaped);
     free(escaped_model);
     *out_status = 200;

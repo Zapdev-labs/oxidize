@@ -336,6 +336,11 @@ bool oc_cli_context_parse(int argc, char **argv, OcCliContext *ctx)
         if (match(arg, "--prerouter-prefetch")) { ctx->prerouter_prefetch = true; continue; }
         if (match(arg, "--mtp"))        { ctx->mtp = true; continue; }
         if (match(arg, "--chat"))       { ctx->chat = true; continue; }
+        if (match(arg, "--cache-prompt")) {
+            if (cmd != OC_CLI_CMD_SERVE) cli_bad_value("--cache-prompt requires serve", arg);
+            ctx->cache_prompt = true;
+            continue;
+        }
         if (match(arg, "--gpu"))        { ctx->gpu = true; continue; }
 
         const char *val = (i + 1 < argc) ? argv[i + 1] : NULL;

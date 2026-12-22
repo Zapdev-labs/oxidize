@@ -285,6 +285,12 @@ bool oc_cuda_fast_supported(const OcCudaContext *ctx);
 OcError oc_cuda_fast_prefill(OcCudaContext *ctx, const uint32_t *ids,
                              size_t n_ids, uint32_t pos0, bool emit_first);
 
+/* How much of an identical prompt prefix can be reused in the current
+ * KV cache? high_water is the furthest prompt + completion length reached
+ * since the last fresh prefill. No generation, copying or synchronization. */
+size_t oc_cuda_fast_reusable(const OcCudaContext *ctx, size_t common,
+                             size_t n_ids, size_t high_water);
+
 /* Submit n greedy decode steps (embed state.token -> layers -> lm_head ->
  * argmax into ring + state advance). With a usable CUDA graph this is n
  * graph replays; otherwise n unrolled submissions. Asynchronous. Each call

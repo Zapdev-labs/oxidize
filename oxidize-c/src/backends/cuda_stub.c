@@ -36,6 +36,13 @@ bool oc_cuda_fast_supported(const OcCudaContext *ctx)
     (void)ctx; return false;
 }
 
+size_t oc_cuda_fast_reusable(const OcCudaContext *ctx, size_t common,
+                             size_t n_ids, size_t high_water)
+{
+    (void)ctx; (void)common; (void)n_ids; (void)high_water;
+    return 0;
+}
+
 OcError oc_cuda_fast_prefill(OcCudaContext *ctx, const uint32_t *ids,
                              size_t n_ids, uint32_t pos0, bool emit_first)
 {
