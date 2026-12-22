@@ -225,6 +225,42 @@ __global__ void k_f_residual_rms(float *x, const float *add, const float *w,
         orow[i] = xr[i] * inv * w[i];
 }
 
+/* Glimmer applies a second RMSNorm after each attention/FFN projection,
+ * adds the residual, then normalizes the sum for the next projection.
+ * Keep a row in registers across both reductions. Use the same 256 lanes,
+ * summation order and multiply rounding as the separate kernels. The
+ * unnormalized residual stays available for the assistant's feature taps. */
+constexpr unsigned GLIMMER_DIM = 6656;
+__global__ void k_glimmer_post(float *x, float *y, const float *post, const float *next,
+                               float post_eps, float eps, float scale)
+{
+    constexpr unsigned count = GLIMMER_DIM / FAST_BLOCK;
+    static_assert(count * FAST_BLOCK == GLIMMER_DIM);
+    __shared__ float sums[2][FAST_BLOCK / 32];
+    const unsigned lane = threadIdx.x;
+    const unsigned base = blockIdx.x * GLIMMER_DIM + lane;
+    float row[count], ss = 0.f;
+    #pragma unroll
+    for (unsigned i = 0; i < count; i++) {
+        row[i] = y[base + i * FAST_BLOCK];
+        ss += row[i] * row[i];
+    }
+    const float r = rsqrtf(f_block_sum(ss, sums[0]) / GLIMMER_DIM + post_eps);
+    ss = 0.f;
+    #pragma unroll
+    for (unsigned i = 0; i < count; i++) {
+        const unsigned at = base + i * FAST_BLOCK;
+        row[i] = x[at] + __fmul_rn(row[i] * r, post[lane + i * FAST_BLOCK]);
+        x[at] = row[i];
+        ss += row[i] * row[i];
+    }
+    if (!next) return;
+    const float inv = rsqrtf(f_block_sum(ss, sums[1]) / GLIMMER_DIM + eps) * scale;
+    #pragma unroll
+    for (unsigned i = 0; i < count; i++)
+        y[base + i * FAST_BLOCK] = row[i] * inv * next[lane + i * FAST_BLOCK];
+}
+
 /* x[i] += y[i] over the whole [n_tok, n] tile. */
 __global__ void k_f_resadd(float *x, const float *y, size_t n)
 {
@@ -709,9 +745,11 @@ static bool fast_layer(OcCudaContext *ctx, uint32_t l, uint32_t n_tok,
     const uint32_t block = FAST_BLOCK;
     const uint32_t qd = nh * hd, kd = nkv * hd;
 
-    k_f_rmsnorm<<<dim3(1, n_tok), block, block * sizeof(float), s>>>(
-        ctx->d_bx, ctx->d_attn_norm[l], ctx->d_bnormed, embd, eps,
-        ctx->norm_scale, embd);
+    const bool fused = ctx->glimmer && embd == GLIMMER_DIM;
+    if (!fused || !l)
+        k_f_rmsnorm<<<dim3(1, n_tok), block, block * sizeof(float), s>>>(
+            ctx->d_bx, ctx->d_attn_norm[l], ctx->d_bnormed, embd, eps,
+            ctx->norm_scale, embd);
 
     const float *x = ctx->d_bnormed;
     if (!fast_qx(ctx, x, embd, n_tok, s) ||
@@ -775,13 +813,19 @@ static bool fast_layer(OcCudaContext *ctx, uint32_t l, uint32_t n_tok,
     if (!fast_qx(ctx, ctx->d_battn, qd, n_tok, s) ||
         !fast_mv(ctx, &ctx->d_attn_output[l], ctx->d_battn, ctx->d_bnormed, n_tok, s))
         return false;
-    if (ctx->glimmer)
-        k_f_rmsnorm<<<dim3(1, n_tok), block, block * sizeof(float), s>>>(
-            ctx->d_bnormed, ctx->d_post_attn_norm[l], ctx->d_bnormed, embd,
-            ctx->post_norm_eps, 1.0f, embd);
-    k_f_residual_rms<<<dim3(1, n_tok), block, block * sizeof(float), s>>>(
-        ctx->d_bx, ctx->d_bnormed, ctx->d_ffn_norm[l], ctx->d_bnormed,
-        embd, eps, ctx->norm_scale, embd);
+    if (fused) {
+        k_glimmer_post<<<n_tok, block, 0, s>>>(
+            ctx->d_bx, ctx->d_bnormed, ctx->d_post_attn_norm[l], ctx->d_ffn_norm[l],
+            ctx->post_norm_eps, eps, ctx->norm_scale);
+    } else {
+        if (ctx->glimmer)
+            k_f_rmsnorm<<<dim3(1, n_tok), block, block * sizeof(float), s>>>(
+                ctx->d_bnormed, ctx->d_post_attn_norm[l], ctx->d_bnormed, embd,
+                ctx->post_norm_eps, 1.0f, embd);
+        k_f_residual_rms<<<dim3(1, n_tok), block, block * sizeof(float), s>>>(
+            ctx->d_bx, ctx->d_bnormed, ctx->d_ffn_norm[l], ctx->d_bnormed,
+            embd, eps, ctx->norm_scale, embd);
+    }
 
     if (!fast_qx(ctx, x, embd, n_tok, s) ||
         !fast_mv(ctx, &ctx->d_ffn_gate[l], x, ctx->d_bg, n_tok, s) ||
@@ -792,12 +836,19 @@ static bool fast_layer(OcCudaContext *ctx, uint32_t l, uint32_t n_tok,
     if (!fast_qx(ctx, ctx->d_bg, n_ff, n_tok, s) ||
         !fast_mv(ctx, &ctx->d_ffn_down[l], ctx->d_bg, ctx->d_bnormed, n_tok, s))
         return false;
-    if (ctx->glimmer)
-        k_f_rmsnorm<<<dim3(1, n_tok), block, block * sizeof(float), s>>>(
-            ctx->d_bnormed, ctx->d_post_ffw_norm[l], ctx->d_bnormed, embd,
-            ctx->post_norm_eps, 1.0f, embd);
-    k_f_resadd<<<(n_tok * embd + block - 1) / block, block, 0, s>>>(
-        ctx->d_bx, ctx->d_bnormed, (size_t)n_tok * embd);
+    if (fused) {
+        const float *next = l + 1 < ctx->n_layer ? ctx->d_attn_norm[l + 1] : NULL;
+        k_glimmer_post<<<n_tok, block, 0, s>>>(
+            ctx->d_bx, ctx->d_bnormed, ctx->d_post_ffw_norm[l], next,
+            ctx->post_norm_eps, eps, ctx->norm_scale);
+    } else {
+        if (ctx->glimmer)
+            k_f_rmsnorm<<<dim3(1, n_tok), block, block * sizeof(float), s>>>(
+                ctx->d_bnormed, ctx->d_post_ffw_norm[l], ctx->d_bnormed, embd,
+                ctx->post_norm_eps, 1.0f, embd);
+        k_f_resadd<<<(n_tok * embd + block - 1) / block, block, 0, s>>>(
+            ctx->d_bx, ctx->d_bnormed, (size_t)n_tok * embd);
+    }
     return cudaGetLastError() == cudaSuccess;
 }
 

@@ -124,12 +124,14 @@ __global__ void project(const Tile *__restrict__ a, const Inputs *__restrict__ b
                         float *out, unsigned n, unsigned groups, unsigned stride)
 {
     const unsigned lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
-    const unsigned row = blockIdx.x * 16 + (lane >> 2);
-    const unsigned base = blockIdx.y * N;
+    /* Schedule adjacent token tiles against the same weights. In a short
+     * prompt the next CTA can now hit L2 instead of rereading the matrix. */
+    const unsigned row = blockIdx.y * 16 + (lane >> 2);
+    const unsigned base = blockIdx.x * N;
     float4 acc[N] = {};
     #pragma unroll 4
     for (unsigned g = warp; g < groups; g += W) {
-        const auto tile = fragment(a[(blockIdx.x * groups + g) / 8], g & 7, lane);
+        const auto tile = fragment(a[(blockIdx.y * groups + g) / 8], g & 7, lane);
         #pragma unroll
         for (unsigned t = 0; t < N; t++)
             accumulate(tile, b[(base+t)*groups + g], lane, acc[t]);
@@ -332,7 +334,7 @@ template<class Tile, int W>
 void launch(const OcCudaWeight *w, const Inputs *b, float *out, uint32_t n, cudaStream_t s)
 {
     const Tile *a = (const Tile *)w->data;
-    const dim3 grid(w->rows/16, (n+15)/16);
+    const dim3 grid((n+15)/16, w->rows/16);
     if (n <= 8) project<Tile,W,1><<<grid,32*W,0,s>>>(a,b,out,n,w->cols/32,w->rows);
     else project<Tile,W,2><<<grid,32*W,0,s>>>(a,b,out,n,w->cols/32,w->rows);
 }
