@@ -641,7 +641,7 @@ static bool fast_qx(OcCudaContext *ctx, const float *d_x, size_t cols,
                     uint32_t n_tok, cudaStream_t s)
 {
     if (ctx->prefill && n_tok >= WIDE_MIN)
-        return oc_prefill_cast(d_x, ctx->d_xh, cols * n_tok, s);
+        return oc_prefill_cast(ctx->prefill, d_x, ctx->d_xh, n_tok, cols);
     if (ctx->d_output.tiled)
         return oc_verify_inputs(d_x, ctx->d_xh, n_tok, cols, s);
     return oc_cuda_mmq_quantize_x(d_x, ctx->d_xq, ctx->d_xs,
@@ -1275,7 +1275,10 @@ extern "C" void oc_cuda_fast_attach(OcCudaContext *ctx)
         return;
     ctx->fast_stream = (void *)s;
     const size_t wide = wide_workspace(ctx);
-    if (wide) ctx->prefill = oc_prefill_create(wide, s);
+    if (wide) {
+        const unsigned tokens = ctx->glimmer_kv ? min(ctx->n_ctx, OC_GLIMMER_TILE) : 0;
+        ctx->prefill = oc_prefill_create(wide, max(embd, n_ff), tokens, s);
+    }
     const uint32_t T = min(ctx->n_ctx, ctx->prefill ? OC_GLIMMER_TILE : FAST_BATCH);
     const size_t attn_bytes = ctx->glimmer_kv ? oc_glimmer_attn_scratch(ctx->n_ctx)
         : (size_t)min(T, FAST_BATCH) * ctx->n_head * ctx->n_ctx * sizeof(float);

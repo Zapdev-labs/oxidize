@@ -126,6 +126,50 @@ static bool st_glimmer_attention()
     return ok;
 }
 
+/* Include a zero row, an outlier channel and a non-tile-aligned prompt.
+ * Compare the actual quantized GEMM to dequantized CPU dot products. */
+static bool st_wide_int8(const OcCudaWeight &w, const uint8_t *packed, size_t row_bytes)
+{
+    const unsigned n = 1027, m = w.rows, k = w.cols;
+    const size_t elements = (size_t)n * k;
+    float *x = (float *)malloc(elements * sizeof(float));
+    float *ref = (float *)malloc(k * sizeof(float)), *got = (float *)malloc(m * sizeof(float));
+    float *dx = NULL, *out = NULL;
+    __half *hx = NULL;
+    OcCudaPrefill *p = oc_prefill_create((size_t)m * k, max(m, k), n, NULL);
+    bool ok = p && ref && got && x && cudaMalloc(&dx, elements * sizeof(float)) == cudaSuccess &&
+              cudaMalloc(&hx, elements * sizeof(__half)) == cudaSuccess &&
+              cudaMalloc(&out, n * m * sizeof(float)) == cudaSuccess;
+    if (ok) {
+        for (unsigned t = 0; t < n; t++)
+            for (unsigned j = 0; j < k; j++)
+                x[t * k + j] = t ? (int((t * 19 + j * 7) % 41) - 20) *
+                                  (j == 17 ? 0.25f : 0.0078125f) : 0.f;
+        ok = cudaMemcpy(dx, x, elements * sizeof(float), cudaMemcpyHostToDevice) == cudaSuccess &&
+             oc_prefill_cast(p, dx, hx, n, k) && oc_prefill_gemm(p, &w, hx, out, n);
+    }
+    const unsigned sample[] = {0, 73, 1023, n - 1};
+    for (unsigned t : sample) {
+        if (!ok) break;
+        ok = cudaMemcpy(got, out + t * m, m * sizeof(float), cudaMemcpyDeviceToHost) == cudaSuccess;
+        double error = 0, norm = 0;
+        for (unsigned r = 0; ok && r < m; r++) {
+            ok = oc_quant_dequant_row_scalar((OcGgufQuantizationType)w.qtype,
+                    packed + r * row_bytes, row_bytes, ref, k) == OC_OK;
+            if (!ok) break;
+            double sum = 0;
+            for (unsigned j = 0; j < k; j++) sum += ref[j] * x[t * k + j];
+            error += (sum - got[r]) * (sum - got[r]);
+            norm += sum * sum;
+        }
+        ok = ok && error <= norm * 0.0025;
+    }
+    oc_prefill_destroy(p);
+    cudaFree(dx); cudaFree(out); cudaFree(hx);
+    free(x); free(ref); free(got);
+    return ok;
+}
+
 OcError oc_cuda_selftest(void)
 {
     if (!oc_cuda_available()) return OC_ERR_BACKEND;
@@ -490,12 +534,12 @@ OcError oc_cuda_selftest(void)
             /* Wide tiles use the original activation rather than xq. Use
              * the existing reference's requantized floats as input to
              * isolate packed-weight expansion, orientation and strides. */
-            OcCudaPrefill *p = oc_prefill_create(rows * cols, NULL);
+            OcCudaPrefill *p = oc_prefill_create(rows * cols, max(rows, cols), 0, NULL);
             OcCudaWeight w = {d_w, dev_rb, (uint32_t)qt, rows, cols, true, false};
             ok = ok && p &&
                 cudaMemcpy(d_x, xq_s, n_tok * cols * sizeof(float),
                            cudaMemcpyHostToDevice) == cudaSuccess &&
-                oc_prefill_cast(d_x, d_xh, n_tok * cols, NULL) &&
+                oc_prefill_cast(p, d_x, d_xh, n_tok, cols) &&
                 oc_prefill_gemm(p, &w, d_xh, d_out, n_tok - 1) &&
                 cudaMemcpy(got, d_out, (n_tok - 1) * rows * sizeof(float),
                            cudaMemcpyDeviceToHost) == cudaSuccess &&
@@ -518,13 +562,14 @@ OcError oc_cuda_selftest(void)
                 }
                 ok = ok && cudaMemcpy(d_x, xq_s, n_tok * cols * sizeof(float),
                                        cudaMemcpyHostToDevice) == cudaSuccess &&
-                     oc_prefill_cast(d_x, d_xh, n_tok * cols, NULL) &&
+                     oc_prefill_cast(p, d_x, d_xh, n_tok, cols) &&
                      oc_prefill_gemm(p, &w, d_xh, d_out, n_tok) &&
                      cudaMemcpy(got, d_out, n_tok * rows * sizeof(float),
                                 cudaMemcpyDeviceToHost) == cudaSuccess &&
                      st_close(got, want, n_tok * rows, 1e-3f);
+                if (ok) ok = st_wide_int8(w, packed, row_bytes);
                 if (ok)
-                    fprintf(stderr, "cuda-selftest: %s integer MMA verify + wide expansion OK\n",
+                    fprintf(stderr, "cuda-selftest: %s integer MMA verify + FP16/INT8 prefill OK\n",
                             ty == 0 ? "Q4_K" : "Q6_K");
             }
             oc_prefill_destroy(p);

@@ -23,7 +23,6 @@
 #include "cuda_prefill.h"
 #include "cuda_verify.h"
 
-#include <cublas_v2.h>
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -147,70 +146,16 @@ __global__ void k_expand_k(const uint8_t *packed, __half *out, size_t blocks)
     }
 }
 
-__global__ void k_cast_half(const float2 *x, __half2 *out, size_t pairs)
+bool oc_prefill_expand(const OcCudaWeight *w, void *half_w, cudaStream_t s)
 {
-    const size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
-    if (i < pairs) out[i] = __float22half2_rn(x[i]);
-}
-
-bool oc_prefill_cast(const float *x, void *half_x, size_t count, cudaStream_t s)
-{
-    k_cast_half<<<(count + 511) / 512, 256, 0, s>>>(
-        (const float2 *)x, (__half2 *)half_x, count / 2);
-    return cudaGetLastError() == cudaSuccess;
-}
-
-struct OcCudaPrefill {
-    cublasHandle_t blas;
-    cudaStream_t stream;
-    __half *w;
-    size_t capacity;
-};
-
-void oc_prefill_destroy(OcCudaPrefill *p)
-{
-    if (!p) return;
-    if (p->blas) cublasDestroy(p->blas);
-    cudaFree(p->w);
-    free(p);
-}
-
-OcCudaPrefill *oc_prefill_create(size_t max_weights, cudaStream_t s)
-{
-    OcCudaPrefill *p = (OcCudaPrefill *)calloc(1, sizeof(*p));
-    if (!p) return NULL;
-    p->stream = s;
-    p->capacity = max_weights;
-    if (cublasCreate(&p->blas) != CUBLAS_STATUS_SUCCESS ||
-        cublasSetStream(p->blas, s) != CUBLAS_STATUS_SUCCESS ||
-        cudaMalloc(&p->w, max_weights * sizeof(__half)) != cudaSuccess) {
-        oc_prefill_destroy(p);
-        return NULL;
-    }
-    return p;
-}
-
-bool oc_prefill_gemm(OcCudaPrefill *p, const OcCudaWeight *w,
-                     const void *half_x, float *out, uint32_t tokens)
-{
-    const size_t elements = (size_t)w->rows * w->cols;
-    if (elements > p->capacity) return false;
-    const size_t blocks = elements / 256;
+    if (w->tiled) return oc_verify_expand(w, half_w, s);
+    const size_t blocks = (size_t)w->rows * w->cols / 256;
     const uint8_t *src = (const uint8_t *)w->data;
-    if (w->tiled) {
-        if (!oc_verify_expand(w, p->w, p->stream)) return false;
-    } else if (w->qtype == OC_QUANT_Q6_K)
-        k_expand_k<true><<<(blocks + 7) / 8, 256, 0, p->stream>>>(src, p->w, blocks);
+    if (w->qtype == OC_QUANT_Q6_K)
+        k_expand_k<true><<<(blocks + 7) / 8, 256, 0, s>>>(src, (__half *)half_w, blocks);
     else
-        k_expand_k<false><<<(blocks + 7) / 8, 256, 0, p->stream>>>(src, p->w, blocks);
-    if (cudaGetLastError() != cudaSuccess) return false;
-    /* Row-major X W^T is column-major W^T X; no explicit transposes. */
-    const float alpha = 1, beta = 0;
-    return cublasGemmEx(p->blas, CUBLAS_OP_T, CUBLAS_OP_N,
-                        w->rows, tokens, w->cols, &alpha,
-                        p->w, CUDA_R_16F, w->cols, half_x, CUDA_R_16F, w->cols,
-                        &beta, out, CUDA_R_32F, w->rows, CUBLAS_COMPUTE_32F,
-                        CUBLAS_GEMM_DEFAULT_TENSOR_OP) == CUBLAS_STATUS_SUCCESS;
+        k_expand_k<false><<<(blocks + 7) / 8, 256, 0, s>>>(src, (__half *)half_w, blocks);
+    return cudaGetLastError() == cudaSuccess;
 }
 
 /* ── Per-group dot products ───────────────────────────────────────────────
