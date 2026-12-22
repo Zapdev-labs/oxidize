@@ -3,7 +3,7 @@
  *
  * Implemented in cuda_dflash2.cu and consumed by cuda_fast.cu, which drives
  * the target's verify loop around it. Everything here is device-resident:
- * Q/O and MLP projections use Q6_K, other weights stay BF16 or FP32.
+ * narrow projections use four-bit tiles, wide context uses BF16 GEMM.
  * Each layer has a sliding-window KV ring. Inputs and outputs are
  * contiguous row-major FP32 unless a function says otherwise.
  *

@@ -7,8 +7,8 @@
  * supplies fused context features (hidden states at a few decoder layers),
  * which this file projects into the draft K/V cache once per committed row.
  *
- * All work runs on the caller's stream. Narrow Q/O and MLP projections
- * use the target's integer MMA kernels; the rest use BF16 cuBLAS with
+ * All work runs on the caller's stream. Narrow projections use the
+ * target's integer MMA kernels; wide context uses BF16 cuBLAS with
  * FP32 accumulation. Draft precision affects which paths get proposed,
  * never which target token can be returned.
  */
@@ -392,19 +392,23 @@ __global__ void k_d2_tree(const float *proj, const __nv_bfloat16 *pred_cb,
 
 /* ─── Host structs ────────────────────────────────────────────────────── */
 
+struct D2Projection {
+    OcCudaWeight narrow;
+    __nv_bfloat16 *wide;
+};
+
 typedef struct D2Layer {
     float *input_norm;             /* [H]    */
     float *post_norm;              /* [H]    */
     float *q_norm;                 /* [hd]   */
     float *k_norm;                 /* [hd]   */
     OcCudaWeight q_proj;           /* [nh*hd, H] */
-    __nv_bfloat16 *k_proj;          /* [nkv*hd, H] */
-    __nv_bfloat16 *v_proj;          /* [nkv*hd, H] */
+    D2Projection k_proj, v_proj;   /* [nkv*hd, H] */
     OcCudaWeight o_proj;           /* [H, nh*hd] */
-    __nv_bfloat16 *a_conv_proj;     /* [2*ksz*groups, H] */
+    D2Projection a_conv_proj;      /* [2*ksz*groups, H] */
     float *a_conv_base;             /* [2*ksz*H]  */
     OcCudaWeight gate, up, down;   /* [inter,H], [inter,H], [H,inter] */
-    __nv_bfloat16 *m_conv_proj;     /* [2*ksz*groups, H] */
+    D2Projection m_conv_proj;      /* [2*ksz*groups, H] */
     float *m_conv_base;            /* [2*ksz*H]  */
     /* Sliding-window KV ring. */
     __nv_bfloat16 *ring_k;         /* [nkv, cap+B, hd] */
@@ -421,7 +425,7 @@ struct OcCudaDraft {
     size_t ntaps, block, cap;
 
     /* Top-level weights. */
-    __nv_bfloat16 *fc;             /* [H, ntaps*H] */
+    D2Projection fc;               /* [H, ntaps*H] */
     float *hidden_norm;            /* [H] */
     float *final_norm;             /* [H] */
     __nv_bfloat16 *pred_cb;        /* [vocab, rank] */
@@ -631,21 +635,39 @@ static OcError d2_load_vec(OcCudaDraft *d, const OcSafetensorsFile *f,
     return e;
 }
 
-/* The large proposal-only projections are always narrow. Quantize one at
- * a time directly into MMA tiles. Context fusion and K/V also see wide
- * prompts, so keep those in BF16. */
-static OcError d2_load_q6(OcCudaDraft *d, const OcSafetensorsFile *f,
-                          const char *name, OcCudaWeight *w, size_t rows, size_t cols)
+/* Stage one matrix at a time. Only context fusion and K/V need both
+ * representations: hundreds of context rows vs. one short proposal. */
+static OcError d2_load_narrow(OcCudaDraft *d, const OcSafetensorsFile *f,
+                              const char *name, OcCudaWeight *w, size_t rows,
+                              size_t cols, __nv_bfloat16 **wide = nullptr)
 {
     __nv_bfloat16 *tmp = nullptr;
     OcError e = d2_load_mat(d, f, name, &tmp, rows, cols);
     if (e == OC_OK) {
         if (!oc_verify_quantize_draft(w, tmp, rows, cols, d->stream)) e = OC_ERR_BACKEND;
-        d->weight_bytes -= rows * cols * sizeof(*tmp);
         d->weight_bytes += rows * w->row_bytes;
+        if (wide) {
+            *wide = tmp;
+            return e;
+        }
+        d->weight_bytes -= rows * cols * sizeof(*tmp);
     }
     d2_free(tmp);
     return e;
+}
+
+static OcError d2_load_conv(OcCudaDraft *d, const OcSafetensorsFile *f, const char *name,
+                            D2Projection *proj, size_t rows, size_t cols)
+{
+    /* Group counts need not fill an MMA tile. */
+    if (rows % 16) return d2_load_mat(d, f, name, &proj->wide, rows, cols);
+    return d2_load_narrow(d, f, name, &proj->narrow, rows, cols);
+}
+
+static void d2_free_projection(D2Projection &p)
+{
+    d2_free(p.narrow.data);
+    d2_free(p.wide);
 }
 
 static OcError d2_load_weights(OcCudaDraft *d, const char *path)
@@ -661,7 +683,7 @@ static OcError d2_load_weights(OcCudaDraft *d, const char *path)
     const size_t rank = d->rank, vocab = d->vocab;
     const size_t qrows = nh * hd, kvrows = nkv * hd;
 
-    e = d2_load_mat(d, &f, "fc.weight", &d->fc, H, d->ntaps * H);
+    e = d2_load_narrow(d, &f, "fc.weight", &d->fc.narrow, H, d->ntaps * H, &d->fc.wide);
     if (e == OC_OK) e = d2_load_vec(d, &f, "hidden_norm.weight", &d->hidden_norm, H);
     if (e == OC_OK) e = d2_load_vec(d, &f, "norm.weight", &d->final_norm, H);
     if (e == OC_OK)
@@ -684,16 +706,16 @@ static OcError d2_load_weights(OcCudaDraft *d, const char *path)
         e = d2_load_vec(d, &f, name, &L->post_norm, H);
         if (e != OC_OK) break;
         snprintf(name, sizeof(name), "layers.%zu.self_attn.q_proj.weight", li);
-        e = d2_load_q6(d, &f, name, &L->q_proj, qrows, H);
+        e = d2_load_narrow(d, &f, name, &L->q_proj, qrows, H);
         if (e != OC_OK) break;
         snprintf(name, sizeof(name), "layers.%zu.self_attn.k_proj.weight", li);
-        e = d2_load_mat(d, &f, name, &L->k_proj, kvrows, H);
+        e = d2_load_narrow(d, &f, name, &L->k_proj.narrow, kvrows, H, &L->k_proj.wide);
         if (e != OC_OK) break;
         snprintf(name, sizeof(name), "layers.%zu.self_attn.v_proj.weight", li);
-        e = d2_load_mat(d, &f, name, &L->v_proj, kvrows, H);
+        e = d2_load_narrow(d, &f, name, &L->v_proj.narrow, kvrows, H, &L->v_proj.wide);
         if (e != OC_OK) break;
         snprintf(name, sizeof(name), "layers.%zu.self_attn.o_proj.weight", li);
-        e = d2_load_q6(d, &f, name, &L->o_proj, H, qrows);
+        e = d2_load_narrow(d, &f, name, &L->o_proj, H, qrows);
         if (e != OC_OK) break;
         snprintf(name, sizeof(name), "layers.%zu.self_attn.q_norm.weight", li);
         e = d2_load_vec(d, &f, name, &L->q_norm, hd);
@@ -707,17 +729,17 @@ static OcError d2_load_weights(OcCudaDraft *d, const char *path)
         if (e != OC_OK) break;
         snprintf(name, sizeof(name),
                  "layers.%zu.attention_conv.kernel_projection.weight", li);
-        e = d2_load_mat(d, &f, name, &L->a_conv_proj, 2 * ksz * groups, H);
+        e = d2_load_conv(d, &f, name, &L->a_conv_proj, 2 * ksz * groups, H);
         if (e != OC_OK) break;
 
         snprintf(name, sizeof(name), "layers.%zu.mlp.gate_proj.weight", li);
-        e = d2_load_q6(d, &f, name, &L->gate, inter, H);
+        e = d2_load_narrow(d, &f, name, &L->gate, inter, H);
         if (e != OC_OK) break;
         snprintf(name, sizeof(name), "layers.%zu.mlp.up_proj.weight", li);
-        e = d2_load_q6(d, &f, name, &L->up, inter, H);
+        e = d2_load_narrow(d, &f, name, &L->up, inter, H);
         if (e != OC_OK) break;
         snprintf(name, sizeof(name), "layers.%zu.mlp.down_proj.weight", li);
-        e = d2_load_q6(d, &f, name, &L->down, H, inter);
+        e = d2_load_narrow(d, &f, name, &L->down, H, inter);
         if (e != OC_OK) break;
 
         snprintf(name, sizeof(name), "layers.%zu.mlp_conv.base_kernel", li);
@@ -725,7 +747,7 @@ static OcError d2_load_weights(OcCudaDraft *d, const char *path)
         if (e != OC_OK) break;
         snprintf(name, sizeof(name),
                  "layers.%zu.mlp_conv.kernel_projection.weight", li);
-        e = d2_load_mat(d, &f, name, &L->m_conv_proj, 2 * ksz * groups, H);
+        e = d2_load_conv(d, &f, name, &L->m_conv_proj, 2 * ksz * groups, H);
     }
 
     /* Every copy above is asynchronous from mmap'd host memory; the mapping
@@ -894,7 +916,7 @@ OcError oc_draft_create(OcCudaDraft **out, const char *weights,
         oc_draft_destroy(d);
         return e;
     }
-    oc_log_info("cuda: DFlash2 Q6/BF16 draft ready (hidden=%zu layers=%zu taps=%zu "
+    oc_log_info("cuda: DFlash2 Q4/BF16 draft ready (hidden=%zu layers=%zu taps=%zu "
                 "block=%zu window=%zu weights=%.2f GiB)",
                 d->H, d->n_layers, d->ntaps, d->block, d->cfg.sliding_window,
                 (double)d->weight_bytes / (1024.0 * 1024.0 * 1024.0));
@@ -905,18 +927,19 @@ OcError oc_draft_create(OcCudaDraft **out, const char *weights,
 void oc_draft_destroy(OcCudaDraft *d)
 {
     if (!d) return;
-    d2_free(d->fc); d2_free(d->hidden_norm); d2_free(d->final_norm);
+    d2_free_projection(d->fc); d2_free(d->hidden_norm); d2_free(d->final_norm);
     d2_free(d->pred_cb); d2_free(d->succ_cb); d2_free(d->sel_proj);
     d2_free(d->rope_freq);
     for (size_t li = 0; d->layers && li < d->n_layers; li++) {
         D2Layer *L = &d->layers[li];
         d2_free(L->input_norm); d2_free(L->post_norm);
         d2_free(L->q_norm); d2_free(L->k_norm);
-        d2_free(L->q_proj.data); d2_free(L->k_proj); d2_free(L->v_proj);
+        d2_free(L->q_proj.data);
+        d2_free_projection(L->k_proj); d2_free_projection(L->v_proj);
         d2_free(L->o_proj.data);
-        d2_free(L->a_conv_proj); d2_free(L->a_conv_base);
+        d2_free_projection(L->a_conv_proj); d2_free(L->a_conv_base);
         d2_free(L->gate.data); d2_free(L->up.data); d2_free(L->down.data);
-        d2_free(L->m_conv_proj); d2_free(L->m_conv_base);
+        d2_free_projection(L->m_conv_proj); d2_free(L->m_conv_base);
         d2_free(L->ring_k); d2_free(L->ring_v);
     }
     free(d->layers);
@@ -939,15 +962,27 @@ const OcDFlash2Config *oc_draft_config(const OcCudaDraft *draft)
 
 /* ─── Context append ───────────────────────────────────────────────── */
 
+static OcError d2_project(OcCudaDraft *d, const D2Projection &p, const float *src,
+                          size_t rows, size_t cols, size_t n, float *out)
+{
+    if (p.narrow.data && (n <= OC_DRAFT_SLOTS || !p.wide)) {
+        if (!oc_verify_inputs(src, d->w_xbf, n, cols, d->stream) ||
+            !oc_verify_project(&p.narrow, d->w_xbf, out, n, d->stream))
+            return OC_ERR_BACKEND;
+        return OC_OK;
+    }
+    __nv_bfloat16 *xb = d2_to_bf16(d, src, n * cols);
+    if (!xb) return OC_ERR_INVALID_ARG;
+    return d2_gemm(d, p.wide, rows, cols, xb, n, out);
+}
+
 /* Fuse `n` concatenated target rows into per-row context features:
  *   fused = hidden_norm( fc @ concat ), per row.
  * `src` is [n, ntaps*H] F32 on device. */
 static OcError d2_fuse_context(OcCudaDraft *d, const float *src, size_t n)
 {
     const size_t H = d->H;
-    __nv_bfloat16 *xb = d2_to_bf16(d, src, n * d->ntaps * H);
-    if (!xb) return OC_ERR_INVALID_ARG;
-    OcError e = d2_gemm(d, d->fc, H, d->ntaps * H, xb, n, d->a_fused);
+    OcError e = d2_project(d, d->fc, src, H, d->ntaps * H, n, d->a_fused);
     if (e != OC_OK) return e;
     k_d2_rmsnorm_rows<<<(uint32_t)n, D2_NORM_THREADS,
                         D2_NORM_THREADS * sizeof(float), d->stream>>>(
@@ -978,13 +1013,24 @@ OcError oc_draft_append(OcCudaDraft *d, const float *d_concat,
         const uint32_t p0 = first_pos + base;
         OcError e = d2_fuse_context(d, d_concat + (size_t)base * d->ntaps * H, cn);
         if (e != OC_OK) return e;
-        __nv_bfloat16 *fb = d2_to_bf16(d, d->a_fused, cn * H);
-        if (!fb) return OC_ERR_INVALID_ARG;
+        const bool narrow = cn <= OC_DRAFT_SLOTS;
+        if (narrow) {
+            if (!oc_verify_inputs(d->a_fused, d->w_xbf, cn, H, d->stream))
+                return OC_ERR_BACKEND;
+        } else if (!d2_to_bf16(d, d->a_fused, cn * H)) {
+            return OC_ERR_INVALID_ARG;
+        }
         for (size_t li = 0; li < d->n_layers; li++) {
             D2Layer *L = &d->layers[li];
-            e = d2_gemm(d, L->k_proj, vec, H, fb, cn, d->a_k);
-            if (e == OC_OK) e = d2_gemm(d, L->v_proj, vec, H, fb, cn, d->a_v);
-            if (e != OC_OK) return e;
+            if (narrow) {
+                if (!oc_verify_kv(&L->k_proj.narrow, &L->v_proj.narrow, d->w_xbf,
+                                  d->a_k, d->a_v, cn, d->stream))
+                    return OC_ERR_BACKEND;
+            } else {
+                e = d2_gemm(d, L->k_proj.wide, vec, H, d->w_xbf, cn, d->a_k);
+                if (e == OC_OK) e = d2_gemm(d, L->v_proj.wide, vec, H, d->w_xbf, cn, d->a_v);
+                if (e != OC_OK) return e;
+            }
             k_d2_rmsnorm_heads<<<(uint32_t)(cn * d->nkv), (uint32_t)hd, 0,
                                  d->stream>>>(d->a_k, L->k_norm, (uint32_t)hd,
                                               d->cfg.rms_norm_eps);
@@ -1053,10 +1099,8 @@ OcError oc_draft_forward(OcCudaDraft *d, const float *d_noise, uint32_t pos,
         /* ── Attention block ─────────────────────────────────────── */
         k_d2_rmsnorm_rows<<<n, D2_NORM_THREADS, D2_NORM_THREADS * sizeof(float), s>>>(
             d->w_hidden, L->input_norm, d->w_normed, (uint32_t)H, eps);
-        __nv_bfloat16 *xb = d2_to_bf16(d, d->w_normed, n * H);
-        if (!xb) return OC_ERR_INVALID_ARG;
-        OcError e = d2_gemm(d, L->a_conv_proj, 2 * ksz * groups, H, xb, n,
-                            d->w_conv_dyn);
+        OcError e = d2_project(d, L->a_conv_proj, d->w_normed, 2 * ksz * groups,
+                               H, n, d->w_conv_dyn);
         if (e != OC_OK) return e;
         k_d2_grouped_conv<<<dim3((uint32_t)((H + D2_CONV_THREADS - 1) / D2_CONV_THREADS),
                                 (uint32_t)n), D2_CONV_THREADS, 0, s>>>(
@@ -1064,15 +1108,12 @@ OcError oc_draft_forward(OcCudaDraft *d, const float *d_noise, uint32_t pos,
             n, (uint32_t)H, (uint32_t)ksz, (uint32_t)gs, (uint32_t)groups,
             d->w_conv_out);
 
-        /* Consume the quantized Q input before reusing the arena for K/V. */
+        /* Pack the convolved input once for all three projections. */
         if (!oc_verify_inputs(d->w_conv_out, d->w_xbf, n, H, s) ||
-            !oc_verify_project(&L->q_proj, d->w_xbf, d->w_q, n, s))
+            !oc_verify_project(&L->q_proj, d->w_xbf, d->w_q, n, s) ||
+            !oc_verify_kv(&L->k_proj.narrow, &L->v_proj.narrow, d->w_xbf,
+                          d->w_kn, d->w_vn, n, s))
             return OC_ERR_BACKEND;
-        xb = d2_to_bf16(d, d->w_conv_out, n * H);
-        if (!xb) return OC_ERR_INVALID_ARG;
-        e = d2_gemm(d, L->k_proj, vec, H, xb, n, d->w_kn);
-        if (e == OC_OK) e = d2_gemm(d, L->v_proj, vec, H, xb, n, d->w_vn);
-        if (e != OC_OK) return e;
 
         k_d2_rmsnorm_heads<<<(uint32_t)(n * nh), (uint32_t)hd, 0, s>>>(
             d->w_q, L->q_norm, (uint32_t)hd, eps);
@@ -1100,10 +1141,8 @@ OcError oc_draft_forward(OcCudaDraft *d, const float *d_noise, uint32_t pos,
         /* ── MLP block ──────────────────────────────────────────── */
         k_d2_rmsnorm_rows<<<n, D2_NORM_THREADS, D2_NORM_THREADS * sizeof(float), s>>>(
             d->w_hidden, L->post_norm, d->w_normed, (uint32_t)H, eps);
-        xb = d2_to_bf16(d, d->w_normed, n * H);
-        if (!xb) return OC_ERR_INVALID_ARG;
-        e = d2_gemm(d, L->m_conv_proj, 2 * ksz * groups, H, xb, n,
-                    d->w_conv_dyn);
+        e = d2_project(d, L->m_conv_proj, d->w_normed, 2 * ksz * groups,
+                       H, n, d->w_conv_dyn);
         if (e != OC_OK) return e;
         k_d2_grouped_conv<<<dim3((uint32_t)((H + D2_CONV_THREADS - 1) / D2_CONV_THREADS),
                                 (uint32_t)n), D2_CONV_THREADS, 0, s>>>(

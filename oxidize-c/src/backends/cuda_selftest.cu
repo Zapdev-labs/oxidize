@@ -12,6 +12,7 @@
 #include "cuda_dflash2.h"
 #include "cuda_target_sample.h"
 #include <cuda_fp16.h>
+#include <cuda_bf16.h>
 #include "cuda_prefill.h"
 #include "cuda_verify.h"
 #include "oxidize/quant.h"
@@ -40,6 +41,34 @@ static OcError st_fail(const char *msg)
 {
     fprintf(stderr, "cuda-selftest: FAIL %s\n", msg);
     return OC_ERR_BACKEND;
+}
+
+/* Check native MMA row/column order and reconstruction across both halves
+ * of a tile. Include zero, constant, one-sided and mixed-sign groups. */
+static bool st_draft_quantization()
+{
+    constexpr unsigned rows = 32, cols = 512, count = rows * cols;
+    __nv_bfloat16 src[count], *input = nullptr;
+    __half got[count], *decoded = nullptr;
+    OcCudaWeight w = {};
+    for (unsigned i = 0; i < count; i++) {
+        const int v = int((i * 37 + i / cols * 11) % 127) - 63;
+        const float x = i < cols ? 0.f : i < 2 * cols ? -0.5f :
+                        (i / 32) % 3 == 0 ? fabsf(float(v)) / 128.f : float(v) / 64.f;
+        src[i] = __float2bfloat16(x);
+    }
+    bool ok = cudaMalloc(&input, sizeof(src)) == cudaSuccess &&
+              cudaMalloc(&decoded, sizeof(got)) == cudaSuccess &&
+              cudaMemcpy(input, src, sizeof(src), cudaMemcpyHostToDevice) == cudaSuccess &&
+              oc_verify_quantize_draft(&w, input, rows, cols, nullptr) &&
+              oc_verify_expand(&w, decoded, nullptr) &&
+              cudaMemcpy(got, decoded, sizeof(got), cudaMemcpyDeviceToHost) == cudaSuccess;
+    for (unsigned i = 0; ok && i < count; i++) {
+        const float error = __half2float(got[i]) - __bfloat162float(src[i]);
+        ok = isfinite(error) && fabsf(error) <= (i < 2 * cols ? .001f : .10f);
+    }
+    cudaFree(input); cudaFree(decoded); cudaFree(w.data);
+    return ok;
 }
 
 /* Check head-to-KV grouping, causal/window boundaries and the split
@@ -224,6 +253,8 @@ OcError oc_cuda_selftest(void)
 {
     if (!oc_cuda_available()) return OC_ERR_BACKEND;
     if (oc_verify_supported()) {
+        if (!st_draft_quantization()) return st_fail("four-bit draft weights");
+        fprintf(stderr, "cuda-selftest: BF16 to four-bit assistant tiles OK\n");
         if (!st_target_sample()) return st_fail("target sampling");
         fprintf(stderr, "cuda-selftest: target top-k + nucleus, partial CDF and tree RNG OK\n");
         if (!st_glimmer_attention()) return st_fail("Glimmer attention");

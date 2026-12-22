@@ -243,54 +243,85 @@ __device__ __forceinline__ void store6(Q6Tile &dst, unsigned k, unsigned lane,
     dst.hi[k][lane] = ((x & hi) >> 4) | ((y & hi) >> 2) | (u & hi) | ((v & hi) << 2);
 }
 
-/* Warp per pair of 256-element superblocks. Each four-lane subgroup
- * computes two independent 16-column scales in the native MMA order.
- * Only the assistant uses this lossy conversion, never the target. */
-__global__ void quantize_draft(const __nv_bfloat16 *src, Q6Tile *out, unsigned cols)
+__device__ __forceinline__ float quad_sum(float x)
+{
+    x += __shfl_xor_sync(0xffffffffu, x, 2);
+    return x + __shfl_xor_sync(0xffffffffu, x, 1);
+}
+
+__device__ __forceinline__ float quad_max(float x)
+{
+    x = fmaxf(x, __shfl_xor_sync(0xffffffffu, x, 2));
+    return fmaxf(x, __shfl_xor_sync(0xffffffffu, x, 1));
+}
+
+/* Assistant only. A warp packs two 256-column rows in native MMA order.
+ * Four lanes fit x ≈ scale*code - bias over each group of 32. Alternate
+ * rounding and weighted least squares twice to preserve larger weights.
+ * This is a private device layout, not a serialized GGUF block: use all
+ * eight bits available in each of the scale and bias fields. */
+__global__ void quantize_draft(const __nv_bfloat16 *src, Q4Tile *out, unsigned cols)
 {
     const unsigned i = threadIdx.x / 32, lane = threadIdx.x % 32;
     const unsigned g = lane / 4, j = lane % 4, blocks = cols / 256;
-    const unsigned base = blockIdx.x / blocks * 16 + i;
-    Q6Tile &tile = out[blockIdx.x];
-    unsigned codes[2][2] = {};
+    Q4Tile &tile = out[blockIdx.x];
+    unsigned codes[2] = {};
     #pragma unroll
     for (unsigned r = 0; r < 2; r++) {
-        const unsigned row = i + 8 * r;
-        const __nv_bfloat16 *p = src + (size_t)(base + 8 * r) * cols
-                                   + blockIdx.x % blocks * 256 + g * 32 + j * 4;
-        float x[2][4], peak[2] = {};
+        const unsigned row = i + r*8, y = blockIdx.x / blocks * 16 + row;
+        const auto *p = src + (size_t)y*cols + blockIdx.x % blocks * 256 + g*32 + j*4;
+        float x[8], peak = 0, bias = 0;
         #pragma unroll
-        for (unsigned h = 0; h < 2; h++) {
-            #pragma unroll
-            for (unsigned t = 0; t < 4; t++) {
-                x[h][t] = __bfloat162float(p[16 * h + t]);
-                peak[h] = fmaxf(peak[h], fabsf(x[h][t]));
-            }
-            #pragma unroll
-            for (unsigned d = 2; d; d >>= 1)
-                peak[h] = fmaxf(peak[h], __shfl_xor_sync(~0u, peak[h], d));
+        for (unsigned t = 0; t < 8; t++) {
+            x[t] = __bfloat162float(p[t%4 + t/4*16]);
+            peak = fmaxf(peak, x[t]);
+            bias = fmaxf(bias, -x[t]);
         }
-        float top = fmaxf(peak[0], peak[1]);
-        #pragma unroll
-        for (unsigned d = 16; d >= 4; d >>= 1)
-            top = fmaxf(top, __shfl_xor_sync(~0u, top, d));
-        const __half factor = __float2half_rn(top / (31.f * 127.f));
-        const float f = __half2float(factor);
-        if (!lane) tile.d[row] = factor;
-        int sc[2];
-        #pragma unroll
-        for (unsigned h = 0; h < 2; h++) {
-            sc[h] = f > 0 ? max(1, min(127, __float2int_rn(peak[h] / (31.f * f)))) : 0;
-            const float inv = sc[h] ? 1.f / (f * sc[h]) : 0.f;
+        peak = quad_max(peak);
+        bias = quad_max(bias);
+        float scale = (peak + bias) / 15.f;
+        for (int it = 0; it < 2; it++) {
+            float sw = 0, sq = 0, sqq = 0, sx = 0, sqx = 0;
             #pragma unroll
-            for (unsigned t = 0; t < 4; t++) {
-                const int q = max(-32, min(31, __float2int_rn(x[h][t] * inv)));
-                codes[r][h] |= unsigned(q + 32) << (8 * t);
+            for (int t = 0; t < 8; t++) {
+                const float q = scale > 0 ?
+                    float(max(0, min(15, __float2int_rn((x[t] + bias) / scale)))) : 0;
+                const float rel = x[t] / (peak + bias + 1.e-10f);
+                const float w = 1 + 4 * rel * rel;
+                sw += w;
+                sq += q*w;
+                sqq += q*q*w;
+                sx += w*x[t];
+                sqx += w*q*x[t];
+            }
+            sw = quad_sum(sw); sq = quad_sum(sq); sqq = quad_sum(sqq);
+            sx = quad_sum(sx); sqx = quad_sum(sqx);
+            const float det = sqq*sw - sq*sq;
+            if (det > 0) {
+                scale = fmaxf(0, (sqx*sw - sx*sq) / det);
+                bias = fmaxf(0, (sq*sqx - sqq*sx) / det);
             }
         }
-        if (!j) tile.scale[g][row] = make_char2(sc[0], sc[1]);
+        float ms = scale, mb = bias;
+        #pragma unroll
+        for (int d = 16; d >= 4; d >>= 1) {
+            ms = fmaxf(ms, __shfl_xor_sync(0xffffffffu, ms, d));
+            mb = fmaxf(mb, __shfl_xor_sync(0xffffffffu, mb, d));
+        }
+        const __half2 base = __floats2half2_rn(ms/255.f, mb/255.f);
+        const float2 f = __half22float2(base);
+        if (!lane) tile.d[row] = base;
+        const int s = f.x > 0 ? min(255, max(1, __float2int_rn(scale/f.x))) : 0;
+        const int z = f.y > 0 ? min(255, max(0, __float2int_rn(bias/f.y))) : 0;
+        if (!j) tile.scale[g][row] = make_uchar2(s, z);
+        const float inv = s ? 1.f / (s*f.x) : 0.f;
+        #pragma unroll
+        for (int t = 0; t < 8; t++) {
+            const int q = max(0, min(15, __float2int_rn((x[t] + z*f.y)*inv)));
+            codes[r] |= unsigned(q) << (8*(t%4) + 4*(t/4));
+        }
     }
-    store6(tile, g, 4 * i + j, codes[0][0], codes[1][0], codes[0][1], codes[1][1]);
+    tile.q[g][4*i+j] = make_uint2(codes[0], codes[1]);
 }
 
 /* Warp per tile. The device block stride for Q6_K includes alignment pad. */
@@ -509,16 +540,16 @@ bool oc_verify_repack(OcCudaWeight *w, cudaStream_t s)
 bool oc_verify_quantize_draft(OcCudaWeight *out, const void *bf16,
                               uint32_t rows, uint32_t cols, cudaStream_t s)
 {
-    if (rows % 16 || cols % 256) return false;
+    if (!rows || !cols || rows % 16 || cols % 256) return false;
     const size_t count = (size_t)(rows / 16) * (cols / 256);
-    Q6Tile *dst;
-    if (cudaMalloc(&dst, count * sizeof(Q6Tile)) != cudaSuccess) return false;
+    Q4Tile *dst;
+    if (cudaMalloc(&dst, count * sizeof(Q4Tile)) != cudaSuccess) return false;
     quantize_draft<<<count, 256, 0, s>>>((const __nv_bfloat16 *)bf16, dst, cols);
     if (cudaGetLastError() != cudaSuccess || cudaStreamSynchronize(s) != cudaSuccess) {
         cudaFree(dst);
         return false;
     }
-    *out = {dst, count * sizeof(Q6Tile) / rows, OC_QUANT_Q6_K, rows, cols, true, true};
+    *out = {dst, count * sizeof(Q4Tile) / rows, OC_QUANT_Q4_K_M, rows, cols, true, true};
     return true;
 }
 
