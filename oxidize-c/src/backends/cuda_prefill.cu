@@ -3,12 +3,13 @@
  * Shorter prompts use half inputs and FP32 accumulation. On long tiles,
  * balance the input channels before using signed int8 tensor cores. */
 #include "cuda_prefill.h"
+#include "cuda_verify.h"
 #include <cublas_v2.h>
 #include <cuda_fp16.h>
 #include <stdlib.h>
 
 namespace {
-constexpr unsigned Int8Min = 1024, RowThreads = 512, MaxCols = 24576;
+constexpr unsigned Int8Min = 1024, RowThreads = 512, MaxCols = OC_VERIFY_INT8_MAX_COLS;
 
 __global__ void cast_half(const float2 *x, __half2 *out, size_t pairs)
 {
@@ -196,8 +197,13 @@ static bool project_int8(OcCudaPrefill *p, const OcCudaWeight *w, float *dw,
                          float *out, unsigned n)
 {
     const unsigned m = w->rows, k = w->cols;
-    if ((size_t)m * k > p->capacity || !oc_prefill_expand(w, p->w, p->stream)) return false;
-    pack<true>(p->w, p->smooth, p->qw, dw, m, k, p->stream);
+    if ((size_t)m * k > p->capacity) return false;
+    if (w->tiled) {
+        if (!oc_verify_pack_int8(w, p->smooth, p->qw, dw, p->stream)) return false;
+    } else {
+        if (!oc_prefill_expand(w, p->w, p->stream)) return false;
+        pack<true>(p->w, p->smooth, p->qw, dw, m, k, p->stream);
+    }
     const int alpha = 1, beta = 0;
     return cublasGemmEx(p->blas, CUBLAS_OP_T, CUBLAS_OP_N, m, n, k, &alpha,
                         p->qw, CUDA_R_8I, k, p->qx, CUDA_R_8I, k, &beta, out,

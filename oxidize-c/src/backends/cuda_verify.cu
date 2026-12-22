@@ -298,6 +298,25 @@ __global__ void pack_weights(const uint8_t *src, size_t stride, void *out,
     }
 }
 
+/* Preserve the half rounding of wide prefill for both FP16 and INT8. */
+template<class Codes>
+__device__ __forceinline__ void dequant4(Fragment<Codes> src, unsigned r, unsigned h,
+                                          __half2 &lo, __half2 &hi)
+{
+    const float2 s = r ? src.s : src.r;
+    unsigned q;
+    float d, z;
+    if constexpr (sizeof(Codes) == sizeof(uint2)) {
+        q = ((r ? src.q.y : src.q.x) >> (4*h)) & 0x0f0f0f0fu;
+        d = s.x; z = s.y;
+    } else {
+        q = h ? (r ? src.q.w : src.q.z) : (r ? src.q.y : src.q.x);
+        d = h ? s.y : s.x; z = 0;
+    }
+    lo = __floats2half2_rn(d*(int8_t)q - z, d*(int8_t)(q >> 8) - z);
+    hi = __floats2half2_rn(d*(int8_t)(q >> 16) - z, d*(int8_t)(q >> 24) - z);
+}
+
 template<class Tile>
 __global__ void expand_weights(const Tile *tiles, __half *out, unsigned groups,
                                unsigned count)
@@ -309,25 +328,94 @@ __global__ void expand_weights(const Tile *tiles, __half *out, unsigned groups,
     const unsigned row = (tile/groups)*16 + i;
     #pragma unroll
     for (unsigned r = 0; r < 2; r++) {
-        const float2 s = r ? src.s : src.r;
         #pragma unroll
         for (unsigned h = 0; h < 2; h++) {
-            unsigned q;
-            float d, z;
-            if constexpr (sizeof(src.q) == sizeof(uint2)) {
-                const uint2 v = src.q;
-                q = ((r ? v.y : v.x) >> (4*h)) & 0x0f0f0f0fu;
-                d = s.x; z = s.y;
-            } else {
-                const uint4 v = src.q;
-                q = h ? (r ? v.w : v.z) : (r ? v.y : v.x);
-                d = h ? s.y : s.x; z = 0;
-            }
             __half2 *dst = (__half2 *)(out + ((row+8*r)*groups + tile%groups)*32 + h*16 + 4*j);
-            dst[0] = __floats2half2_rn(d*(int8_t)q - z, d*(int8_t)(q >> 8) - z);
-            dst[1] = __floats2half2_rn(d*(int8_t)(q >> 16) - z, d*(int8_t)(q >> 24) - z);
+            dequant4(src, r, h, dst[0], dst[1]);
         }
     }
+}
+
+__device__ __forceinline__ float warp_max(float v)
+{
+    #pragma unroll
+    for (unsigned d = 16; d; d >>= 1)
+        v = fmaxf(v, __shfl_xor_sync(~0u, v, d));
+    return v;
+}
+
+/* Each CTA owns the two rows interleaved in a packed MMA fragment.
+ * Four neighboring lanes read a 32-column group from both rows. Retain
+ * the balanced weights in registers until both row maxima are known:
+ * no intermediate matrix write and reread between expand and quantize. */
+constexpr unsigned PackThreads = 512;
+constexpr unsigned PackCols = PackThreads * 8;
+template<class Tile, unsigned Iter>
+__global__ void pack_int8(const Tile *__restrict__ tiles, const float4 *__restrict__ smooth,
+                          char4 *__restrict__ out, float *__restrict__ scales, unsigned k)
+{
+    const unsigned block = blockIdx.x / 8, i = blockIdx.x % 8;
+    const unsigned row = block * 16 + i, tid = threadIdx.x, j = tid % 4;
+    const unsigned groups = k / 32;
+    float4 values[Iter][2][2];
+    float maxima[2] = {};
+    #pragma unroll
+    for (unsigned a = 0; a < Iter; a++) {
+        const unsigned g = (tid + a * PackThreads) / 4;
+        if (g >= groups) break;
+        const auto f = fragment(tiles[block * (groups / 8) + g / 8], g % 8, 4 * i + j);
+        #pragma unroll
+        for (unsigned h = 0; h < 2; h++) {
+            const float4 s = smooth[g * 8 + h * 4 + j];
+            #pragma unroll
+            for (unsigned r = 0; r < 2; r++) {
+                __half2 lo, hi;
+                dequant4(f, r, h, lo, hi);
+                const float2 l = __half22float2(lo), u = __half22float2(hi);
+                const float4 v = make_float4(l.x * s.x, l.y * s.y, u.x * s.z, u.y * s.w);
+                values[a][h][r] = v;
+                const float peak = fmaxf(fmaxf(fabsf(v.x), fabsf(v.y)),
+                                         fmaxf(fabsf(v.z), fabsf(v.w)));
+                maxima[r] = fmaxf(maxima[r], peak);
+            }
+        }
+    }
+    __shared__ float partial[2][PackThreads / 32];
+    #pragma unroll
+    for (unsigned r = 0; r < 2; r++) {
+        const float peak = warp_max(maxima[r]);
+        if (!(tid % 32)) partial[r][tid / 32] = peak;
+    }
+    __syncthreads();
+    #pragma unroll
+    for (unsigned r = 0; r < 2; r++) {
+        const float peak = warp_max(partial[r][tid % (PackThreads / 32)]);
+        if (!tid) scales[row + 8 * r] = peak * (1.f / 127.f);
+        const float inv = peak > 0 ? 127.f / peak : 0.f;
+        #pragma unroll
+        for (unsigned a = 0; a < Iter; a++) {
+            const unsigned g = (tid + a * PackThreads) / 4;
+            if (g >= groups) break;
+            #pragma unroll
+            for (unsigned h = 0; h < 2; h++) {
+                const float4 v = values[a][h][r];
+                out[(row + 8 * r) * (k / 4) + g * 8 + h * 4 + j] =
+                    make_char4(__float2int_rn(v.x * inv), __float2int_rn(v.y * inv),
+                               __float2int_rn(v.z * inv), __float2int_rn(v.w * inv));
+            }
+        }
+    }
+}
+
+template<class Tile>
+void launch_pack(const OcCudaWeight *w, const float4 *s, char4 *out, float *dw, cudaStream_t stream)
+{
+    constexpr unsigned wide = OC_VERIFY_INT8_MAX_COLS / PackCols;
+    const Tile *tiles = (const Tile *)w->data;
+    if (w->cols <= 2 * PackCols)
+        pack_int8<Tile,2><<<w->rows / 2, PackThreads, 0, stream>>>(tiles, s, out, dw, w->cols);
+    else
+        pack_int8<Tile,wide><<<w->rows / 2, PackThreads, 0, stream>>>(tiles, s, out, dw, w->cols);
 }
 
 template<class Tile, int W>
@@ -396,6 +484,17 @@ bool oc_verify_expand(const OcCudaWeight *w, void *out, cudaStream_t s)
         expand_weights<<<(count+7)/8,256,0,s>>>((const Q6Tile *)w->data, (__half *)out, groups, count);
     else
         expand_weights<<<(count+7)/8,256,0,s>>>((const Q4Tile *)w->data, (__half *)out, groups, count);
+    return cudaGetLastError() == cudaSuccess;
+}
+
+bool oc_verify_pack_int8(const OcCudaWeight *w, const float *smooth, int8_t *out,
+                         float *scales, cudaStream_t stream)
+{
+    if (w->cols > OC_VERIFY_INT8_MAX_COLS) return false;
+    if (w->qtype == OC_QUANT_Q6_K)
+        launch_pack<Q6Tile>(w, (const float4 *)smooth, (char4 *)out, scales, stream);
+    else
+        launch_pack<Q4Tile>(w, (const float4 *)smooth, (char4 *)out, scales, stream);
     return cudaGetLastError() == cudaSuccess;
 }
 
