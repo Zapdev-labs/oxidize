@@ -57,7 +57,6 @@
 #define FAST_RING_CAP      8192u
 #define FAST_BATCH         128u
 #define WIDE_MIN           256u
-#define WIDE_BATCH         4096u
 
 /* Device-resident step state. token/pos are consumed by embed/rope/KV/
  * attention; step indexes the emitted-token ring. Written only by the
@@ -342,11 +341,11 @@ __global__ void k_f_kvwrite(__half *kk, __half *vv,
                             const float *vbias,
                             size_t kv_row, uint32_t n,
                             uint32_t pos0, const OcFastState *st,
-                            size_t stride)
+                            size_t stride, uint32_t mask)
 {
     const uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= n) return;
-    const uint32_t pos = st ? st->pos : pos0 + blockIdx.y;
+    const uint32_t pos = (st ? st->pos : pos0 + blockIdx.y) & mask;
     const size_t off = (size_t)pos * kv_row + i;
     kk[off] = __float2half(k[(size_t)blockIdx.y * stride + i]);
     vv[off] = __float2half(v[(size_t)blockIdx.y * stride + i]
@@ -606,20 +605,22 @@ __global__ void k_spec_accept(const uint32_t *ids, uint32_t n, uint32_t *result,
 /* Gather the accepted path into contiguous KV and hidden rows. Each thread
  * owns a fixed column across all rows, making the forward copy overlap-safe. */
 __global__ void k_spec_compact(const OcDraftTree *tree, uint4 *k, uint4 *v,
-                               size_t stride, uint32_t pos, uint32_t layers,
+                               const OcGlimmerSpan *spans, uint32_t pos, uint32_t layers,
                                float4 *taps, uint32_t width)
 {
     const unsigned last = tree->accepted, depth = tree->depth[last];
     if (depth == last) return;
     const unsigned tid = blockIdx.x * blockDim.x + threadIdx.x;
     const unsigned c = tid % 32; // 256 half values per KV row
-    const size_t base = (size_t)(tid / 32) * stride + pos;
     for (unsigned i = 1; i <= depth; i++) {
         const unsigned src = tree->path[last][i];
         if (src == i) continue;
         if (tid < layers * 32) {
-            k[(base + i) * 32 + c] = k[(base + src) * 32 + c];
-            v[(base + i) * 32 + c] = v[(base + src) * 32 + c];
+            const OcGlimmerSpan layer = spans[tid / 32];
+            const size_t to = (layer.first + ((pos + i) & layer.mask)) * 32 + c;
+            const size_t from = (layer.first + ((pos + src) & layer.mask)) * 32 + c;
+            k[to] = k[from];
+            v[to] = v[from];
         }
         if (tid < width) taps[i * width + tid] = taps[src * width + tid];
     }
@@ -736,27 +737,21 @@ static bool fast_layer(OcCudaContext *ctx, uint32_t l, uint32_t n_tok,
     }
 
     {
+        const OcGlimmerSpan span = ctx->glimmer_kv ? ctx->glimmer_kv[l]
+            : OcGlimmerSpan{(size_t)l * ctx->n_ctx, UINT32_MAX};
         const uint32_t kv_n = nkv * hd;
-        __half *kkl = (__half *)ctx->d_kv_k
-                    + (size_t)l * ctx->n_ctx * ctx->kv_row;
-        __half *vvl = (__half *)ctx->d_kv_v
-                    + (size_t)l * ctx->n_ctx * ctx->kv_row;
+        __half *kkl = (__half *)ctx->d_kv_k + span.first * ctx->kv_row;
+        __half *vvl = (__half *)ctx->d_kv_v + span.first * ctx->kv_row;
         dim3 grid((kv_n + block - 1) / block, n_tok);
         k_f_kvwrite<<<grid, block, 0, s>>>(
             kkl, vvl, ctx->d_bk, ctx->d_bv,
             ctx->d_attn_v_bias ? ctx->d_attn_v_bias[l] : NULL,
-            ctx->kv_row, kv_n, pos0, st, kd);
-    }
+            ctx->kv_row, kv_n, pos0, st, kd, span.mask);
 
-    {
-        __half *kkl = (__half *)ctx->d_kv_k
-                    + (size_t)l * ctx->n_ctx * ctx->kv_row;
-        __half *vvl = (__half *)ctx->d_kv_v
-                    + (size_t)l * ctx->n_ctx * ctx->kv_row;
         const uint32_t window = ctx->l_sliding ? ctx->l_sliding[l] : 0u;
-        if (ctx->glimmer_flash) {
+        if (ctx->glimmer_kv) {
             oc_glimmer_attn(ctx->d_bq, kkl, vvl, ctx->d_battn, n_tok, pos0,
-                            st ? &st->pos : NULL, window, tree, ctx->d_bscores, s);
+                            st ? &st->pos : NULL, window, span.mask, tree, ctx->d_bscores, s);
         } else {
             const size_t nsc = ctx->n_ctx <= FAST_ATTN_SMEM_SCORE_CAP
                              ? ctx->n_ctx : 0u;
@@ -967,7 +962,7 @@ static bool prepare_verifier(OcCudaContext *ctx)
      * path already checked each layer's K quant; only repack an untied,
      * compatible head and complete 16-row tiles. */
     const OcCudaWeight &head = ctx->d_output;
-    if (!ctx->glimmer_flash || !ctx->prefill || head.tiled ||
+    if (!ctx->glimmer_kv || !ctx->prefill || head.tiled ||
         head.data == ctx->d_tok_embeddings.data || head.rows % 16 ||
         (head.qtype != OC_QUANT_Q4_K_S && head.qtype != OC_QUANT_Q4_K_M &&
          head.qtype != OC_QUANT_Q6_K)) return true;
@@ -994,7 +989,7 @@ extern "C" OcError oc_cuda_enable_dflash2(OcCudaContext *ctx, const char *dir,
 {
     /* Enable only before the first decode. All target projections were
      * already prepared at attach, independently of draft selection. */
-    if (!oc_cuda_fast_supported(ctx) || !ctx->glimmer_flash || ctx->spec || ctx->fast_graph ||
+    if (!oc_cuda_fast_supported(ctx) || !ctx->glimmer_kv || ctx->spec || ctx->fast_graph ||
         !ctx->d_tok_embeddings.packed || !dir || !*dir) return OC_ERR_INVALID_ARG;
     OcCudaSpec *spec = (OcCudaSpec *)calloc(1, sizeof(*spec));
     if (!spec) return OC_ERR_OOM;
@@ -1086,7 +1081,7 @@ static OcError verify_block(OcCudaContext *ctx, uint32_t anchor,
         const unsigned width = spec->cfg->n_target_layer_ids * d / 4;
         const unsigned threads = max(ctx->n_layer * 32, width);
         k_spec_compact<<<(threads + 255) / 256, 256, 0, s>>>(
-            tree, (uint4 *)ctx->d_kv_k, (uint4 *)ctx->d_kv_v, ctx->n_ctx, pos,
+            tree, (uint4 *)ctx->d_kv_k, (uint4 *)ctx->d_kv_v, ctx->d_glimmer_kv, pos,
             ctx->n_layer, (float4 *)spec->taps, width);
     }
     if (cudaGetLastError() != cudaSuccess ||
@@ -1281,11 +1276,8 @@ extern "C" void oc_cuda_fast_attach(OcCudaContext *ctx)
     ctx->fast_stream = (void *)s;
     const size_t wide = wide_workspace(ctx);
     if (wide) ctx->prefill = oc_prefill_create(wide, s);
-    const uint32_t T = min(ctx->n_ctx, ctx->prefill ? WIDE_BATCH : FAST_BATCH);
-    ctx->glimmer_flash = ctx->glimmer && ctx->n_head == 32 && ctx->n_head_kv == 2 &&
-        ctx->head_dim == 128 && (ctx->attn_scale <= 0 ||
-         fabsf(ctx->attn_scale - rsqrtf(128.0f)) < 1e-7f) && oc_verify_supported();
-    const size_t attn_bytes = ctx->glimmer_flash ? oc_glimmer_attn_scratch(ctx->n_ctx)
+    const uint32_t T = min(ctx->n_ctx, ctx->prefill ? OC_GLIMMER_TILE : FAST_BATCH);
+    const size_t attn_bytes = ctx->glimmer_kv ? oc_glimmer_attn_scratch(ctx->n_ctx)
         : (size_t)min(T, FAST_BATCH) * ctx->n_head * ctx->n_ctx * sizeof(float);
     /* Use precisely the same reductions with and without a draft. Pack
      * before graph capture, which retains the projection addresses. */

@@ -23,6 +23,8 @@
 #include "oxidize/activation.h"
 #include "oxidize/cuda_kernels.h"
 #include "oxidize/cuda_mmq.h"
+#include "cuda_glimmer_attn.h"
+#include "cuda_verify.h"
 #include "oxidize/llama.h"
 #include "oxidize/log.h"
 #include "oxidize/quant.h"
@@ -1157,6 +1159,32 @@ OcError oc_cuda_init(OcCudaContext *ctx, const OcLlamaModel *model)
     const uint32_t kv_layers = ctx->n_full_attention_layers
                              ? ctx->n_full_attention_layers : c->n_layer;
     size_t kv_total = (size_t)kv_layers * c->n_ctx * kv_row;
+    if (ctx->glimmer && ctx->n_head == 32 && ctx->n_head_kv == 2 &&
+        ctx->head_dim == 128 && (ctx->attn_scale <= 0 ||
+         fabsf(ctx->attn_scale - rsqrtf(128.0f)) < 1e-7f) && oc_verify_supported()) {
+        ctx->glimmer_kv = (OcGlimmerSpan *)calloc(c->n_layer, sizeof(OcGlimmerSpan));
+        if (!ctx->glimmer_kv) {
+            oc_cuda_free(ctx);
+            return OC_ERR_OOM;
+        }
+        size_t rows = 0;
+        for (uint32_t l = 0; l < c->n_layer; l++) {
+            const uint32_t window = ctx->l_sliding[l];
+            size_t capacity = c->n_ctx;
+            uint32_t mask = UINT32_MAX;
+            if (window) {
+                size_t ring = 1;
+                while (ring < (size_t)window + OC_GLIMMER_TILE - 1) ring *= 2;
+                if (ring < capacity) {
+                    capacity = ring;
+                    mask = (uint32_t)(ring - 1);
+                }
+            }
+            ctx->glimmer_kv[l] = {rows, mask};
+            rows += capacity;
+        }
+        kv_total = rows * kv_row;
+    }
     size_t ff_scratch = c->n_ff;
     if (ctx->expert_intermediate_size > ff_scratch)
         ff_scratch = ctx->expert_intermediate_size;
@@ -1180,8 +1208,18 @@ OcError oc_cuda_init(OcCudaContext *ctx, const OcLlamaModel *model)
     CUDA_INIT_ALLOC(&ctx->d_ffn_gate_buf, ff_scratch * sizeof(float));
     CUDA_INIT_ALLOC(&ctx->d_ffn_up_buf, ff_scratch * sizeof(float));
     CUDA_INIT_ALLOC(&ctx->d_logits, c->vocab_size * sizeof(float));
-    CUDA_INIT_ALLOC(&ctx->d_attn_scores,
-                    (size_t)c->n_head * c->n_ctx * sizeof(float));
+    if (ctx->glimmer_kv) {
+        const size_t bytes = c->n_layer * sizeof(OcGlimmerSpan);
+        CUDA_INIT_ALLOC(&ctx->d_glimmer_kv, bytes);
+        if (cudaMemcpy(ctx->d_glimmer_kv, ctx->glimmer_kv, bytes,
+                       cudaMemcpyHostToDevice) != cudaSuccess) {
+            oc_cuda_free(ctx);
+            return OC_ERR_BACKEND;
+        }
+    } else {
+        CUDA_INIT_ALLOC(&ctx->d_attn_scores,
+                        (size_t)c->n_head * c->n_ctx * sizeof(float));
+    }
     if (ctx->num_experts > 0) {
         const size_t isz = ff_scratch;
         CUDA_INIT_ALLOC(&ctx->d_router_logits, ctx->num_experts * sizeof(float));
@@ -1795,6 +1833,7 @@ void oc_cuda_free(OcCudaContext *ctx)
     cudaFree(ctx->d_ffn_gate_buf); cudaFree(ctx->d_ffn_up_buf);
     cudaFree(ctx->d_logits); cudaFree(ctx->d_attn_scores);
     cudaFree(ctx->d_kv_k); cudaFree(ctx->d_kv_v);
+    free(ctx->glimmer_kv); cudaFree(ctx->d_glimmer_kv);
     cudaFree(ctx->d_router_logits); cudaFree(ctx->d_expert_sel);
     cudaFree(ctx->d_expert_w); cudaFree(ctx->d_expert_gate);
     cudaFree(ctx->d_expert_up); cudaFree(ctx->d_expert_tmp);

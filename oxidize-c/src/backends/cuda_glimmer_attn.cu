@@ -78,7 +78,7 @@ template <unsigned W, bool Branch = false>
 __global__ void block_attn(const float2 *__restrict__ q, const __half *__restrict__ k,
                            const __half *__restrict__ v, float *out, Partial *partials, unsigned n,
                            unsigned pos, const unsigned *d_pos, unsigned win,
-                           const OcDraftTree *tree)
+                           unsigned mask, const OcDraftTree *tree)
 {
     __shared__ __align__(16) __half keys[T * D], vals[T * D];
     const unsigned kv = blockIdx.z, b = blockIdx.y * W, warp = threadIdx.x / 32,
@@ -126,7 +126,7 @@ __global__ void block_attn(const float2 *__restrict__ q, const __half *__restric
             unsigned key = base + r;
             if (Branch && key >= pos && key < finish)
                 key = pos + tree->path[t][key - pos];
-            const unsigned offset = (key * KV + kv) * D + d;
+            const unsigned offset = ((key & mask) * KV + kv) * D + d;
             const unsigned dest = sm(r, d);
             unsigned dk = __cvta_generic_to_shared(&keys[dest]),
                      dv = __cvta_generic_to_shared(&vals[dest]);
@@ -277,7 +277,7 @@ size_t oc_glimmer_attn_scratch(uint32_t n_ctx)
 
 void oc_glimmer_attn(const float *q, const void *k, const void *v, float *out, unsigned n,
                      unsigned pos, const unsigned *dpos, unsigned window,
-                     const OcDraftTree *tree, void *ptr, cudaStream_t s)
+                     unsigned mask, const OcDraftTree *tree, void *ptr, cudaStream_t s)
 {
     if (!n)
         return;
@@ -294,13 +294,13 @@ void oc_glimmer_attn(const float *q, const void *k, const void *v, float *out, u
     const __half *vr = static_cast<const __half *>(v);
     if (tree)
         block_attn<1, true><<<dim3(splits, n, KV), 32, 0, s>>>(
-            qr, kr, vr, out, partials, n, pos, nullptr, window, tree);
+            qr, kr, vr, out, partials, n, pos, nullptr, window, mask, tree);
     else if (n <= 16)
         block_attn<1><<<dim3(splits, n, KV), 32, 0, s>>>(
-            qr, kr, vr, out, partials, n, pos, dpos, window, nullptr);
+            qr, kr, vr, out, partials, n, pos, dpos, window, mask, nullptr);
     else
         block_attn<4><<<dim3(splits, (n + 3) / 4, KV), 128, 0, s>>>(
-            qr, kr, vr, out, partials, n, pos, dpos, window, nullptr);
+            qr, kr, vr, out, partials, n, pos, dpos, window, mask, nullptr);
     if (splits > 1)
         merge<<<n * H, D, 0, s>>>(partials, out, splits);
 }

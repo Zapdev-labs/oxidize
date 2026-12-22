@@ -81,7 +81,7 @@ static bool st_glimmer_attention()
     }
     const struct { unsigned n, start, window; } cases[] = {
         {17, 0, 0}, {7, 279, 33}, {16, capacity - 16, 0}, {1, capacity - 1, 0},
-        {5, 255, 0}, {5, 275, 3},
+        {5, 255, 0}, {5, 275, 3}, {5, 510, 16}, {17, 504, 73}, {1, 529, 81},
     };
     for (const auto &c : cases) {
         if (!ok) break;
@@ -92,8 +92,9 @@ static bool st_glimmer_attention()
             break;
         }
         const bool branch = c.n == 5;
+        const unsigned mask = c.window ? 511u : UINT32_MAX;
         oc_glimmer_attn(dq, dk, dv, out, c.n, graph ? 0 : c.start,
-                         graph ? pos : NULL, c.window, branch ? dt : NULL, scratch, NULL);
+                         graph ? pos : NULL, c.window, mask, branch ? dt : NULL, scratch, NULL);
         ok = cudaMemcpy(got, out, c.n * width * sizeof(float),
                         cudaMemcpyDeviceToHost) == cudaSuccess;
         for (unsigned t = 0; ok && t < c.n; t++) {
@@ -105,7 +106,7 @@ static bool st_glimmer_attention()
                 for (unsigned p = first; p < end; p++) {
                     const unsigned key = branch && p >= c.start ?
                         c.start + tree.path[t][p - c.start] : p;
-                    const unsigned idx = key * stride + (h / 16) * 128;
+                    const unsigned idx = (key & mask) * stride + (h / 16) * 128;
                     float dot = 0;
                     for (unsigned d = 0; d < 128; d++)
                         dot += q[base + d] * __half2float(k[idx + d]);

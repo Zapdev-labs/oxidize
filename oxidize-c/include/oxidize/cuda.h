@@ -198,7 +198,9 @@ typedef struct OcCudaContext {
      * init when the model shape qualifies (dense llama-family, all weights
      * packed); fast_ok=false otherwise and the CLI keeps the old path. */
     bool      fast_ok;
-    bool      glimmer_flash;     /* 32:2 GQA, head_dim=128, Ampere or later */
+    /* SM80 Glimmer: bounded rings on local layers, full history on global
+     * layers. The device copy lets verification compact all layers at once. */
+    struct OcGlimmerSpan *glimmer_kv, *d_glimmer_kv;
     void     *fast_stream;       /* one non-blocking stream for all fast work */
     void     *d_fast_state;      /* opaque 16-byte device state struct        */
     uint32_t *d_fast_ring;       /* emitted-token ring on device              */
