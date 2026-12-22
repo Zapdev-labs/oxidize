@@ -1324,7 +1324,10 @@ extern "C" void oc_cuda_fast_attach(OcCudaContext *ctx)
             FAST_ALLOC(ctx->d_xs,    groups * 2u * sizeof(float));
             FAST_ALLOC(ctx->d_xqsum, groups * 2u * sizeof(int32_t));
         }
-        FAST_ALLOC(ctx->d_xh,    (size_t)T * mg * 64u);
+        /* The packed input kernel clears the unused slots in its last
+         * tile, including for contexts shorter than one 16-token tile. */
+        const uint32_t rows = ctx->d_output.tiled ? (T + 15u) & ~15u : T;
+        FAST_ALLOC(ctx->d_xh,    (size_t)rows * mg * 64u);
     }
 #undef FAST_ALLOC
 

@@ -61,7 +61,7 @@
 #define D2_VOCAB_TILE (4 * D2_TOPK_THREADS)
 #define D2_NORM_THREADS 256
 #define D2_CONV_THREADS 256
-#define D2_ATTN_WARPS 4
+#define D2_ATTN_WARPS 8
 #define D2_APPEND_CHUNK 512
 
 /* ─── Small device helpers ─────────────────────────────────────────────── */
@@ -198,120 +198,69 @@ __global__ void k_d2_grouped_conv(const float *__restrict__ x,
 
 /* ─── KV ring ──────────────────────────────────────────────────────────── */
 
-/* Write n rows at absolute positions pos0.. into a ring of `cap` slots whose
- * next write index is `total`. When the save pointers are non-NULL the
- * overwritten slots are copied out first so the write can be rolled back. */
-__global__ void k_d2_ring_write(float *__restrict__ rk, float *__restrict__ rv,
-                                int64_t *__restrict__ rpos,
-                                const float *__restrict__ k,
-                                const float *__restrict__ v, int64_t pos0,
-                                size_t cap, size_t vec, size_t total,
-                                float *__restrict__ save_k,
-                                float *__restrict__ save_v,
-                                int64_t *__restrict__ save_pos)
+/* Only committed projections enter the ring. Keys already have absolute
+ * RoPE. Each query also attends all noise rows, including future masks. */
+__global__ void k_d2_ring_write(float *rk, float *rv, const float *k, const float *v,
+                                size_t cap, size_t vec, size_t total)
 {
-    const uint32_t i = blockIdx.y;
-    const size_t e = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
-    const size_t slot = (total + i) % cap;
-    if (e < vec) {
-        const size_t di = slot * vec + e, si = (size_t)i * vec + e;
-        if (save_k) { save_k[si] = rk[di]; save_v[si] = rv[di]; }
-        rk[di] = k[si];
-        rv[di] = v[si];
-    }
-    if (e == 0) {
-        if (save_pos) save_pos[i] = rpos[slot];
-        rpos[slot] = pos0 + (int64_t)i;
-    }
+    const unsigned e = blockIdx.x * blockDim.x + threadIdx.x;
+    if (e >= vec) return;
+    const size_t di = (total + blockIdx.y) % cap * vec + e;
+    const size_t si = blockIdx.y * vec + e;
+    rk[di] = k[si];
+    rv[di] = v[si];
 }
 
-/* Undo a k_d2_ring_write: restore the n slots starting at write `total`. */
-__global__ void k_d2_ring_restore(float *__restrict__ rk,
-                                  float *__restrict__ rv,
-                                  int64_t *__restrict__ rpos,
-                                  const float *__restrict__ save_k,
-                                  const float *__restrict__ save_v,
-                                  const int64_t *__restrict__ save_pos,
-                                  size_t cap, size_t vec, size_t total)
+/* Split each head across warps, reducing the online softmax in FP32. */
+template <unsigned J>
+__global__ void k_d2_attn(const float *q, const float *rk, const float *rv,
+                          const float *nk, const float *nv, unsigned total,
+                          unsigned window, unsigned n, unsigned nh, unsigned nkv,
+                          float scale, float *out)
 {
-    const uint32_t i = blockIdx.y;
-    const size_t e = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
-    const size_t slot = (total + i) % cap;
-    if (e < vec) {
-        const size_t di = slot * vec + e, si = (size_t)i * vec + e;
-        rk[di] = save_k[si];
-        rv[di] = save_v[si];
+    constexpr unsigned W = D2_ATTN_WARPS, hd = 32 * J;
+    const unsigned warp = threadIdx.x / 32, lane = threadIdx.x % 32;
+    const unsigned idx = blockIdx.x, row = idx / nh, kv = (idx % nh) / (nh / nkv);
+    const unsigned past = min(total, window - 1 - row);
+    const unsigned start = (total - past) % window;
+    float x[J], acc[J] = {};
+    #pragma unroll
+    for (unsigned j = 0; j < J; j++) x[j] = q[idx * hd + lane + 32 * j];
+    float peak = -INFINITY, den = 0;
+    for (unsigned i = warp; i < past + n; i += W) {
+        const unsigned slot = i < past ? (start + i < window ? start + i : start + i - window)
+                                       : i - past;
+        const size_t base = ((size_t)slot * nkv + kv) * hd + lane;
+        const float *k = (i < past ? rk : nk) + base, *v = (i < past ? rv : nv) + base;
+        float p = 0;
+        #pragma unroll
+        for (unsigned j = 0; j < J; j++) p += x[j] * k[j * 32];
+        #pragma unroll
+        for (int d = 16; d; d >>= 1) p += __shfl_down_sync(~0u, p, d);
+        p = __shfl_sync(~0u, p, 0) * scale;
+        const float m = fmaxf(peak, p), a = expf(peak - m), b = expf(p - m);
+        den = den * a + b;
+        #pragma unroll
+        for (unsigned j = 0; j < J; j++) acc[j] = acc[j] * a + b * v[32 * j];
+        peak = m;
     }
-    if (e == 0) rpos[slot] = save_pos[i];
-}
-
-/* ─── Attention ────────────────────────────────────────────────────────── */
-
-/* One warp per (query row, head). Queries at absolute positions
- * [pos0, pos0+n); keys live in the ring with their absolute positions and
- * are attended bidirectionally when |qpos - kpos| < window, in chronological
- * order (the online softmax is order-sensitive at the ulp level, so the
- * iteration order matches the CPU reference).
- *
- * J = head_dim / 32: each lane owns J dims strided by 32, so loads coalesce.
- */
-template <int J>
-__global__ void k_d2_attn(const float *__restrict__ q,
-                          const float *__restrict__ rk,
-                          const float *__restrict__ rv,
-                          const int64_t *__restrict__ rpos, size_t total,
-                          size_t cap, uint32_t pos0, uint32_t n,
-                          uint32_t nh, uint32_t nkv, uint32_t hd,
-                          uint32_t window, float scale,
-                          float *__restrict__ out)
-{
-    const uint32_t warp = threadIdx.x >> 5;
-    const uint32_t lane = threadIdx.x & 31u;
-    const uint32_t idx = blockIdx.x * (blockDim.x >> 5) + warp;
-    if (idx >= n * nh) return;
-    const uint32_t row = idx / nh, h = idx % nh;
-    const uint32_t hg = h / (nh / nkv);
-    const float *qh = q + ((size_t)row * nh + h) * hd;
-    float qreg[J];
+    __shared__ float values[W][hd], maxima[W], norms[W];
+    if (!lane) { maxima[warp] = peak; norms[warp] = den; }
     #pragma unroll
-    for (int j = 0; j < J; j++) qreg[j] = qh[lane + 32u * j];
-
-    const int64_t qpos = (int64_t)pos0 + (int64_t)row;
-    const size_t vec = (size_t)nkv * hd;
-    const size_t len = total < cap ? total : cap;
-    const size_t w0 = total - len;
-
-    float acc[J];
+    for (unsigned j = 0; j < J; j++) values[warp][lane + 32 * j] = acc[j];
+    __syncthreads();
+    if (threadIdx.x >= hd) return;
+    float m = maxima[0], v = 0;
     #pragma unroll
-    for (int j = 0; j < J; j++) acc[j] = 0.0f;
-    float m = -INFINITY, den = 0.0f;
-
-    for (size_t s = 0; s < len; s++) {
-        const size_t slot = (w0 + s) % cap;
-        const int64_t dq = qpos - rpos[slot];
-        if (dq >= (int64_t)window || -dq >= (int64_t)window) continue;
-        const float *kh = rk + slot * vec + (size_t)hg * hd;
-        const float *vh = rv + slot * vec + (size_t)hg * hd;
-        float p = 0.0f;
-        #pragma unroll
-        for (int j = 0; j < J; j++) p += qreg[j] * kh[lane + 32u * j];
-        #pragma unroll
-        for (int off = 16; off > 0; off >>= 1)
-            p += __shfl_down_sync(0xffffffffu, p, off);
-        const float sc = __shfl_sync(0xffffffffu, p, 0) * scale;
-        const float m2 = fmaxf(m, sc);
-        const float r = expf(m - m2);
-        const float wt = expf(sc - m2);
-        den = den * r + wt;
-        #pragma unroll
-        for (int j = 0; j < J; j++) acc[j] = acc[j] * r + wt * vh[lane + 32u * j];
-        m = m2;
+    for (unsigned i = 1; i < W; i++) m = fmaxf(m, maxima[i]);
+    den = 0;
+    #pragma unroll
+    for (unsigned i = 0; i < W; i++) {
+        const float a = expf(maxima[i] - m);
+        den += norms[i] * a;
+        v += values[i][threadIdx.x] * a;
     }
-
-    float *oh = out + ((size_t)row * nh + h) * hd;
-    const float inv = den > 0.0f ? 1.0f / den : 0.0f;
-    #pragma unroll
-    for (int j = 0; j < J; j++) oh[lane + 32u * j] = acc[j] * inv;
+    out[idx * hd + threadIdx.x] = v / den;
 }
 
 /* ─── Selector ────────────────────────────────────────────────────────── */
@@ -472,7 +421,6 @@ typedef struct D2Layer {
     /* Sliding-window KV ring. */
     float *ring_k;                 /* [cap, nkv*hd] */
     float *ring_v;                 /* [cap, nkv*hd] */
-    int64_t *ring_pos;             /* [cap] */
     size_t total;                  /* monotonic write count */
 } D2Layer;
 
@@ -517,9 +465,6 @@ struct OcCudaDraft {
     float *w_unary;                /* [B, top_k] */
     float *w_tkv;                  /* [B, threads, top_k] */
     uint32_t *w_tki;               /* [B, threads, top_k] */
-    /* Ring undo for the speculative rows (one layer at a time). */
-    float *undo_k, *undo_v;
-    int64_t *undo_pos;
     /* Context fusion workspace for oc_draft_append (chunk rows). */
     float *a_fused;                /* [chunk, H] */
     float *a_k, *a_v;               /* [chunk, nkv*hd] */
@@ -825,7 +770,7 @@ static OcError d2_validate_config(OcCudaDraft *d)
     d->vocab = c->vocab_size;
     d->ntaps = c->n_target_layer_ids;
     d->block = c->block_size;
-    d->cap = c->sliding_window + c->block_size;
+    d->cap = c->sliding_window;
     d->n_layers = c->num_hidden_layers;
 
     /* cuBLAS takes int dimensions. */
@@ -865,7 +810,6 @@ static OcError d2_alloc(OcCudaDraft *d)
         D2Layer *L = &d->layers[li];
         OcError e = d2_malloc((void **)&L->ring_k, ring_elems * sizeof(float));
         if (e == OC_OK) e = d2_malloc((void **)&L->ring_v, ring_elems * sizeof(float));
-        if (e == OC_OK) e = d2_malloc((void **)&L->ring_pos, d->cap * sizeof(int64_t));
         if (e != OC_OK) return e;
     }
 
@@ -916,9 +860,6 @@ static OcError d2_alloc(OcCudaDraft *d)
     D2_ALLOC(w_unary, B * k, float);
     D2_ALLOC(w_tkv, B * D2_TOPK_THREADS * k, float);
     D2_ALLOC(w_tki, B * D2_TOPK_THREADS * k, uint32_t);
-    D2_ALLOC(undo_k, B * vec, float);
-    D2_ALLOC(undo_v, B * vec, float);
-    D2_ALLOC(undo_pos, B, int64_t);
     D2_ALLOC(a_fused, D2_APPEND_CHUNK * H, float);
     D2_ALLOC(a_k, D2_APPEND_CHUNK * vec, float);
     D2_ALLOC(a_v, D2_APPEND_CHUNK * vec, float);
@@ -968,7 +909,7 @@ void oc_draft_destroy(OcCudaDraft *d)
         d2_free(L->a_conv_proj); d2_free(L->a_conv_base);
         d2_free(L->gate); d2_free(L->up); d2_free(L->down);
         d2_free(L->m_conv_proj); d2_free(L->m_conv_base);
-        d2_free(L->ring_k); d2_free(L->ring_v); d2_free(L->ring_pos);
+        d2_free(L->ring_k); d2_free(L->ring_v);
     }
     free(d->layers);
     d2_free(d->w_hidden); d2_free(d->w_normed); d2_free(d->w_conv_dyn);
@@ -977,8 +918,7 @@ void oc_draft_destroy(OcCudaDraft *d)
     d2_free(d->w_gu); d2_free(d->w_up); d2_free(d->w_mlp);
     d2_free(d->w_xbf); d2_free(d->w_last); d2_free(d->w_proj_h);
     d2_free(d->w_cand); d2_free(d->w_unary); d2_free(d->w_tkv);
-    d2_free(d->w_tki); d2_free(d->undo_k); d2_free(d->undo_v);
-    d2_free(d->undo_pos); d2_free(d->a_fused); d2_free(d->a_k);
+    d2_free(d->w_tki); d2_free(d->a_fused); d2_free(d->a_k);
     d2_free(d->a_v);
     if (d->blas) cublasDestroy(d->blas);
     free(d);
@@ -1045,8 +985,7 @@ OcError oc_draft_append(OcCudaDraft *d, const float *d_concat,
                                      (uint32_t)hd, (int64_t)p0);
             const uint32_t gx = (uint32_t)((vec + 255) / 256);
             k_d2_ring_write<<<dim3(gx, (uint32_t)cn), 256, 0, d->stream>>>(
-                L->ring_k, L->ring_v, L->ring_pos, d->a_k, d->a_v, (int64_t)p0,
-                d->cap, vec, L->total, NULL, NULL, NULL);
+                L->ring_k, L->ring_v, d->a_k, d->a_v, d->cap, vec, L->total);
             L->total += cn;
         }
     }
@@ -1057,42 +996,12 @@ OcError oc_draft_append(OcCudaDraft *d, const float *d_concat,
 
 /* ─── Draft forward ───────────────────────────────────────────────── */
 
-/* Launch attention for the current head_dim over layer L's ring. */
-static bool d2_launch_attn(OcCudaDraft *d, D2Layer *L, uint32_t n, uint32_t pos0)
+template <unsigned J>
+static void d2_attention(OcCudaDraft *d, const D2Layer *L, uint32_t n)
 {
-    const size_t warps_total = (size_t)n * d->nh;
-    const uint32_t warps_per_block = D2_ATTN_WARPS;
-    const uint32_t grid = (uint32_t)((warps_total + warps_per_block - 1) /
-                                    warps_per_block);
-    const float scale = 1.0f / sqrtf((float)d->hd);
-    const uint32_t window = (uint32_t)d->cfg.sliding_window;
-    const uint32_t nh = (uint32_t)d->nh, nkv = (uint32_t)d->nkv;
-    const uint32_t hd = (uint32_t)d->hd;
-    switch (d->hd / 32) {
-    case 1:
-        k_d2_attn<1><<<grid, 32 * warps_per_block, 0, d->stream>>>(
-            d->w_q, L->ring_k, L->ring_v, L->ring_pos, L->total, d->cap,
-            pos0, n, nh, nkv, hd, window, scale, d->w_attn);
-        break;
-    case 2:
-        k_d2_attn<2><<<grid, 32 * warps_per_block, 0, d->stream>>>(
-            d->w_q, L->ring_k, L->ring_v, L->ring_pos, L->total, d->cap,
-            pos0, n, nh, nkv, hd, window, scale, d->w_attn);
-        break;
-    case 4:
-        k_d2_attn<4><<<grid, 32 * warps_per_block, 0, d->stream>>>(
-            d->w_q, L->ring_k, L->ring_v, L->ring_pos, L->total, d->cap,
-            pos0, n, nh, nkv, hd, window, scale, d->w_attn);
-        break;
-    case 8:
-        k_d2_attn<8><<<grid, 32 * warps_per_block, 0, d->stream>>>(
-            d->w_q, L->ring_k, L->ring_v, L->ring_pos, L->total, d->cap,
-            pos0, n, nh, nkv, hd, window, scale, d->w_attn);
-        break;
-    default:
-        return false;
-    }
-    return cudaGetLastError() == cudaSuccess;
+    k_d2_attn<J><<<n * d->nh, 32 * D2_ATTN_WARPS, 0, d->stream>>>(
+        d->w_q, L->ring_k, L->ring_v, d->w_kn, d->w_vn, L->total, d->cap,
+        n, d->nh, d->nkv, 1.f / sqrtf((float)d->hd), d->w_attn);
 }
 
 OcError oc_draft_forward(OcCudaDraft *d, const float *d_noise, uint32_t pos,
@@ -1100,7 +1009,7 @@ OcError oc_draft_forward(OcCudaDraft *d, const float *d_noise, uint32_t pos,
 {
     if (!d || !d_noise || !d_hidden || n == 0 || n > d->block || n > d->cap)
         return OC_ERR_INVALID_ARG;
-    if (d->last_valid && (int64_t)pos <= d->last_pos) return OC_ERR_INVALID_ARG;
+    if (d->last_valid && (int64_t)pos != d->last_pos + 1) return OC_ERR_INVALID_ARG;
 
     const size_t H = d->H, inter = d->inter, nh = d->nh, nkv = d->nkv;
     const size_t hd = d->hd, ksz = d->ksz, gs = d->gs, groups = d->groups;
@@ -1147,19 +1056,12 @@ OcError oc_draft_forward(OcCudaDraft *d, const float *d_noise, uint32_t pos,
         k_d2_rope<<<(uint32_t)(n * nkv), (uint32_t)(hd / 2), 0, s>>>(
             d->w_kn, d->rope_freq, (uint32_t)nkv, (uint32_t)hd, (int64_t)pos);
 
-        /* Add the speculative rows to the ring, attend, then roll back:
-         * only committed rows survive in the cache. */
-        const uint32_t gx = (uint32_t)((vec + 255) / 256);
-        const size_t total_before = L->total;
-        k_d2_ring_write<<<dim3(gx, n), 256, 0, s>>>(
-            L->ring_k, L->ring_v, L->ring_pos, d->w_kn, d->w_vn, (int64_t)pos,
-            d->cap, vec, total_before, d->undo_k, d->undo_v, d->undo_pos);
-        L->total += n;
-        if (!d2_launch_attn(d, L, n, pos)) return OC_ERR_BACKEND;
-        L->total = total_before;
-        k_d2_ring_restore<<<dim3(gx, n), 256, 0, s>>>(
-            L->ring_k, L->ring_v, L->ring_pos, d->undo_k, d->undo_v,
-            d->undo_pos, d->cap, vec, total_before);
+        switch (hd) {
+        case 32:  d2_attention<1>(d, L, n); break;
+        case 64:  d2_attention<2>(d, L, n); break;
+        case 128: d2_attention<4>(d, L, n); break;
+        case 256: d2_attention<8>(d, L, n); break;
+        }
 
         xb = d2_to_bf16(d, d->w_attn, n * qd);
         if (!xb) return OC_ERR_INVALID_ARG;

@@ -80,7 +80,7 @@ const OcDFlash2Config *oc_draft_config(const OcCudaDraft *draft);
  * must be strictly increasing across appends; first_pos == 0 resets the
  * rings first (a new sequence), and a first append at a nonzero first_pos
  * is supported (e.g. only the last sliding-window rows of a long prompt).
- * n <= sliding_window + block_size. */
+ * n <= sliding_window. */
 OcError oc_draft_append(OcCudaDraft *draft, const float *d_concat,
                         uint32_t first_pos, uint32_t n);
 
@@ -90,10 +90,9 @@ OcError oc_draft_append(OcCudaDraft *draft, const float *d_concat,
  *   d_noise   [n, hidden] device FP32 (anchor embedding, then masks)
  *   d_hidden  [n, hidden] device FP32 out (final-normed draft rows)
  *
- * The noise rows are appended to the KV rings at [pos, pos+n), attended
- * bidirectionally inside the sliding window, and rolled back at the end so
- * only committed rows stay cached. The last hidden rows are retained for
- * oc_draft_select. */
+ * Read the committed window and the bidirectional noise rows directly;
+ * the speculative rows never enter the rings. The last hidden rows are
+ * retained for oc_draft_select. */
 OcError oc_draft_forward(OcCudaDraft *draft, const float *d_noise,
                          uint32_t pos, uint32_t n, float *d_hidden);
 
