@@ -27,6 +27,10 @@ _TYPE_SIZE = {
     3: (32, 20),    # Q4_1
     8: (32, 34),    # Q8_0
     10: (256, 84),  # Q2_K
+    43: (128, 28),  # GTQ_T
+    44: (64, 34),   # GTQ_A4
+    45: (64, 26),   # GTQ_A3
+    46: (64, 66),   # GTQ_I8
     30: (1, 2),     # BF16
 }
 
@@ -81,6 +85,10 @@ class Gguf:
             off += 4
             val, off = self._value(vtype, off)
             self.meta[key] = val
+        self.version = version
+        self.n_kv = n_kv
+        self.kv_start = 24
+        self.kv_end = off
         alignment = self.meta.get("general.alignment", 32)
         for _ in range(n_tensors):
             name, off = self._string(off)
@@ -93,7 +101,10 @@ class Gguf:
             rel = self._u64(off)
             off += 8
             self.tensors[name] = {"dims": tuple(dims), "type": gtype, "rel": rel}
+        self.tinfo_end = off
+        self.alignment = alignment
         data_start = (off + alignment - 1) // alignment * alignment
+        self.data_start = data_start
         for t in self.tensors.values():
             t["abs"] = data_start + t["rel"]
             bsize, tsize = _TYPE_SIZE[t["type"]]
