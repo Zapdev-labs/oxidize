@@ -48,6 +48,89 @@ def save_st(path: Path, tensors: dict):
     save_file(cpu, str(path), metadata={"format": "pt"})
 
 
+def row_scales(Wp: torch.Tensor, chunk_rows: int = 2048) -> torch.Tensor:
+    """Per-row reference scale r (f16) from the original rotated weights."""
+    m = Wp.shape[0]
+    out = torch.empty((m, 1), dtype=torch.float16, device=Wp.device)
+    for a in range(0, m, chunk_rows):
+        b = min(a + chunk_rows, m)
+        out[a:b] = (Wp[a:b].abs().amax(-1, keepdim=True) / 2.0).clamp(min=1e-8).to(torch.float16)
+    return out
+
+
+def gptq_ternary(Wp: torch.Tensor, r_full: torch.Tensor, Hinv: torch.Tensor,
+                 zvar: torch.Tensor | None = None):
+    """Sequential column-wise ternary quantization with GPTQ error diffusion.
+
+    Block scales are re-solved per 128-block on the current (error-adjusted)
+    weights (weighted by input-channel variance zvar when given), then rounded
+    to the format's u8 log-scale grid; trits are chosen column by column with
+    Hinv error propagation.
+    """
+    m, k = Wp.shape
+    nb = k // G.TERN_BLOCK
+    dev = Wp.device
+    gain = float(G.GAIN_LUT[G.GAIN_IDX])
+    r = r_full.float().reshape(-1)
+    Wadj = Wp.float().clone()
+    t_full = torch.empty((m, k), dtype=torch.int8, device=dev)
+    s_full = torch.empty((m, nb), dtype=torch.uint8, device=dev)
+    hdiag = Hinv.diagonal()
+    for b in range(nb):
+        b0 = b * G.TERN_BLOCK
+        b1 = b0 + G.TERN_BLOCK
+        wb = Wadj[:, b0:b1]
+        if zvar is not None:
+            aj = zvar[b0:b1].clamp(min=1e-12)
+            c = ((wb.square() * aj).sum(-1) / aj.sum()).sqrt().clamp(min=1e-8) * 1.1
+            for _ in range(3):
+                tt = torch.where(wb.abs() >= 0.5 * c.unsqueeze(-1), torch.sign(wb), torch.zeros_like(wb))
+                num = (wb * tt * aj).sum(-1)
+                den = (tt.square() * aj).sum(-1)
+                c = torch.where(den > 0, num / den.clamp(min=1e-30), c).clamp(min=1e-8)
+        else:
+            c = wb.square().mean(-1).sqrt().clamp(min=1e-8) * 1.1
+            for _ in range(3):
+                tt = torch.where(wb.abs() >= 0.5 * c.unsqueeze(-1), torch.sign(wb), torch.zeros_like(wb))
+                den = tt.square().sum(-1)
+                c = torch.where(den > 0, (wb * tt).sum(-1) / den.clamp(min=1.0), c).clamp(min=1e-8)
+        sc = c / gain
+        ex = (128.0 + 24.0 * torch.log2((sc / r).clamp(min=2.0 ** -5.2))).round().clamp(0, 255)
+        s_full[:, b] = ex.to(torch.uint8)
+        cf = r * torch.pow(2.0, (ex - 128.0) / 24.0) * gain
+        scaled_err = torch.empty((m, G.TERN_BLOCK), dtype=torch.float32, device=dev)
+        for j in range(G.TERN_BLOCK):
+            jj = b0 + j
+            col = Wadj[:, jj]
+            tt = torch.where(col.abs() >= 0.5 * cf, torch.sign(col), torch.zeros_like(col))
+            t_full[:, jj] = tt.to(torch.int8)
+            err = col - tt * cf
+            hjj = hdiag[jj]
+            scaled_err[:, j] = err / hjj
+            if j + 1 < G.TERN_BLOCK:
+                upd = Hinv[jj, jj + 1:b1] / hjj
+                Wadj[:, jj + 1:b1] -= err[:, None] * upd[None, :]
+        if b1 < k:
+            Wadj[:, b1:] -= scaled_err @ Hinv[b0:b1, b1:]
+    q = G.pack_trits(t_full)
+    del t_full, Wadj
+    g_byte = sum(G.GAIN_IDX << (2 * i) for i in range(4))
+    g = torch.full((m, nb * 2), g_byte, dtype=torch.uint8, device=dev)
+    return {"q": q.cpu(), "s": s_full.cpu(), "g": g.cpu(), "r": r_full.cpu()}
+
+
+def packed_hessian(X_cpu: torch.Tensor, d: torch.Tensor, device, chunk: int = 4096):
+    """Hessian of the packed-basis input Z = rot(x * d): H = Z^T Z (unnormalised)."""
+    k = X_cpu.shape[1]
+    Hm = torch.zeros((k, k), dtype=torch.float32, device=device)
+    for s in range(0, X_cpu.shape[0], chunk):
+        xc = X_cpu[s:s + chunk].to(device=device, dtype=torch.float32) * d
+        zc = G.rot(xc)
+        Hm.addmm_(zc.T, zc)
+    return Hm
+
+
+@torch.no_grad()
 def apply_norm_cpu(x_cpu: torch.Tensor, mult_gpu, eps: float, device, chunk: int = 8192):
     out = torch.empty_like(x_cpu)
     for s in range(0, x_cpu.shape[0], chunk):
