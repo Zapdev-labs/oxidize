@@ -154,11 +154,63 @@ static OcError config_load_qwen4exp(const OcJson *j,OcLlamaConfig *c) {
         if(eq(v,"linear_attention"))c->recurrent_layers[li]=1;
     return OC_OK;
 }
+
+/* Muse Glimmer 1.5 (MuseGlimmerForConditionalGeneration): nested text_config.
+ * Maps the fields the text forward needs onto the shared OcLlamaConfig and
+ * the Muse behaviour flags. Mirrors llama.cpp conversion/muse_glimmer.py. */
+static OcError config_load_muse(const OcJson *j,OcLlamaConfig *c) {
+    const OcJson *t=oc_json_get(j,"text_config");
+    if(!t||t->type!=OC_JSON_OBJECT)return OC_ERR_MODEL;
+    if(!uint_field(t,"vocab_size",0,&c->vocab_size)||!uint_field(t,"hidden_size",0,&c->n_embd)||
+       !uint_field(t,"num_hidden_layers",0,&c->n_layer)||!uint_field(t,"num_attention_heads",0,&c->n_head)||
+       !uint_field(t,"num_key_value_heads",c->n_head,&c->n_head_kv)||!uint_field(t,"head_dim",0,&c->head_dim)||
+       !uint_field(t,"intermediate_size",0,&c->n_ff)||
+       !uint_field(t,"max_position_embeddings",4096,&c->n_ctx)||
+       !float_field(t,"rms_norm_eps",1e-5f,&c->rms_norm_eps))do { oc_log_error("TOKFMT line %d", __LINE__); return OC_ERR_FORMAT; } while (0);
+    if(!c->vocab_size||!c->n_embd||!c->n_layer||!c->n_head||!c->n_head_kv||
+       c->n_head%c->n_head_kv||!c->head_dim||c->head_dim%2||!c->n_ff||!c->n_ctx||
+       c->vocab_size>10000000)return OC_ERR_MODEL;
+    const OcJson *act=oc_json_get(t,"hidden_act");if(act&&!eq(act,"silu"))return OC_ERR_MODEL;
+    bool ab=false;if(!flag(t,"attention_bias",false,&ab)||ab)return OC_ERR_MODEL;
+    bool tied=false;if(!flag(t,"tie_word_embeddings",false,&tied))return OC_ERR_MODEL;
+    c->tied_embeddings=tied;
+    c->kv_head_dim=c->head_dim;c->rope_dim=c->head_dim;
+    float theta;if(!float_field(oc_json_get(t,"rope_parameters"),"rope_theta",500000.0f,&theta))return OC_ERR_MODEL;
+    c->rope_theta=theta;
+    float qk=1;const OcJson *qkv=oc_json_get(t,"qk_scale_factor");
+    if(qkv&&(qkv->type!=OC_JSON_NUMBER||qkv->number<=0||qkv->number>FLT_MAX))return OC_ERR_MODEL;
+    if(qkv)qk=(float)qkv->number;
+    c->attn_scale=qk/sqrtf((float)c->head_dim);
+    c->embd_rms_norm=true;c->attn_out_gate=true;c->rope_swa_only=true;c->rope_norm_pairs=true;
+    float post=1e-8f;if(!float_field(t,"post_norm_eps",1e-8f,&post))return OC_ERR_MODEL;
+    c->post_norm_eps=post;
+    if(!float_field(t,"final_logit_softcapping",0.0f,&c->logit_softcap))return OC_ERR_MODEL;
+    if(!float_field(t,"output_multiplier",1.0f,&c->logit_scale))return OC_ERR_MODEL;
+    const OcJson *swv=oc_json_get(t,"sliding_window");uint32_t win=0;
+    if(swv&&!oc_json_u32(swv,&win))return OC_ERR_MODEL;
+    c->sliding_window=win;c->sliding_window_pattern=4;
+    const OcJson *lt=oc_json_get(t,"layer_types");
+    if(!lt||lt->type!=OC_JSON_ARRAY||lt->count!=c->n_layer)return OC_ERR_MODEL;
+    c->layer_is_swa=calloc(c->n_layer,sizeof(uint8_t));
+    if(!c->layer_is_swa)return OC_ERR_OOM;
+    size_t li=0;for(const OcJson *v=lt->child;v;v=v->next,li++) {
+        if(eq(v,"sliding_attention"))c->layer_is_swa[li]=1;
+        else if(eq(v,"full_attention"))c->layer_is_swa[li]=0;
+        else { free(c->layer_is_swa); c->layer_is_swa=NULL; return OC_ERR_MODEL; }
+    }
+    c->norm_scale=1;c->expert_weights_scale=1;c->norm_groups=1;
+    c->head_dim_swa=c->head_dim;c->n_head_kv_swa=c->n_head_kv;c->rope_dim_swa=c->rope_dim;c->rope_theta_swa=c->rope_theta;
+    return OC_OK;
+}
 static OcError config_load(const OcJson *j,OcLlamaConfig *c,OcModelArchitecture *arch) {
     const OcJson *type=oc_json_get(j,"model_type");
     if(eq(type,"qwen4_exp")||eq(type,"qwen4_exp_text")||eq(oc_json_get(oc_json_get(j,"text_config"),"model_type"),"qwen4_exp_text")) {
         *arch=OC_ARCH_QWEN;
         return config_load_qwen4exp(j,c);
+    }
+    if(eq(type,"muse_glimmer")||eq(oc_json_get(oc_json_get(j,"text_config"),"model_type"),"muse_glimmer_text")) {
+        *arch=OC_ARCH_MUSE_GLIMMER;
+        return config_load_muse(j,c);
     }
     if(eq(type,"llama"))*arch=OC_ARCH_LLAMA;else if(eq(type,"mistral"))*arch=OC_ARCH_MISTRAL;else if(eq(type,"qwen2"))*arch=OC_ARCH_QWEN;else return OC_ERR_MODEL;
     if(!uint_field(j,"vocab_size",0,&c->vocab_size)||!uint_field(j,"hidden_size",0,&c->n_embd)||!uint_field(j,"num_hidden_layers",0,&c->n_layer)||!uint_field(j,"num_attention_heads",0,&c->n_head)||!uint_field(j,"intermediate_size",0,&c->n_ff))do { oc_log_error("TOKFMT line %d", __LINE__); return OC_ERR_FORMAT; } while (0);
@@ -190,24 +242,32 @@ static bool pipeline(const OcJson *j,bool bpe,const char **pre_name) {
     const OcJson *pre=oc_json_get(j,"pre_tokenizer"),*dec=oc_json_get(j,"decoder");
     if(bpe) {
         bool prefix,regex;
+        const char *llama="(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\\r\\n\\p{L}\\p{N}]?\\p{L}+|\\p{N}{1,3}| ?[^\\s\\p{L}\\p{N}]+[\\r\\n]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+";
+        const char *qwen="(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\\r\\n\\p{L}\\p{N}]?\\p{L}+|\\p{N}| ?[^\\s\\p{L}\\p{N}]+[\\r\\n]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+";
+        /* Qwen variant that keeps combining marks with the letter run. */
+        const char *qwen_m="(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\\r\\n\\p{L}\\p{N}]?[\\p{L}\\p{M}]+|\\p{N}| ?[^\\s\\p{L}\\p{M}\\p{N}]+[\\r\\n]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+";
+        /* Muse Glimmer's o200k-style pattern: same alternatives as o200k
+         * except the numeric group is {1,3}; maps to the gpt-4o splitter. */
+        const char *o200k="[^\\r\\n\\p{L}\\p{N}]?[\\p{Lu}\\p{Lt}\\p{Lm}\\p{Lo}\\p{M}]*[\\p{Ll}\\p{Lm}\\p{Lo}\\p{M}]+(?i:'s|'t|'re|'ve|'m|'ll|'d)?|[^\\r\\n\\p{L}\\p{N}]?[\\p{Lu}\\p{Lt}\\p{Lm}\\p{Lo}\\p{M}]+[\\p{Ll}\\p{Lm}\\p{Lo}\\p{M}]*(?i:'s|'t|'re|'ve|'m|'ll|'d)?|\\p{N}{1,3}| ?[^\\s\\p{L}\\p{N}]+[\\r\\n/]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+";
         if(eq(oc_json_get(pre,"type"),"Sequence")) {
             const OcJson *steps=oc_json_get(pre,"pretokenizers");
             if(!steps||steps->type!=OC_JSON_ARRAY||steps->count!=2)return false;
             const OcJson *split=steps->child;pre=split->next;
             if(!eq(oc_json_get(split,"type"),"Split")||!eq(oc_json_get(split,"behavior"),"Isolated")||!flag(split,"invert",false,&prefix)||prefix)return false;
             const OcJson *pattern=oc_json_get(oc_json_get(split,"pattern"),"Regex");
-            const char *llama="(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\\r\\n\\p{L}\\p{N}]?\\p{L}+|\\p{N}{1,3}| ?[^\\s\\p{L}\\p{N}]+[\\r\\n]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+";
-            const char *qwen="(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\\r\\n\\p{L}\\p{N}]?\\p{L}+|\\p{N}| ?[^\\s\\p{L}\\p{N}]+[\\r\\n]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+";
-            /* Qwen variant that keeps combining marks with the letter run. */
-            const char *qwen_m="(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\\r\\n\\p{L}\\p{N}]?[\\p{L}\\p{M}]+|\\p{N}| ?[^\\s\\p{L}\\p{M}\\p{N}]+[\\r\\n]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+";
             if(eq(pattern,llama))*pre_name="llama-bpe";
             else if(eq(pattern,qwen))*pre_name="qwen2";
             else if(eq(pattern,qwen_m))*pre_name="qwen_m";
+            else if(eq(pattern,o200k))*pre_name="gpt-4o";
             else return false;
         }
         if(!pre||!eq(oc_json_get(pre,"type"),"ByteLevel")||!flag(pre,"add_prefix_space",false,&prefix)||prefix||!flag(pre,"use_regex",true,&regex))return false;
         if(regex){if(*pre_name)return false;*pre_name="gpt2";}
         if(!dec||!eq(oc_json_get(dec,"type"),"ByteLevel"))return false;
+        /* Compare the regex we chose against what the splitter implements.
+         * Muse's o200k differs only in the numeric {1,3} repeat (o200k_base
+         * has {1,3} too; tiktoken o200k uses {1,3}, while our O200K splitter
+         * also allows up to 3 digits), so gpt-4o is a direct match. */
     } else if(!nullish(pre)||!nullish(dec))return false;
     return true;
 }
@@ -236,7 +296,7 @@ static bool postprocess(const OcJson *j,const OcJson *tc,const OcGgufFile *m,boo
     if(configured&&*bos!=inserts_bos)return false;
     *bos=inserts_bos;return true;
 }
-static OcError tokenizer_load(const OcJson *j,const OcJson *tc,const OcJson *cfg,OcGgufFile *m,uint32_t n) {
+static OcError tokenizer_load(const char *dir,const OcJson *j,const OcJson *tc,const OcJson *cfg,OcGgufFile *m,uint32_t n) {
     const OcJson *model=oc_json_get(j,"model"),*type=oc_json_get(model,"type"),*vocab=oc_json_get(model,"vocab");
     bool bpe=eq(type,"BPE");if(!bpe&&!eq(type,"Unigram"))do { oc_log_error("TOKTRACE line %d", __LINE__); return OC_ERR_TOKENIZER; } while (0);
     const char *pre_name=NULL;
@@ -311,6 +371,26 @@ static OcError tokenizer_load(const OcJson *j,const OcJson *tc,const OcJson *cfg
     OcGgufMetadataValue *bv=entry(m,"tokenizer.ggml.add_bos_token",OC_GGUF_MT_BOOL);if(!bv)return OC_ERR_OOM;bv->v.b=bos;
     bool eos;if(!flag(tc,"add_eos_token",false,&eos)||eos)do { oc_log_error("TOKTRACE line %d", __LINE__); return OC_ERR_TOKENIZER; } while (0);
     const OcJson *chat=oc_json_get(tc,"chat_template");if(!nullish(chat)){if(chat->type!=OC_JSON_STRING)do { oc_log_error("TOKTRACE line %d", __LINE__); return OC_ERR_TOKENIZER; } while (0);if(!setstr(m,"tokenizer.chat_template",chat->string))return OC_ERR_OOM;}
+    else {
+        /* vLLM/Ollama-style checkpoints (e.g. Muse Glimmer 1.5) ship the
+         * Jinja template as a sibling file instead of inline. */
+        char path[4096];
+        int pn=snprintf(path,sizeof(path),"%s/chat_template.jinja",dir);
+        if(pn>0&&(size_t)pn<sizeof(path)) {
+            FILE *f=fopen(path,"rb");
+            if(f) {
+                if(fseek(f,0,SEEK_END)==0) {
+                    long sz=ftell(f);
+                    if(sz>0&&(unsigned long)sz<HF_JSON_LIMIT&&fseek(f,0,SEEK_SET)==0) {
+                        char *buf=malloc((size_t)sz+1);
+                        if(buf&&fread(buf,1,(size_t)sz,f)==(size_t)sz) { buf[sz]=0; if(!setstr(m,"tokenizer.chat_template",buf)){free(buf);fclose(f);return OC_ERR_OOM;} }
+                        free(buf);
+                    }
+                }
+                fclose(f);
+            }
+        }
+    }
     return OC_OK;
 }
 OcError oc_hf_metadata_load(const char *directory,OcLlamaConfig *config,OcModelArchitecture *arch,OcGgufFile *metadata) {
@@ -323,7 +403,7 @@ OcError oc_hf_metadata_load(const char *directory,OcLlamaConfig *config,OcModelA
     if(e==OC_OK)e=read_json(directory,"tokenizer_config.json",true,scratch,&tc);
     if(e==OC_OK) {metadata->arena=oc_arena_new(0);if(!metadata->arena)e=OC_ERR_OOM;}
     if(e==OC_OK) {metadata->metadata=oc_arena_alloc_bytes(metadata->arena,32*sizeof(*metadata->metadata));if(!metadata->metadata)e=OC_ERR_OOM;else memset(metadata->metadata,0,32*sizeof(*metadata->metadata));}
-    if(e==OC_OK) {e=tokenizer_load(tok,tc,cfg,metadata,config->vocab_size);if(e!=OC_OK)oc_log_error("HF tokenizer.json: invalid vocabulary or unsupported normalizer, pre-tokenizer, decoder, post-processor, or added-token behavior");}
+    if(e==OC_OK) {e=tokenizer_load(directory,tok,tc,cfg,metadata,config->vocab_size);if(e!=OC_OK)oc_log_error("HF tokenizer.json: invalid vocabulary or unsupported normalizer, pre-tokenizer, decoder, post-processor, or added-token behavior");}
     oc_arena_free(scratch);
     if(e!=OC_OK){oc_gguf_free(metadata);memset(config,0,sizeof(*config));*arch=OC_ARCH_UNKNOWN;}
     return e;

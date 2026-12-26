@@ -1223,6 +1223,199 @@ static OcError q4e_load_native_body(OcLlamaModel *m, OcExl3Overlay *o,
     return OC_OK;
 }
 
+
+/* ── Native Muse Glimmer (MuseGlimmerForConditionalGeneration) ───────────
+ *
+ * Direct load of an HF EXL3 SafeTensors directory (e.g. spiritbuun's
+ * Muse-Glimmer-1.5-30B-EXL3-KFC). Tensors are named
+ * model.language_model.* (vision tensors under model.vision_tower.* are
+ * skipped), have four per-layer norms (pre/post attention, pre/post FFN),
+ * a gated attention output projection, per-head Q/K weights (one [head_dim]
+ * norm repeated over heads; the checkpoint stores them as
+ * self_attn.q_norm.weight? the Muse layout is q_proj/k_proj unweighted
+ * scalar RMSNorm + qk_scale_factor folded into attn_scale), and EXL3
+ * matmuls named <key>.trellis with .suh/.svh/.mul1 companions.
+ *
+ * Norm layout (HF MuseGlimmerTextModel):
+ *   input_layernorm           pre-attention, constant_bias 1  (fold +1)
+ *   post_attention_layernorm  sandwich on attn output, +1    (fold +1)
+ *   pre_feedforward_layernorm pre-FFN, +1                     (fold +1)
+ *   post_feedforward_layernorm sandwich on FFN output, +1     (fold +1)
+ *   model.language_model.norm final norm, absolute           (no fold)
+ *
+ * The 128-block q_proj/k_proj weights in the checkpoint are already in
+ * rotate_half layout (exllamav3 uses NEOX = split-half); the oxidize-c
+ * forward's rope_norm_pairs=false is the matching split-half convention.
+ * Q and K are RMSNormed with a weightless RMSNorm scaled by qk_scale_factor
+ * on Q (the checkpoint has no qk_norm tensors).
+ *
+ * lm_head is EXL3 with output_dim padded up to a multiple of 128 (202112 vs
+ * vocab 202048). The model keeps cfg.vocab_size for sampling and records
+ * the padded count in output.rows; logits buffers are sized to the larger
+ * of the two (see llama_logits_count). */
+static uint32_t muse_padded_128(uint32_t n) { return (n + 127u) & ~127u; }
+
+static OcError load_native_muse(OcLlamaModel *m, OcExl3Overlay *o)
+{
+    OcLlamaConfig *c = &m->cfg;
+    Q4eIndex ni = {0};
+    OcError e = q4e_index_build(o, &ni);
+    if (e != OC_OK) { free(ni.items); free(ni.used); return e; }
+    char key[OC_SAFETENSORS_NAME_LEN];
+    const size_t D = c->n_embd;
+    const size_t q_rows = (size_t)c->n_head * c->head_dim;
+    const size_t kv_rows = (size_t)c->n_head_kv * c->head_dim;
+    const size_t n_ff = c->n_ff;
+    const size_t vocab_pad = muse_padded_128(c->vocab_size);
+    OcExl3Matrix *mx = NULL;
+
+    /* Token embedding: BF16 (or F16/F32) [vocab, hidden]. */
+    e = q4e_view(&ni, o, "model.language_model.embed_tokens",
+                 c->vocab_size, D, &m->tok_embeddings);
+    if (e == OC_OK)
+        e = q4e_vector(&ni, o, "model.language_model.norm.weight", D,
+                       &m->final_norm, 0.0f, NULL, false);
+
+    /* lm_head: EXL3 with output_dim padded to 128. */
+    if (e == OC_OK)
+        e = q4e_exl3_matrix(&ni, o, "lm_head", D, vocab_pad, NULL, NULL, &mx);
+    if (e == OC_OK) {
+        m->output = exl3_view(mx);
+        c->tied_embeddings = false;
+    }
+
+    for (uint32_t l = 0; e == OC_OK && l < c->n_layer; l++) {
+        OcLlamaLayer *L = &m->layers[l];
+        const bool swa = c->layer_is_swa && c->layer_is_swa[l];
+        L->head_dim = c->head_dim;
+        L->n_head_kv = c->n_head_kv;
+        L->rope_dim = swa ? c->rope_dim : 0u;
+        L->rope_theta = c->rope_theta;
+        L->use_rope = swa;
+        L->sliding_window = swa ? c->sliding_window : 0u;
+        L->kv_cache_index = l;
+        L->layer_output_scale = 1.0f;
+
+        /* Weightless per-head Q/K RMSNorm: the EXL3 checkpoint has no
+         * qk_norm tensors (exllamav3 uses RMSNorm(unweighted=True)); the
+         * oxidize-c forward applies per-head RMSNorm whenever attn_q_norm /
+         * attn_k_norm are non-NULL, so bind unit vectors. qk_scale_factor
+         * lives in cfg.attn_scale. RoPE is split-half (NeoX), not
+         * llama.cpp's pre-permuted NORM form. */
+        L->attn_q_norm = malloc(c->head_dim * sizeof(float));
+        L->attn_k_norm = malloc(c->head_dim * sizeof(float));
+        if (!L->attn_q_norm || !L->attn_k_norm) { e = OC_ERR_OOM; break; }
+        for (size_t d = 0; d < c->head_dim; d++) {
+            L->attn_q_norm[d] = 1.0f;
+            L->attn_k_norm[d] = 1.0f;
+        }
+
+        /* All four Block norms carry constant_bias 1 → fold +1. */
+        if (snprintf(key, sizeof(key),
+                     "model.language_model.layers.%u.input_layernorm.weight",
+                     l) >= (int)sizeof(key)) { e = OC_ERR_FORMAT; break; }
+        e = q4e_vector(&ni, o, key, D, &L->attn_norm, 1.0f, NULL, false);
+        if (e == OC_OK) {
+            if (snprintf(key, sizeof(key),
+                         "model.language_model.layers.%u.pre_feedforward_layernorm.weight",
+                         l) >= (int)sizeof(key)) { e = OC_ERR_FORMAT; break; }
+            e = q4e_vector(&ni, o, key, D, &L->ffn_norm, 1.0f, NULL, false);
+        }
+        if (e == OC_OK) {
+            if (snprintf(key, sizeof(key),
+                         "model.language_model.layers.%u.post_attention_layernorm.weight",
+                         l) >= (int)sizeof(key)) { e = OC_ERR_FORMAT; break; }
+            e = q4e_vector(&ni, o, key, D, &L->post_attention_norm, 1.0f, NULL, false);
+        }
+        if (e == OC_OK) {
+            if (snprintf(key, sizeof(key),
+                         "model.language_model.layers.%u.post_feedforward_layernorm.weight",
+                         l) >= (int)sizeof(key)) { e = OC_ERR_FORMAT; break; }
+            e = q4e_vector(&ni, o, key, D, &L->post_ffw_norm, 1.0f, NULL, false);
+        }
+
+        /* Attention projections + sigmoid gate (gate_proj). */
+        if (e == OC_OK) {
+            if (snprintf(key, sizeof(key),
+                         "model.language_model.layers.%u.self_attn.q_proj",
+                         l) >= (int)sizeof(key)) { e = OC_ERR_FORMAT; break; }
+            e = q4e_exl3_matrix(&ni, o, key, D, q_rows, NULL, NULL, &mx);
+            if (e == OC_OK) L->attn_q = exl3_view(mx);
+        }
+        if (e == OC_OK) {
+            if (snprintf(key, sizeof(key),
+                         "model.language_model.layers.%u.self_attn.k_proj",
+                         l) >= (int)sizeof(key)) { e = OC_ERR_FORMAT; break; }
+            e = q4e_exl3_matrix(&ni, o, key, D, kv_rows, NULL, NULL, &mx);
+            if (e == OC_OK) L->attn_k = exl3_view(mx);
+        }
+        if (e == OC_OK) {
+            if (snprintf(key, sizeof(key),
+                         "model.language_model.layers.%u.self_attn.v_proj",
+                         l) >= (int)sizeof(key)) { e = OC_ERR_FORMAT; break; }
+            e = q4e_exl3_matrix(&ni, o, key, D, kv_rows, NULL, NULL, &mx);
+            if (e == OC_OK) L->attn_v = exl3_view(mx);
+        }
+        if (e == OC_OK) {
+            if (snprintf(key, sizeof(key),
+                         "model.language_model.layers.%u.self_attn.gate_proj",
+                         l) >= (int)sizeof(key)) { e = OC_ERR_FORMAT; break; }
+            e = q4e_exl3_matrix(&ni, o, key, D, q_rows, NULL, NULL, &mx);
+            if (e == OC_OK) L->attn_gate = exl3_view(mx);
+        }
+        if (e == OC_OK) {
+            if (snprintf(key, sizeof(key),
+                         "model.language_model.layers.%u.self_attn.o_proj",
+                         l) >= (int)sizeof(key)) { e = OC_ERR_FORMAT; break; }
+            e = q4e_exl3_matrix(&ni, o, key, q_rows, D, NULL, NULL, &mx);
+            if (e == OC_OK) L->attn_output = exl3_view(mx);
+        }
+        /* Dense FFN. */
+        if (e == OC_OK) {
+            if (snprintf(key, sizeof(key),
+                         "model.language_model.layers.%u.mlp.gate_proj",
+                         l) >= (int)sizeof(key)) { e = OC_ERR_FORMAT; break; }
+            e = q4e_exl3_matrix(&ni, o, key, D, n_ff, NULL, NULL, &mx);
+            if (e == OC_OK) L->ffn_gate = exl3_view(mx);
+        }
+        if (e == OC_OK) {
+            if (snprintf(key, sizeof(key),
+                         "model.language_model.layers.%u.mlp.up_proj",
+                         l) >= (int)sizeof(key)) { e = OC_ERR_FORMAT; break; }
+            e = q4e_exl3_matrix(&ni, o, key, D, n_ff, NULL, NULL, &mx);
+            if (e == OC_OK) L->ffn_up = exl3_view(mx);
+        }
+        if (e == OC_OK) {
+            if (snprintf(key, sizeof(key),
+                         "model.language_model.layers.%u.mlp.down_proj",
+                         l) >= (int)sizeof(key)) { e = OC_ERR_FORMAT; break; }
+            e = q4e_exl3_matrix(&ni, o, key, n_ff, D, NULL, NULL, &mx);
+            if (e == OC_OK) L->ffn_down = exl3_view(mx);
+        }
+    }
+
+    /* Every non-vision tensor must be consumed. */
+    for (size_t i = 0; e == OC_OK && i < ni.n; i++) {
+        if (ni.used[i]) continue;
+        const char *nme = ni.items[i].name;
+        if (!strncmp(nme, "model.vision_tower.", 19) ||
+            !strncmp(nme, "model.vision_adapter.", 21) ||
+            !strncmp(nme, "model.vision_projection.", 24) ||
+            !strncmp(nme, "model.vision_embeddings.", 24)) continue;
+        oc_log(OC_LOG_ERROR, "muse: unconsumed checkpoint tensor %s", nme);
+        e = OC_ERR_MODEL;
+    }
+    free(ni.items);
+    free(ni.used);
+    if (e == OC_OK) {
+        c->rope_norm_pairs = false;   /* NeoX split-half */
+        c->kv_head_dim = c->head_dim;
+    }
+    if (e == OC_OK)
+        oc_log(OC_LOG_INFO, "muse-glimmer native EXL3 loaded: %u layers, ctx %u, vocab %u (lm_head %.0f)",
+               c->n_layer, c->n_ctx, c->vocab_size, (double)m->output.rows);
+    return e;
+}
 /* Wrapper: owns the name index so every body error path releases it. */
 static OcError load_native_qwen4exp(OcLlamaModel *m, OcExl3Overlay *o)
 {
@@ -1247,9 +1440,10 @@ OcError oc_llama_load_exl3_native(const char *directory, OcLlamaModel *out)
     if (e != OC_OK) goto fail;
     OcLlamaConfig *c = &out->cfg;
     const bool q4e = c->is_qwen4exp;
-    if ((out->arch != OC_ARCH_LLAMA && out->arch != OC_ARCH_MISTRAL &&
+    const bool muse = out->arch == OC_ARCH_MUSE_GLIMMER;
+    if ((!muse && out->arch != OC_ARCH_LLAMA && out->arch != OC_ARCH_MISTRAL &&
          out->arch != OC_ARCH_QWEN) ||
-        (!q4e && (c->num_experts || c->uses_mla || c->is_qwen35 || c->is_k2 ||
+        (!q4e && !muse && (c->num_experts || c->uses_mla || c->is_qwen35 || c->is_k2 ||
                   c->nextn_predict_layers))) {
         e = OC_ERR_MODEL; goto fail;
     }
@@ -1261,6 +1455,11 @@ OcError oc_llama_load_exl3_native(const char *directory, OcLlamaModel *out)
     if (e != OC_OK) goto fail;
     if (q4e) {
         e = load_native_qwen4exp(out, o);
+        if (e != OC_OK) goto fail;
+        return OC_OK;
+    }
+    if (muse) {
+        e = load_native_muse(out, o);
         if (e != OC_OK) goto fail;
         return OC_OK;
     }

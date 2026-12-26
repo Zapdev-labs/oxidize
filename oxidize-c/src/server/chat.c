@@ -3,6 +3,7 @@
  *
  * Renders OpenAI-style messages into model-specific prompt strings.
  */
+#define _POSIX_C_SOURCE 200809L
 #include "oxidize/chat.h"
 
 #include "oxidize/tokenizer.h"
@@ -12,27 +13,35 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
-static size_t append_str(char *out, size_t *pos, size_t cap, const char *s)
+/* Append a fixed-length slice. On truncation nothing more is written and the
+ * buffer stays NUL-terminated where it was. */
+static bool append_mem(char *out, size_t *pos, size_t cap, const char *s,
+                       size_t len)
 {
-    size_t len = strlen(s);
-    if (*pos + len + 1 > cap) return 0; /* truncation */
-    memcpy(out + *pos, s, len);
+    if (*pos + len + 1 > cap) return false; /* truncation */
+    if (len > 0) memcpy(out + *pos, s, len);
     *pos += len;
     out[*pos] = '\0';
-    return len;
+    return true;
 }
 
-static size_t append_fmt(char *out, size_t *pos, size_t cap, const char *fmt, ...)
+static bool append_str(char *out, size_t *pos, size_t cap, const char *s)
 {
-    if (*pos + 1 > cap) return 0;
+    return append_mem(out, pos, cap, s, strlen(s));
+}
+
+static bool append_fmt(char *out, size_t *pos, size_t cap, const char *fmt, ...)
+{
+    if (*pos + 1 > cap) return false;
     va_list args;
     va_start(args, fmt);
     int n = vsnprintf(out + *pos, cap - *pos, fmt, args);
     va_end(args);
-    if (n < 0 || (size_t)n >= cap - *pos) return 0;
+    if (n < 0 || (size_t)n >= cap - *pos) return false;
     *pos += (size_t)n;
-    return (size_t)n;
+    return true;
 }
 
 OcChatTemplate oc_chat_detect(const char *arch_str)
@@ -41,6 +50,9 @@ OcChatTemplate oc_chat_detect(const char *arch_str)
     if (strcmp(arch_str, "k2-horizon") == 0 ||
         strcmp(arch_str, "k2_horizon") == 0)
         return OC_CHAT_K2;
+    if (strcmp(arch_str, "muse-glimmer") == 0 ||
+        strcmp(arch_str, "muse_glimmer") == 0)
+        return OC_CHAT_MUSE;
     if (strncmp(arch_str, "gemma", 5) == 0) return OC_CHAT_GEMMA;
     if (strncmp(arch_str, "llama", 5) == 0) {
         return OC_CHAT_LLAMA3;
@@ -67,6 +79,203 @@ static int ascii_istrstr(const char *hay, const char *needle)
     return 0;
 }
 
+/* ─── Muse-Glimmer (Auren) ────────────────────────────────────────────────
+ *
+ * Mirrors /tmp/mg_template.jinja for the text-only subset this interface can
+ * express (no tools, no response_format, no media, default reasoning effort
+ * xhigh). The template renders a BOS first; callers encode with
+ * OC_TOK_ADD_BOS instead, so the rendered prompt is BOS-free.
+ *
+ *   <|start|>system<|message|>{identity}
+ *
+ *   {knowledge cutoff, current date, instructions, reasoning strength,
+ *   valid recipients}<|eot|>
+ *   <|start|>{role}<|message|>{content}<|eot|>          (system/developer/user)
+ *   <|start|>assistant to=user<|message|>{content}<|eot|>   (assistant)
+ *   <|start|>tool<|message|><tool_output name="tool">
+ *   {content}
+ *   </tool_output><|eot|>                              (tool)
+ *   <|start|>assistant                                  (generation prompt)
+ */
+
+static const char MUSE_IDENTITY[] =
+    "You are an open source large language model trained by Meta "
+    "Superintelligence Labs";
+static const char MUSE_CUTOFF[] = "Knowledge cutoff: 2026-02-28.";
+static const char MUSE_REASONING[] = "Reasoning strength: 512.";
+
+enum { MUSE_TURN_OK = 0, MUSE_TURN_SKIP = 1, MUSE_TURN_TRUNC = 2 };
+
+static bool muse_is_instruction_role(const char *role)
+{
+    return role && (strcmp(role, "system") == 0 ||
+                    strcmp(role, "developer") == 0);
+}
+
+/* Append text as the template's esc() (and, for the system instructions,
+ * its reasoning-effort renames) would: "<|" and the media placeholders are
+ * neutralised so caller text cannot tokenize as structure. Runs are copied
+ * whole; only the replaced spans are rewritten. */
+static bool muse_append_text(char *out, size_t *pos, size_t cap,
+                             const char *s, bool rename_reasoning)
+{
+    static const char *const k_from[] = {
+        "Reasoning effort", "Reasoning Effort",
+        "reasoning effort", "REASONING EFFORT",
+    };
+    static const char *const k_to[] = {
+        "Reasoning strength", "Reasoning Strength",
+        "reasoning strength", "REASONING STRENGTH",
+    };
+    size_t start = 0;
+    size_t i = 0;
+    while (s[i]) {
+        size_t skip = 0;
+        const char *repl = NULL;
+        if (s[i] == '<') {
+            if (strncmp(s + i, "<|", 2) == 0) { skip = 2; repl = "< |"; }
+            else if (strncmp(s + i, "<image>", 7) == 0) { skip = 7; repl = "< image>"; }
+            else if (strncmp(s + i, "<video>", 7) == 0) { skip = 7; repl = "< video>"; }
+        }
+        if (repl == NULL && rename_reasoning) {
+            for (size_t k = 0; k < sizeof(k_from) / sizeof(k_from[0]); k++) {
+                size_t len = strlen(k_from[k]);
+                if (strncmp(s + i, k_from[k], len) == 0) {
+                    skip = len;
+                    repl = k_to[k];
+                    break;
+                }
+            }
+        }
+        if (repl == NULL) { i++; continue; }
+        if (!append_mem(out, pos, cap, s + start, i - start)) return false;
+        if (!append_str(out, pos, cap, repl)) return false;
+        i += skip;
+        start = i;
+    }
+    return append_mem(out, pos, cap, s + start, i - start);
+}
+
+/* Local calendar date, as the template's strftime_now('%Y-%m-%d') default. */
+static void muse_current_date(char out[11])
+{
+    out[0] = '\0';
+    time_t now = time(NULL);
+    struct tm tm;
+    if (now == (time_t)-1 || localtime_r(&now, &tm) == NULL) return;
+    if (strftime(out, 11, "%Y-%m-%d", &tm) == 0) out[0] = '\0';
+}
+
+/* One Muse turn. The end token is always <|eot|>: <|eom|> only appears on
+ * tool-call turns, which the role/content interface cannot express. */
+static int muse_append_turn(char *out, size_t *pos, size_t cap,
+                            const char *role, const char *content)
+{
+    if (muse_is_instruction_role(role) || strcmp(role, "user") == 0) {
+        if (!append_fmt(out, pos, cap, "<|start|>%s<|message|>", role))
+            return MUSE_TURN_TRUNC;
+        if (!muse_append_text(out, pos, cap, content, false))
+            return MUSE_TURN_TRUNC;
+        if (!append_str(out, pos, cap, "<|eot|>")) return MUSE_TURN_TRUNC;
+        return MUSE_TURN_OK;
+    }
+    if (strcmp(role, "assistant") == 0) {
+        /* No reasoning_content/tool_calls in this interface: the answer is
+         * a final turn addressed to the user. */
+        if (!append_str(out, pos, cap,
+                        "<|start|>assistant to=user<|message|>") ||
+            !muse_append_text(out, pos, cap, content, false) ||
+            !append_str(out, pos, cap, "<|eot|>"))
+            return MUSE_TURN_TRUNC;
+        return MUSE_TURN_OK;
+    }
+    if (strcmp(role, "tool") == 0) {
+        /* The interface carries no tool name, so the output is tagged
+         * generically rather than dropped. */
+        if (!append_str(out, pos, cap,
+                        "<|start|>tool<|message|>"
+                        "<tool_output name=\"tool\">\n") ||
+            !muse_append_text(out, pos, cap, content, false) ||
+            !append_str(out, pos, cap, "\n</tool_output><|eot|>"))
+            return MUSE_TURN_TRUNC;
+        return MUSE_TURN_OK;
+    }
+    return MUSE_TURN_SKIP; /* dropped, as by the Jinja template */
+}
+
+static bool muse_append_preamble(char *out, size_t *pos, size_t cap,
+                                 const char *instructions)
+{
+    if (!append_str(out, pos, cap, "<|start|>system<|message|>") ||
+        !append_str(out, pos, cap, MUSE_IDENTITY) ||
+        !append_str(out, pos, cap, "\n\n") ||
+        !append_str(out, pos, cap, MUSE_CUTOFF))
+        return false;
+
+    char date[11];
+    muse_current_date(date);
+    if (date[0] != '\0' &&
+        (!append_str(out, pos, cap, "\n\nCurrent date: ") ||
+         !append_str(out, pos, cap, date)))
+        return false;
+    if (date[0] != '\0' && !append_str(out, pos, cap, ".")) return false;
+
+    bool has_reasoning = false;
+    if (instructions && instructions[0] != '\0') {
+        if (!append_str(out, pos, cap, "\n\n")) return false;
+        size_t instr_start = *pos;
+        if (!muse_append_text(out, pos, cap, instructions, true)) return false;
+        /* The template tests the renamed instructions for an explicit
+         * "reasoning strength:" and only adds the default when absent. */
+        has_reasoning = ascii_istrstr(out + instr_start, "reasoning strength:");
+    }
+    if (!has_reasoning &&
+        (!append_str(out, pos, cap, "\n\n") ||
+         !append_str(out, pos, cap, MUSE_REASONING)))
+        return false;
+
+    if (!append_str(out, pos, cap,
+                    "\n\nUse the appropriate recipient for each message:\n\n"
+                    "- \"self\": private reasoning and tool planning.\n"
+                    "- \"commentary\": user-visible intermediate updates while "
+                    "the assistant will continue working, including messages "
+                    "sent to the user before or between tool calls.\n"
+                    "- \"user\": messages that end the assistant turn, such as "
+                    "a completed response or clarification question that waits "
+                    "for the user's reply; do not use for pre-tool updates or "
+                    "partial responses.\n"
+                    "\n# Valid recipients: \"self\", \"commentary\", \"user\".") ||
+        !append_str(out, pos, cap, "<|eot|>"))
+        return false;
+    return true;
+}
+
+static size_t muse_render_messages(const char * const *roles,
+                                   const char * const *contents,
+                                   size_t n_msgs, char *out, size_t out_cap)
+{
+    size_t pos = 0;
+    size_t first = 0;
+    const char *instructions = NULL;
+    /* A leading system/developer message is the preamble's instructions,
+     * not a turn (later ones render normally). */
+    if (n_msgs > 0 && roles[0] != NULL && contents[0] != NULL &&
+        muse_is_instruction_role(roles[0])) {
+        instructions = contents[0];
+        first = 1;
+    }
+    if (!muse_append_preamble(out, &pos, out_cap, instructions)) return 0;
+    for (size_t i = first; i < n_msgs; i++) {
+        if (roles[i] == NULL || contents[i] == NULL) return 0;
+        int st = muse_append_turn(out, &pos, out_cap, roles[i], contents[i]);
+        if (st == MUSE_TURN_TRUNC) return 0;
+    }
+    /* Generation prompt: opens the assistant turn, recipient included by
+     * the model's first generated tokens. */
+    if (!append_str(out, &pos, out_cap, "<|start|>assistant")) return 0;
+    return pos;
+}
+
 OcChatTemplate oc_chat_detect_named(const char *arch_str, const char *name)
 {
     return oc_chat_detect_full(arch_str, name, NULL);
@@ -76,6 +285,12 @@ OcChatTemplate oc_chat_detect_full(const char *arch_str, const char *name,
                                     const char *chat_template)
 {
     if (chat_template && *chat_template) {
+        /* Muse's template is identified by its own markers before any
+         * other format's (it mentions none of them, but the check is
+         * cheap and keeps detection order-independent). */
+        if (strstr(chat_template, "<|start|>") != NULL &&
+            strstr(chat_template, "<|message|>") != NULL)
+            return OC_CHAT_MUSE;
         const int k2 = strstr(chat_template, "<|ifm|im_start|>") != NULL;
         const int llama2 = strstr(chat_template, "[INST]") != NULL;
         const int llama3 = strstr(chat_template, "<|start_header_id|>") != NULL;
@@ -168,6 +383,18 @@ size_t oc_chat_render_message(OcChatTemplate template,
         break;
     }
 
+    case OC_CHAT_MUSE: {
+        /* One turn only: the system preamble (identity, date, reasoning
+         * strength, valid recipients) and the generation prompt depend on
+         * the whole conversation, so oc_chat_render_messages owns them.
+         * The server renders message by message and appends the prompt
+         * itself; the CLI renders the array. */
+        int st = muse_append_turn(out, &pos, out_cap, role, content);
+        if (st == MUSE_TURN_SKIP) return OC_CHAT_RENDER_SKIP;
+        if (st == MUSE_TURN_TRUNC) ok = false;
+        break;
+    }
+
     case OC_CHAT_PLAIN:
         ok = append_str(out, &pos, out_cap, content) != 0 || content[0] == '\0';
         if (ok) ok = append_str(out, &pos, out_cap, "\n") != 0;
@@ -187,8 +414,16 @@ size_t oc_chat_render_messages(OcChatTemplate template,
                                size_t n_msgs,
                                char *out, size_t out_cap)
 {
-    size_t total = 0;
+    if (!out || out_cap == 0) return 0;
     out[0] = '\0';
+    if (n_msgs > 0 && (!roles || !contents)) return 0;
+    /* Muse needs the whole conversation: the system preamble is derived
+     * from it (instructions, dropped roles) and the generation prompt
+     * follows the last turn. */
+    if (template == OC_CHAT_MUSE)
+        return muse_render_messages(roles, contents, n_msgs, out, out_cap);
+
+    size_t total = 0;
 
     for (size_t i = 0; i < n_msgs; i++) {
         char msg[8192];
@@ -200,6 +435,17 @@ size_t oc_chat_render_messages(OcChatTemplate template,
         if (total + n + 1 > out_cap) return 0;
         memcpy(out + total, msg, n);
         total += n;
+        out[total] = '\0';
+    }
+
+    /* Muse's generation prompt opens the assistant turn; the per-message
+     * form cannot add it because it is a property of the conversation
+     * end, not of the last message. */
+    if (template == OC_CHAT_MUSE && n_msgs > 0) {
+        static const char gen[] = "<|start|>assistant";
+        if (total + sizeof(gen) > out_cap) return 0;
+        memcpy(out + total, gen, sizeof(gen) - 1);
+        total += sizeof(gen) - 1;
         out[total] = '\0';
     }
 

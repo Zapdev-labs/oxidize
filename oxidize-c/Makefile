@@ -28,6 +28,7 @@ DEPFLAGS := -MMD -MP
 LIB_SRCS := $(wildcard src/core/*.c src/util/*.c src/format/*.c src/model/*.c \
                        src/compute/*.c src/autotune/*.c src/server/*.c \
                        src/paged/*.c src/backends/cuda_stub.c \
+                       src/backends/cuda_muse_stub.c \
                        src/backends/vk.c \
                        src/backends/gpu_dispatch.c \
                        src/backends/backend.c \
@@ -275,7 +276,7 @@ avx512: CFLAGS += -DOC_AVX512 -mavx512f -mavx512bw -mavx512dq -mavx512vl -mavx51
 avx512: clean oxidize-c
 
 # CUDA build (for Modal L40S). NVCC compiles .cu files; cuda_stub.c excluded.
-CUDA_LIB_SRCS := $(filter-out src/backends/cuda_stub.c,$(LIB_SRCS))
+CUDA_LIB_SRCS := $(filter-out src/backends/cuda_stub.c src/backends/cuda_muse_stub.c,$(LIB_SRCS))
 CUDA_LIB_OBJS := $(CUDA_LIB_SRCS:.c=.o) $(ASM_OBJS)
 # bench_mma.cu is a standalone tool with its own main() — built ad hoc, not
 # linked into oxidize-c.
@@ -318,6 +319,17 @@ cuda: NVCC_FLAGS := -O2 -Iinclude -DOC_CUDA $(NVCC_GENCODE) \
 cuda: LDFLAGS := -lm -lpthread -L$(CUDA_HOME)/lib64 -lcudart -lstdc++ -no-pie
 cuda: $(CUDA_LIB_OBJS) $(CUDA_OBJS) $(BIN_OBJS)
 	gcc $(CPPFLAGS) $(CFLAGS) -no-pie -o oxidize-c $(CUDA_LIB_OBJS) $(CUDA_OBJS) $(BIN_OBJS) $(LDFLAGS)
+
+.PHONY: cuda-test-muse
+cuda-test-muse: cuda
+	@set -e; tmp=$$(mktemp -d); trap 'rm -rf "$$tmp"' EXIT; \
+	nvcc -O2 $(CPPFLAGS) -DOC_CUDA $(NVCC_GENCODE) -c tests/manual_muse_cuda.cu -o "$$tmp/test.o"; \
+	gcc -no-pie -o "$$tmp/check" "$$tmp/test.o" $(CUDA_LIB_OBJS) $(CUDA_OBJS) \
+	    -lm -lpthread -L$(CUDA_HOME)/lib64 -lcudart -lstdc++; \
+	"$$tmp/check"
+
+src/backends/cuda_exl3.cuo src/backends/cuda_muse.cuo: src/backends/muse_mma.cuh
+src/backends/cuda_muse.cuo: src/backends/muse_attention.cuh
 
 %.cuo: %.cu
 	nvcc $(NVCC_FLAGS) -c -o $@ $<

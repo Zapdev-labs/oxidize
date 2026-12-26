@@ -21,8 +21,10 @@
 #include "oxidize/autotune.h"
 #include "oxidize/parallel.h"
 #include "oxidize/version.h"
+#include "oxidize/chat.h"
 #include "oxidize/cli_commands.h"
 #include "oxidize/cuda.h"
+#include "oxidize/cuda_muse.h"
 #include "oxidize/dspark.h"
 #include "oxidize/error.h"
 #include "oxidize/expert_stream.h"
@@ -66,6 +68,63 @@ static void cap_model_ctx(OcLlamaModel *model, uint32_t requested)
            model->cfg.n_ctx, want,
            requested > 0 ? "" : " (default; --ctx N to change)");
     model->cfg.n_ctx = want;
+}
+
+/* The Muse CUDA engine owns its own KV storage sized from --ctx, so it must
+ * not inherit the CPU-oriented default cap: a native Muse checkpoint with no
+ * --ctx keeps the model's advertised length (up to 1M). */
+static uint32_t muse_ctx(const OcCliArgs *args, const OcLlamaModel *model)
+{
+    uint32_t want = args->n_ctx > 0 ? args->n_ctx : model->cfg.n_ctx;
+    if (want == 0) want = OC_CLI_DEFAULT_MAX_CTX;
+    if (model->cfg.n_ctx > 0 && want > model->cfg.n_ctx) want = model->cfg.n_ctx;
+    return want;
+}
+
+/* True when this invocation must run on the dedicated Muse CUDA engine:
+ * a native EXL3 Muse Glimmer checkpoint with --backend cuda. Anything else
+ * keeps its existing path. */
+static bool muse_cuda_path(const char *model_path, const char *backend,
+                           const OcLlamaModel *model)
+{
+    return backend && strcmp(backend, "cuda") == 0 &&
+           oc_cli_native_model_path(model_path) &&
+           model->arch == OC_ARCH_MUSE_GLIMMER;
+}
+
+/* Prompt special-token policy for generation: Muse checkpoints set
+ * tokenizer.ggml.add_bos_token (their HF post-processor inserts
+ * <|begin_of_text|>), so honor it; otherwise keep the historical default. */
+static OcSpecialTokenPolicy prompt_policy(const OcTokenizer *tok)
+{
+    if (tok->has_add_bos_token && tok->add_bos_token) return OC_TOK_ADD_BOS;
+    if (oc_tokenizer_add_bos_default(tok)) return OC_TOK_ADD_BOS;
+    return OC_TOK_DEFAULT;
+}
+
+/* Render one user turn for --chat. Muse uses OC_CHAT_MUSE, every other
+ * architecture keeps the GGUF-detected template. */
+static OcError render_chat_prompt(const OcLlamaModel *model,
+                                  const char *prompt, char **out)
+{
+    *out = NULL;
+    OcChatMessage msg = { "user", prompt };
+    if (model->arch == OC_ARCH_MUSE_GLIMMER) {
+        const char *roles[] = { msg.role };
+        const char *contents[] = { msg.content };
+        /* The preamble is fixed text and the turn is the prompt plus
+         * delimiters, so the prompt length bounds the render. */
+        const size_t cap = strlen(prompt) + 4096;
+        char *buf = malloc(cap);
+        if (!buf) return OC_ERR_OOM;
+        size_t n = oc_chat_render_messages(OC_CHAT_MUSE, roles, contents, 1,
+                                           buf, cap);
+        if (n == 0) { free(buf); return OC_ERR_INVALID_ARG; }
+        *out = buf;
+        return OC_OK;
+    }
+    return oc_tokenizer_apply_chat_template(
+        &msg, 1, oc_tokenizer_detect_template(&model->gguf.unified), true, out);
 }
 
 /* Size and start the compute pool. Called once, early, so that every mode —
@@ -137,31 +196,34 @@ static void print_help(void)
 "  --top-k K              Top-K sampling (default 40, 0 = disabled)\n"
 "  --top-p P              Top-P / nucleus (default 0.95)\n"
 "  --repeat-penalty P     Repeat penalty (default 1.1; --mtp forces 1)\n"
-"  --seed N               RNG seed (0 = deterministic default)\n"
-"  --spec-type TYPE       none | mtp | dspark (default: dspark if GGUF has MTP)\n"
-"  --draft-tokens N       MTP/DSpark draft block size (default 4; K2 MTP 1)\n"
-"  --mtp                  K2-Horizon: MTP speculative decoding (greedy, opt-in;\n"
-"                         forces --repeat-penalty 1, needs --temperature 0)\n"
-"  --mtp-model PATH       K2-Horizon: load an mtp-*.gguf nextn head sidecar\n"
-"  --backend cpu|cuda     Compute backend (default cpu)\n"
-"  --cuda-selftest        Run CUDA kernel self-test (no GGUF) and exit\n"
-"  --stream-experts       SSD expert offload (no whole-file readahead/mlock)\n"
-"  --gpu                  Offload to the GPU where the architecture supports it\n"
-"                         (qwen4exp: output head on Vulkan)\n"
-"  --expert-cache-mb N    Expert working set budget; 0/unset = let the kernel\n"
-"                         page cache manage eviction (recommended)\n"
-"  --prerouter PATH       Edge0 prerouter.safetensors (prediction is routing)\n"
-"  --prerouter-prefetch   Load prerouter heads but keep native router\n"
-"  --lora PATH            Edge0 Recover-LoRA safetensors (unmerged, scale α/r=2)\n"
-"  --experts-per-tok K    Override MoE top-k (Edge0 adapters were trained at 4)\n"
-"  --chat                 Wrap the prompt as a user turn (GGUF chat template)\n"
-"  -v, --verbose          Verbose logging\n"
-"  -h, --help             Show this help\n"
-"  --version              Print version and exit\n",
+"  --seed S               Sampling seed (default 0)\n"
+"  --draft-model PATH     Draft/DFlash2 checkpoint for speculative decoding\n"
+"  --draft-tokens K       Draft tokens per step (MTP/dspark block size)\n"
+"  --spec-type T          none | mtp | dspark (default: auto)\n"
+"  --mtp-model PATH       K2 nextn MTP sidecar GGUF\n"
+"  --mtp                  Enable K2 MTP speculative decoding\n"
+"  --chat                 Wrap --prompt as one user turn (chat template)\n"
+"  --backend B            cpu | cuda (native Muse EXL3 on CUDA: --backend cuda)\n"
+"  --gpu                  Offload the qwen4exp output head to Vulkan\n"
+"  --stream-experts       Stream MoE experts from disk\n"
+"  --expert-cache-mb N    Expert cache budget (0 = kernel-managed)\n"
+"  --prerouter PATH       Prerouter weights\n"
+"  --prerouter-prefetch   Prefetch prerouter weights\n"
+"  --lora PATH            LoRA adapter\n"
+"  --experts-per-tok N    Override experts per token\n"
+"  --bench                Benchmark mode\n"
+"  --bench-iters N        Benchmark iterations (default 3)\n"
+"  --perplexity, --ppl    Perplexity mode\n"
+"  --inspect              Print model metadata and exit\n"
+"  --cuda-selftest        Run the CUDA self-test and exit\n"
+"  --quantize PATH        Quantize the given GGUF\n"
+"  --output PATH          Quantized output path\n"
+"  --quant-type TYPE      Target quant type (default Q4_K_M)\n"
+"  --verbose, -v          Debug logging\n"
+"  --version              Print version and exit\n"
+"  --help, -h             This help\n",
     OC_CLI_VERSION);
 }
-
-/* ─── Generation ──────────────────────────────────────────────────────── */
 
 static uint32_t clamp_experts_per_tok(const OcLlamaModel *model, uint32_t k)
 {
@@ -170,29 +232,70 @@ static uint32_t clamp_experts_per_tok(const OcLlamaModel *model, uint32_t k)
     return k > max ? max : k;
 }
 
+/* ─── Muse Glimmer CUDA engine ─────────────────────────────────────────── */
+
+static bool muse_stdout_cb(const char *text, void *user)
+{
+    (void)user;
+    fputs(text, stdout);
+    fflush(stdout);
+    return true;
+}
+
+/* Run the Muse engine once for a CLI invocation, then release it. */
+static OcError muse_cli_run(const OcCliArgs *args, const OcLlamaModel *model,
+                            const OcTokenizer *tok, const char *prompt)
+{
+    OcMuseGpuOptions mo;
+    memset(&mo, 0, sizeof(mo));
+    mo.n_ctx = muse_ctx(args, model);
+    mo.draft_dir = args->draft_model;
+    mo.draft_block = args->draft_tokens;
+    mo.log = args->verbose ? 1 : 0;
+    OcMuseGpu *muse = NULL;
+    OcError e = oc_muse_gpu_init(&muse, model, &mo);
+    if (e != OC_OK) {
+        fprintf(stderr, "error: muse CUDA engine init failed (%s)\n",
+                oc_error_msg(e));
+        return e;
+    }
+    oc_log(OC_LOG_INFO, "muse: ctx %u%s%s", mo.n_ctx,
+           args->draft_model ? ", draft " : "",
+           args->draft_model ? args->draft_model : "");
+    uint32_t *ids = NULL;
+    size_t n_ids = 0, generated = 0;
+    e = oc_tokenizer_encode(tok, prompt, prompt_policy(tok), &ids, &n_ids);
+    if (e == OC_OK)
+        e = oc_muse_generate_answer(muse, tok, prompt, ids, n_ids,
+                                    (size_t)args->n_predict, &generated, muse_stdout_cb, NULL);
+    free(ids);
+    if (e == OC_OK) fputs("\n", stdout);
+    else fprintf(stderr, "error: muse generation failed (%s)\n", oc_error_msg(e));
+    oc_muse_gpu_free(muse);
+    return e;
+}
+
+/* ─── generation ───────────────────────────────────────────────────────── */
+
 static OcError run_generation(const OcCliArgs *args)
 {
-    if (args->model_path == NULL) {
-        fprintf(stderr, "error: --model is required for generation\n");
-        fprintf(stderr, "  (run `oxidize-c --help` for usage)\n");
-        return OC_ERR_INVALID_ARG;
-    }
-    const char *prompt = args->prompt;
     char *file_prompt = NULL;
+    const char *prompt = args->prompt;
     if (prompt == NULL && args->prompt_file != NULL) {
-        FILE *f = fopen(args->prompt_file, "rb");
-        if (f == NULL) {
-            fprintf(stderr, "error: cannot open prompt-file: %s\n", args->prompt_file);
-            return OC_ERR_IO;
+        FILE *pf = fopen(args->prompt_file, "rb");
+        if (pf == NULL) {
+            fprintf(stderr, "error: cannot open prompt file %s\n", args->prompt_file);
+            return OC_ERR_INVALID_ARG;
         }
-        if (fseek(f, 0, SEEK_END) != 0) { fclose(f); return OC_ERR_IO; }
-        long sz = ftell(f);
-        if (sz < 0 || fseek(f, 0, SEEK_SET) != 0) { fclose(f); return OC_ERR_IO; }
-        file_prompt = malloc((size_t)sz + 1);
-        if (file_prompt == NULL) { fclose(f); return OC_ERR_OOM; }
-        size_t rd = fread(file_prompt, 1, (size_t)sz, f);
-        file_prompt[rd] = '\0';
-        fclose(f);
+        fseek(pf, 0, SEEK_END);
+        long size = ftell(pf);
+        fseek(pf, 0, SEEK_SET);
+        if (size < 0) { fclose(pf); return OC_ERR_INVALID_ARG; }
+        file_prompt = malloc((size_t)size + 1);
+        if (!file_prompt) { fclose(pf); return OC_ERR_OOM; }
+        size_t got = fread(file_prompt, 1, (size_t)size, pf);
+        fclose(pf);
+        file_prompt[got] = '\0';
         prompt = file_prompt;
     }
     if (prompt == NULL) prompt = "";
@@ -235,15 +338,8 @@ static OcError run_generation(const OcCliArgs *args)
      * advertised value. Defaulting to the model's own number means an 8B
      * Llama-3.1 tries to allocate 34 GB of KV cache before emitting a token,
      * which is the difference between "slow" and "unusable". */
-    {
-        uint32_t want = args->n_ctx > 0 ? args->n_ctx : OC_CLI_DEFAULT_MAX_CTX;
-        if (want < model.cfg.n_ctx) {
-            oc_log(OC_LOG_INFO, "ctx: capping context %u -> %u%s",
-                   model.cfg.n_ctx, want,
-                   args->n_ctx > 0 ? "" : " (default; --ctx N to change)");
-            model.cfg.n_ctx = want;
-        }
-    }
+    const bool muse_cuda = muse_cuda_path(args->model_path, args->backend, &model);
+    if (!muse_cuda) cap_model_ctx(&model, args->n_ctx);
     if (args->experts_per_tok > 0 && model.cfg.num_experts > 0) {
         uint32_t k = clamp_experts_per_tok(&model, args->experts_per_tok);
         oc_log(OC_LOG_INFO, "moe: experts-per-tok %u -> %u",
@@ -278,7 +374,7 @@ static OcError run_generation(const OcCliArgs *args)
     }
     OcCudaContext cuda_ctx;
     memset(&cuda_ctx, 0, sizeof(cuda_ctx));
-    if (use_cuda) {
+    if (use_cuda && !muse_cuda) {
         if (!oc_cuda_available()) {
             fprintf(stderr, "error: CUDA not available (compiled without OC_CUDA or no GPU)\n");
             oc_llama_free(&model);
@@ -352,6 +448,25 @@ static OcError run_generation(const OcCliArgs *args)
         return e;
     }
 
+    char *chat_prompt = NULL;
+    if (args->chat) {
+        e = render_chat_prompt(&model, prompt, &chat_prompt);
+        if (e == OC_OK) prompt = chat_prompt;
+    }
+
+    /* Native EXL3 Muse Glimmer on CUDA: the dedicated GPU engine owns
+     * prefill and decode (DFlash2 speculation when --draft-model is set).
+     * oc_cuda_init refuses EXL3 overlays, so this is a separate path, never
+     * a fallback to the CPU session. */
+    if (muse_cuda) {
+        e = muse_cli_run(args, &model, &tok, prompt);
+        free(chat_prompt);
+        oc_tokenizer_free(&tok);
+        oc_llama_free(&model);
+        free(file_prompt);
+        return e;
+    }
+
     OcLlamaSession sess;
     OcKvCacheType kv = oc_llama_select_kv_type(model.cfg.n_ctx, args->kv_type);
     if (!oc_cli_kv_compress_enabled(args->kv_compress) &&
@@ -361,6 +476,7 @@ static OcError run_generation(const OcCliArgs *args)
     e = oc_llama_session_init_with_compress(&model, &sess, kv, args->kv_compress);
     if (e != OC_OK) {
         fprintf(stderr, "error: session init failed (%s)\n", oc_error_msg(e));
+        free(chat_prompt);
         oc_tokenizer_free(&tok);
         oc_llama_free(&model);
         free(file_prompt);
@@ -411,6 +527,7 @@ static OcError run_generation(const OcCliArgs *args)
             fprintf(stderr, "error: prerouter load failed (%s)\n",
                     oc_error_msg(e));
             oc_llama_session_free(&sess);
+            free(chat_prompt);
             oc_tokenizer_free(&tok);
             oc_llama_free(&model);
             free(file_prompt);
@@ -420,8 +537,10 @@ static OcError run_generation(const OcCliArgs *args)
     if (args->lora_path) {
         e = oc_llama_session_load_lora(&sess, args->lora_path);
         if (e != OC_OK) {
-            fprintf(stderr, "error: lora load failed (%s)\n", oc_error_msg(e));
+            fprintf(stderr, "error: lora load failed (%s)\n",
+                    oc_error_msg(e));
             oc_llama_session_free(&sess);
+            free(chat_prompt);
             oc_tokenizer_free(&tok);
             oc_llama_free(&model);
             free(file_prompt);
@@ -432,16 +551,7 @@ static OcError run_generation(const OcCliArgs *args)
     /* Encode prompt. */
     uint32_t *ids = NULL;
     size_t n_ids = 0;
-    OcSpecialTokenPolicy policy = tok.has_add_bos_token && tok.add_bos_token
-        ? OC_TOK_ADD_BOS : OC_TOK_DEFAULT;
-    char *chat_prompt = NULL;
-    if (args->chat) {
-        OcChatMessage msg = { "user", prompt };
-        e = oc_tokenizer_apply_chat_template(
-            &msg, 1, oc_tokenizer_detect_template(&model.gguf.unified), true,
-            &chat_prompt);
-        if (e == OC_OK) prompt = chat_prompt;
-    }
+    OcSpecialTokenPolicy policy = prompt_policy(&tok);
     if (e == OC_OK) e = oc_tokenizer_encode(&tok, prompt, policy, &ids, &n_ids);
     free(chat_prompt);
     if (e != OC_OK || n_ids == 0) {
@@ -831,11 +941,17 @@ int main(int argc, char **argv)
             oc_cli_native_model_path(ctx.model_path) ? ctx.model_path : NULL;
         /* dflash2 takes a SafeTensors dir or file as --model; the EXL3
          * native-path check does not apply to it. An explicit --exl3
-         * still goes through the gate so it is rejected, not ignored. */
+         * still goes through the gate so it is rejected, not ignored.
+         * The native Muse CUDA engine is likewise exempt, but only for
+         * prompt: the serve subcommands have no Muse wiring. */
+        const bool muse_cuda_command = !ctx.exl3_path &&
+            oc_cli_native_model_path(ctx.model_path) &&
+            ctx.backend && strcmp(ctx.backend, "cuda") == 0;
         if (!((ctx.command == OC_CLI_CMD_DFLASH2 ||
                ctx.command == OC_CLI_CMD_EAGLE4 ||
                ctx.command == OC_CLI_CMD_EAGLE4_TRAIN ||
                ctx.command == OC_CLI_CMD_EAGLE4_EXPORT) && !ctx.exl3_path) &&
+            !(muse_cuda_command && exl3_command) &&
             oc_cli_exl3_reject(exl3_source, ctx.backend,
                 !exl3_command || ctx.stream_experts || ctx.mtp || ctx.mtp_model,
                 ctx.model_path != NULL)) return 1;
@@ -904,7 +1020,14 @@ int main(int argc, char **argv)
      * opt into an unsupported EXL3 mode. */
     const bool spec_active = args.spec_type &&
         strcmp(args.spec_type, "none") != 0;
-    if (oc_cli_exl3_reject(exl3_source, args.backend,
+    /* The native EXL3 Muse Glimmer CUDA engine supports server, draft
+     * speculation and GPU execution, so the CPU-only EXL3 restrictions do
+     * not apply to it. Other architectures still go through the gate. */
+    const bool native_muse_cuda = !args.exl3_path &&
+        oc_cli_native_model_path(args.model_path) &&
+        args.backend && strcmp(args.backend, "cuda") == 0;
+    if (!native_muse_cuda &&
+        oc_cli_exl3_reject(exl3_source, args.backend,
             args.serve_api || args.stream_experts || args.mtp || args.mtp_model ||
             args.draft_model || spec_active || args.quantize_input ||
             args.inspect || args.cuda_selftest || args.print_plan,
@@ -959,11 +1082,33 @@ int main(int argc, char **argv)
             OcTokenizer *tok = calloc(1, sizeof(OcTokenizer));
             if (model && tok &&
                 oc_llama_load(args.model_path, model) == OC_OK &&
-                (cap_model_ctx(model, args.n_ctx), true) &&
                 oc_tokenizer_load_from_gguf(&model->gguf.unified, tok) == OC_OK) {
                 st.model = model;
                 st.tokenizer = tok;
                 st.model_loaded = true;
+                /* Native EXL3 Muse Glimmer on CUDA runs on the dedicated GPU
+                 * engine; everything else keeps the CPU OpenAI sessions. */
+                if (muse_cuda_path(args.model_path, args.backend, model)) {
+                    OcMuseGpuOptions mo;
+                    memset(&mo, 0, sizeof(mo));
+                    mo.n_ctx = muse_ctx(&args, model);
+                    mo.draft_dir = args.draft_model;
+                    mo.draft_block = args.draft_tokens;
+                    mo.log = args.verbose ? 1 : 0;
+                    OcError me = oc_muse_gpu_init(&st.muse, model, &mo);
+                    if (me != OC_OK) {
+                        fprintf(stderr,
+                                "error: muse CUDA engine init failed (%s)\n",
+                                oc_error_msg(me));
+                        oc_tokenizer_free(tok);
+                        oc_llama_free(model);
+                        free(tok);
+                        free(model);
+                        return 1;
+                    }
+                } else {
+                    cap_model_ctx(model, args.n_ctx);
+                }
                 /* Derive a model id from the filename. */
                 const char *slash = strrchr(args.model_path, '/');
                 st.model_id = strdup(slash ? slash + 1 : args.model_path);
@@ -1027,6 +1172,14 @@ int main(int argc, char **argv)
         if (me != OC_OK) {
             fprintf(stderr, "error: middleware init failed (%s)\n",
                     oc_error_msg(me));
+            if (st.model_loaded) {
+                if (st.muse) oc_muse_gpu_free(st.muse);
+                free(st.model_id);
+                oc_tokenizer_free(st.tokenizer);
+                oc_llama_free(st.model);
+                free(st.tokenizer);
+                free(st.model);
+            }
             return 1;
         }
         st.mw = &mw;
@@ -1039,7 +1192,23 @@ int main(int argc, char **argv)
         if (e != OC_OK) {
             fprintf(stderr, "error: server start failed (%s)\n", oc_error_msg(e));
             oc_middleware_free(&mw);
+            if (st.model_loaded) {
+                if (st.muse) oc_muse_gpu_free(st.muse);
+                free(st.model_id);
+                oc_tokenizer_free(st.tokenizer);
+                oc_llama_free(st.model);
+                free(st.tokenizer);
+                free(st.model);
+            }
             return 1;
+        }
+        char muse_line[256];
+        muse_line[0] = '\0';
+        if (st.muse != NULL) {
+            snprintf(muse_line, sizeof(muse_line),
+                     "  engine: Muse CUDA (native EXL3%s), ctx %u\n",
+                     args.draft_model ? " + DFlash2 draft" : "",
+                     muse_ctx(&args, st.model));
         }
         printf("oxidize-c server listening on http://%s:%u\n"
                "  GET  /healthz  /livez  /readyz\n"
@@ -1049,8 +1218,9 @@ int main(int argc, char **argv)
                "  POST /v1/chat/completions\n"
                "  POST /v1/embeddings\n"
                "  POST /v1/responses\n"
-               "%s%s"
+               "%s%s%s"
                "(Ctrl+C to stop)\n", args.host, srv.port,
+               muse_line,
                args.api_key ? "  auth: enabled (Bearer token required)\n" : "",
                args.rate_limit_rpm > 0 ? "  rate limit: enabled (per-IP)\n" : "");
         fflush(stdout);
@@ -1058,6 +1228,7 @@ int main(int argc, char **argv)
         oc_middleware_free(&mw);
         /* Cleanup (only reached after stop). */
         if (st.model_loaded) {
+            if (st.muse) oc_muse_gpu_free(st.muse);
             free(st.model_id);
             oc_tokenizer_free(st.tokenizer);
             oc_llama_free(st.model);

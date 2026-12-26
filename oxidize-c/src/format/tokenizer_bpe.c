@@ -1626,15 +1626,27 @@ void oc_bpe_fill_special_tokens(const OcBpeTokenizer *bpe, OcTokenizer *out)
     out->has_cls = bpe->has_cls;             out->cls_id = bpe->cls_id;
     out->has_mask = bpe->has_mask;           out->mask_id = bpe->mask_id;
 
-    /* Extra end-of-generation tokens for K2 only. `<|ifm|im_end|>` closes
-     * every K2 turn; `<|eot_id|>` is on llama.cpp's EOG list for this vocab.
-     * Other BPE models can contain the same spellings and must not stop. */
-    static const char *const k_eog_names[] = { "<|ifm|im_end|>", "<|eot_id|>" };
+    /* Extra end-of-generation tokens. `<|ifm|im_end|>` closes every K2
+     * turn; `<|eot_id|>` is on llama.cpp's EOG list for this vocab.
+     * Muse Glimmer (o200k-style BPE) ends an assistant turn with
+     * `<|eot|>`; `<|eom|>` only ends one message inside a turn (reasoning,
+     * commentary, a tool call), so stopping on it would truncate the
+     * answer, and generation_config.json lists just `<|eot|>` and
+     * `<|end_of_text|>` as EOS. Other BPE models can contain the same
+     * spellings and must not stop. */
+    static const char *const k2_eog_names[] = { "<|ifm|im_end|>", "<|eot_id|>" };
+    static const char *const muse_eog_names[] = { "<|eot|>" };
+    const char *const *names = bpe->pretok == OC_PRETOK_K2_HORIZON
+        ? k2_eog_names : muse_eog_names;
+    const size_t n_names = bpe->pretok == OC_PRETOK_K2_HORIZON
+        ? sizeof(k2_eog_names) / sizeof(k2_eog_names[0])
+        : sizeof(muse_eog_names) / sizeof(muse_eog_names[0]);
     out->n_eog = 0;
-    if (bpe->pretok == OC_PRETOK_K2_HORIZON) {
-        for (size_t i = 0; i < sizeof(k_eog_names) / sizeof(k_eog_names[0]); ++i) {
+    if (bpe->pretok == OC_PRETOK_K2_HORIZON ||
+        bpe->pretok == OC_PRETOK_O200K) {
+        for (size_t i = 0; i < n_names; ++i) {
             uint32_t id;
-            if (oc_bpe_token_to_id(bpe, k_eog_names[i], &id)
+            if (oc_bpe_token_to_id(bpe, names[i], &id)
                 && !(out->has_eos && out->eos_id == id)
                 && out->n_eog < OC_TOK_MAX_EOG) {
                 out->eog_ids[out->n_eog++] = id;
