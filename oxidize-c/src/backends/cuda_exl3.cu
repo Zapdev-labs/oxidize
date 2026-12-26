@@ -23,7 +23,7 @@ __device__ __forceinline__ unsigned mul1_pair(unsigned a, unsigned b)
 {
     unsigned x = __dp4a(a * 0x83dcd12du, 0x01010101u, 0x6400u);
     unsigned y = __dp4a(b * 0x83dcd12du, 0x01010101u, 0x6400u);
-    __half2_raw h = __hfma2(muse_mma::unpack(x | (y << 16)),
+    __half2_raw h = __hfma2(muse_mma::unpack(__byte_perm(x, y, 0x5410)),
                             muse_mma::unpack(0x1eee1eeeu),
                             muse_mma::unpack(0xc931c931u));
     return (unsigned)h.x | ((unsigned)h.y << 16);
@@ -47,7 +47,7 @@ struct Trellis {
             unsigned i1 = __funnelshift_l(b, a, 8) & 65535u;
             unsigned i2 = __funnelshift_l(b, a, 12) & 65535u;
             return make_uint4(mul1_pair(i0, i1),
-                              mul1_pair((b >> 12) & 65535u, (b >> 8) & 65535u),
+                              mul1_pair((b >> 12) & 65535u, __byte_perm(b, 0, 0x4421)),
                               mul1_pair(i2, b >> 16),
                               mul1_pair((b >> 4) & 65535u, b & 65535u));
         }
@@ -139,26 +139,34 @@ __global__ void hadamard(const float *in, size_t stride, const __half *scale,
  * decode across all token groups, and each activation across adjacent
  * output tiles. Reduce in batches of eight fragments to bound shared memory.
  * Never change the K partition or its summation order with the tile width. */
-template<unsigned Groups, unsigned Tiles, bool FourBit>
-static __global__ void project_a16(Trellis<FourBit> w, const uint2 *__restrict__ in,
-                             float *out, unsigned rows, unsigned K, size_t stride)
+template<unsigned Groups, unsigned Tiles, bool FourBit, bool Strip = false>
+static __global__ void __launch_bounds__(256, Strip ? 5 : 1)
+project_a16(Trellis<FourBit> w, const uint2 *__restrict__ in,
+            float *out, unsigned rows, unsigned K, size_t stride)
 {
     unsigned lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
     unsigned nt = blockIdx.x * Tiles, g0 = blockIdx.y * Groups;
     float4 acc[Groups][Tiles] = {};
-    /* Overlap independent trellis loads on narrow verification tiles.
-     * Wide tiles already have enough work in flight per warp. */
-    #pragma unroll (FourBit && Groups <= 2 && Tiles == 1 ? 4 : 1)
-    for (unsigned kt = warp; kt < K / 16; kt += 8) {
-        uint4 a[Tiles];
+    /* For an aligned verification tile, expose four complete 128-column
+     * slices to the scheduler without a remainder loop or a runtime pitch.
+     * Each warp still accumulates kt = warp, warp + 8, ... in that order. */
+    constexpr unsigned steps = Strip ? 4 : 1;
+    unsigned pitch = Strip ? Groups : gridDim.y * Groups;
+    #pragma unroll (!Strip && FourBit && Groups <= 2 && Tiles == 1 ? 4 : 1)
+    for (unsigned strip = 0; strip < K / (128 * steps); ++strip) {
         #pragma unroll
-        for (unsigned t = 0; t < Tiles; ++t) a[t] = w(kt, nt + t, lane);
-        #pragma unroll
-        for (unsigned g = 0; g < Groups; ++g) {
-            uint2 b = in[((kt * gridDim.y * Groups) + g0 + g) * 32 + lane];
+        for (unsigned s = 0; s < steps; ++s) {
+            unsigned kt = (strip * steps + s) * 8 + warp;
+            uint4 a[Tiles];
             #pragma unroll
-            for (unsigned t = 0; t < Tiles; ++t)
-                muse_mma::mma(acc[g][t], a[t], b.x, b.y);
+            for (unsigned t = 0; t < Tiles; ++t) a[t] = w(kt, nt + t, lane);
+            #pragma unroll
+            for (unsigned g = 0; g < Groups; ++g) {
+                uint2 b = in[(kt * pitch + (Strip ? 0 : g0) + g) * 32 + lane];
+                #pragma unroll
+                for (unsigned t = 0; t < Tiles; ++t)
+                    muse_mma::mma(acc[g][t], a[t], b.x, b.y);
+            }
         }
     }
 
@@ -198,7 +206,10 @@ static void project_half(const OcCudaExl3Mat *w, const float *x, size_t xs,
         x, xs, (const __half *)w->suh_h, rows, scratch, nullptr);
     dim3 grid(N / (16 * Tiles), batches);
     const unsigned *packed = (const unsigned *)w->trellis;
-    if (w->bits_twice == 8)
+    if (Groups == 2 && Tiles == 1 && w->bits_twice == 8 && K % 512 == 0 && batches == 1)
+        project_a16<2, 1, true, true><<<grid, 256, 0, stream>>>(
+            Trellis<true>{packed, N / 16, 8}, (const uint2 *)scratch, y, rows, K, ys);
+    else if (w->bits_twice == 8)
         project_a16<Groups, Tiles><<<grid, 256, 0, stream>>>(Trellis<true>{packed, N / 16, 8},
                                                  (const uint2 *)scratch, y, rows, K, ys);
     else

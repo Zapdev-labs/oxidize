@@ -3,10 +3,12 @@
  * against the CPU decoder, with unaligned strides and output canaries. */
 #include "oxidize/cuda_exl3.h"
 #include "../src/backends/muse_attention.cuh"
+#include "../src/backends/muse_vocab.cuh"
 #include <cuda_runtime.h>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <initializer_list>
 #include <random>
 #include <vector>
 
@@ -132,11 +134,49 @@ static void check_tree(bool ring)
     CHECK(cudaFree(scratch) == cudaSuccess);
 }
 
-int main()
+/* Equal maxima cross partitions, lanes, warps and a second 8192-token
+ * stripe. The second row's best tokens all come from one partition. */
+static void check_vocab()
 {
-    check_tree(false);
-    check_tree(true);
-    constexpr unsigned K = 384, N = 640, M = 256, xs = K + 3, ys = N + 5;
+    constexpr unsigned n = 8515, pad = 8576, k = 16;
+    std::vector<float> x(2 * pad, -10.f);
+    const int tied[] = {256, 8192, 16, 8208, 8, 4, 2, 1, 32, 64};
+    for (int i : tied) x[i] = 40.f;
+    for (unsigned j = 0; j < k; ++j) {
+        x[500 + j] = 30.f - j;
+        x[pad + 200 + j] = 20.f + j;
+    }
+    x[n] = x[pad + n] = 100.f;
+    float *logits, *values;
+    int32_t *ids;
+    muse_vocab::Entry *scratch;
+    CHECK(cudaMalloc(&logits, x.size() * sizeof(float)) == cudaSuccess);
+    CHECK(cudaMalloc(&values, 2 * k * sizeof(float)) == cudaSuccess);
+    CHECK(cudaMalloc(&ids, 2 * k * sizeof(int32_t)) == cudaSuccess);
+    CHECK(cudaMalloc(&scratch, 2 * 32 * k * sizeof(*scratch)) == cudaSuccess);
+    CHECK(cudaMemcpy(logits, x.data(), x.size() * sizeof(float), cudaMemcpyHostToDevice) == cudaSuccess);
+    int32_t got[2 * k];
+    float scores[2 * k];
+    muse_vocab::select<1>(logits, n, pad, 2, scratch, nullptr, ids, nullptr);
+    CHECK(cudaMemcpy(got, ids, 2 * sizeof(int32_t), cudaMemcpyDeviceToHost) == cudaSuccess);
+    CHECK(got[0] == tied[0] && got[1] == 215);
+    muse_vocab::select<k>(logits, n, pad, 2, scratch, values, ids, nullptr);
+    CHECK(cudaMemcpy(got, ids, sizeof(got), cudaMemcpyDeviceToHost) == cudaSuccess);
+    CHECK(cudaMemcpy(scores, values, sizeof(scores), cudaMemcpyDeviceToHost) == cudaSuccess);
+    for (unsigned j = 0; j < k; ++j) {
+        CHECK(got[j] == (j < 10 ? tied[j] : 490 + (int)j));
+        CHECK(got[k + j] == 215 - (int)j);
+        CHECK(scores[j] == x[got[j]] && scores[k + j] == x[pad + got[k + j]]);
+    }
+    CHECK(cudaFree(scratch) == cudaSuccess);
+    CHECK(cudaFree(ids) == cudaSuccess);
+    CHECK(cudaFree(values) == cudaSuccess);
+    CHECK(cudaFree(logits) == cudaSuccess);
+}
+
+static int check_matrices(unsigned K, unsigned N, std::initializer_list<unsigned> bits)
+{
+    const unsigned M = 256, xs = K + 3, ys = N + 5;
     std::mt19937 rng(73);
     std::vector<float> x(xs * M), y(ys * M), reference(ys * M), su(K), sv(N);
     for (auto &v : x) v = (int(rng() % 2049) - 1024) / 512.f;
@@ -147,7 +187,7 @@ int main()
     CHECK(cudaMalloc(&dy, y.size() * sizeof(float)) == cudaSuccess);
     CHECK(cudaMalloc(&scratch, 128 * K * sizeof(float)) == cudaSuccess);
     CHECK(cudaMemcpy(dx, x.data(), x.size() * sizeof(float), cudaMemcpyHostToDevice) == cudaSuccess);
-    for (unsigned b : {2, 3, 4, 5, 6, 7, 8, 10, 12, 14, 16}) {
+    for (unsigned b : bits) {
         std::vector<uint8_t> trellis(K * N * b / 16);
         for (auto &v : trellis) v = static_cast<uint8_t>(rng());
         OcExl3Matrix cpu = {};
@@ -188,6 +228,17 @@ int main()
     CHECK(cudaFree(dx) == cudaSuccess);
     CHECK(cudaFree(dy) == cudaSuccess);
     CHECK(cudaFree(scratch) == cudaSuccess);
+    return 0;
+}
+
+int main()
+{
+    check_tree(false);
+    check_tree(true);
+    check_vocab();
+    CHECK(check_matrices(384, 640, {2, 3, 4, 5, 6, 7, 8, 10, 12, 14, 16}) == 0);
+    /* Two full K strips; the narrow N path also batches multiple 16-row tiles. */
+    CHECK(check_matrices(1024, 256, {8}) == 0);
     std::puts("EXL3 CUDA parity: PASS");
     return 0;
 }

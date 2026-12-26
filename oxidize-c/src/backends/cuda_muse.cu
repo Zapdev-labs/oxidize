@@ -27,6 +27,7 @@
 #include <cuda_runtime.h>
 #include "muse_mma.cuh"
 #include "muse_attention.cuh"
+#include "muse_vocab.cuh"
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -116,28 +117,43 @@ __global__ void k_rmsnorm_plain(const float *x, float *out, float eps,
     for (size_t i = tid; i < n; i += nt) out[i] = x[i] * inv;
 }
 
-/* Weighted RMSNorm: out = x / rms(x) * w. One block per row. */
+/* One 256-thread block per row. Keep up to 8192 features in registers
+ * across the reduction; larger widths stream only their remaining tail. */
+template<bool Residual = false>
 __global__ void k_rmsnorm_w(const float *x, const float *w, float *out,
-                            float eps, size_t n)
+                            float eps, unsigned n)
 {
     x += blockIdx.x * n;
     out += blockIdx.x * n;
-    const size_t tid = threadIdx.x, nt = blockDim.x;
-    float acc = 0.0f;
-    for (size_t i = tid; i < n; i += nt) acc += x[i] * x[i];
-    acc = mwarp_sum(acc);
-    __shared__ float red[32];
-    const unsigned lane = tid & 31u, warp = tid >> 5;
-    if (lane == 0u) red[warp] = acc;
-    __syncthreads();
-    if (tid == 0u) {
-        float t = 0.0f;
-        for (unsigned w = 0; w < (nt >> 5); w++) t += red[w];
-        red[0] = t;
+    constexpr unsigned cached = 32;
+    unsigned tid = threadIdx.x;
+    float v[cached], acc = 0.0f;
+    #pragma unroll
+    for (unsigned j = 0; j < cached; ++j) {
+        unsigned i = tid + j * 256;
+        v[j] = i < n ? x[i] : 0.0f;
+        acc += v[j] * v[j];
     }
+    for (unsigned i = tid + cached * 256; i < n; i += 256) acc += x[i] * x[i];
+    acc = mwarp_sum(acc);
+    __shared__ float red[8];
+    if (!(tid & 31)) red[tid >> 5] = acc;
     __syncthreads();
-    const float inv = rsqrtf(red[0] / (float)n + eps);
-    for (size_t i = tid; i < n; i += nt) out[i] = x[i] * inv * w[i];
+    float sum = 0.0f;
+    #pragma unroll
+    for (unsigned i = 0; i < 8; ++i) sum += red[i];
+    float inv = rsqrtf(sum / (float)n + eps);
+    /* The former separate residual kernel added an already-rounded value. */
+    auto store = [&](unsigned i, float value) {
+        float y = __fmul_rn(value * inv, w[i]);
+        out[i] = Residual ? out[i] + y : y;
+    };
+    #pragma unroll
+    for (unsigned j = 0; j < cached; ++j) {
+        unsigned i = tid + j * 256;
+        if (i < n) store(i, v[j]);
+    }
+    for (unsigned i = tid + cached * 256; i < n; i += 256) store(i, x[i]);
 }
 
 __global__ void k_muse_residual_add(float *x, const float *y, size_t n)
@@ -393,37 +409,6 @@ static void attention(const float *q, const __half *k, const __half *v,
             q + offset, k, v, pos + i, cap, heads, kv, window,
             ring, bidi, scale, span, scratch, paths ? paths + i : nullptr, pos, parts, shared);
         muse_attention::merge<<<heads * n, 256, 0, stream>>>(scratch, parts, out + offset);
-    }
-}
-
-/* Per-row greedy argmax over the first `n` logits (stride `pad`). Block
- * reduction: each thread scans a strided slice, then shared-memory max. */
-__global__ void k_argmax_rows(const float *logits, size_t n, size_t pad,
-                              size_t rows, int32_t *out)
-{
-    const size_t row = blockIdx.x;
-    if (row >= rows) return;
-    const float *l = logits + row * pad;
-    float best = -INFINITY; int bidx = 0;
-    for (size_t i = threadIdx.x; i < n; i += blockDim.x) {
-        float v = l[i];
-        if (v > best) { best = v; bidx = (int)i; }
-    }
-    __shared__ float sv[8]; __shared__ int si[8];
-    const unsigned lane = threadIdx.x & 31u, warp = threadIdx.x >> 5;
-    #pragma unroll
-    for (int off = 16; off > 0; off >>= 1) {
-        float ov = __shfl_down_sync(0xffffffffu, best, off);
-        int oi = __shfl_down_sync(0xffffffffu, bidx, off);
-        if (ov > best) { best = ov; bidx = oi; }
-    }
-    if (lane == 0u) { sv[warp] = best; si[warp] = bidx; }
-    __syncthreads();
-    if (threadIdx.x == 0u) {
-        float b = sv[0]; int bi = si[0];
-        for (unsigned w = 1; w < (blockDim.x >> 5); w++)
-            if (sv[w] > b) { b = sv[w]; bi = si[w]; }
-        out[row] = bi;
     }
 }
 
@@ -1158,10 +1143,8 @@ static OcError target_layers(OcMuseGpu *g, size_t rows, bool capture, size_t log
 
         e = muse_gemm_exl3(g, &ld->o, g->d_attn, qn, g->d_proj, D, rows, stream);
         if (e != OC_OK) return e;
-        k_rmsnorm_w<<<rows, threads, 0, stream>>>(g->d_proj, ld->post_attn_norm,
-                                        g->d_proj, g->post_eps, D);
-        k_muse_residual_add<<<(unsigned)((rows * D + 255) / 256), 256, 0, stream>>>(
-            g->d_x, g->d_proj, rows * D);
+        k_rmsnorm_w<true><<<rows, threads, 0, stream>>>(
+            g->d_proj, ld->post_attn_norm, g->d_x, g->post_eps, D);
 
         k_rmsnorm_w<<<rows, threads, 0, stream>>>(g->d_x, ld->ffn_norm, g->d_normed, g->eps, D);
         if (group && group->fork(2) != OC_OK) return OC_ERR_BACKEND;
@@ -1175,10 +1158,8 @@ static OcError target_layers(OcMuseGpu *g, size_t rows, bool capture, size_t log
         e = muse_gemm_exl3(g, &ld->ffn_down, g->d_ffn_gate, n_ff,
                            g->d_proj, D, rows, stream);
         if (e != OC_OK) return e;
-        k_rmsnorm_w<<<rows, threads, 0, stream>>>(g->d_proj, ld->post_ffn_norm,
-                                        g->d_proj, g->post_eps, D);
-        k_muse_residual_add<<<(unsigned)((rows * D + 255) / 256), 256, 0, stream>>>(
-            g->d_x, g->d_proj, rows * D);
+        k_rmsnorm_w<true><<<rows, threads, 0, stream>>>(
+            g->d_proj, ld->post_ffn_norm, g->d_x, g->post_eps, D);
 
         if (capture) {
             for (uint32_t ti = 0; ti < g->n_taps; ti++) {
@@ -1200,72 +1181,16 @@ static OcError target_layers(OcMuseGpu *g, size_t rows, bool capture, size_t log
         if (e != OC_OK) return e;
         k_logit_finish<<<(unsigned)((rows * g->vocab_pad + 255) / 256), 256, 0, stream>>>(
             g->d_logits, rows * g->vocab_pad, g->logit_scale, g->softcap);
-        k_argmax_rows<<<(unsigned)rows, 256, 0, stream>>>(
-            g->d_logits, g->vocab, g->vocab_pad, rows, g->d_argmax);
+        muse_vocab::select<1>(g->d_logits, g->vocab, g->vocab_pad, rows,
+                              g->d_xl_scratch, nullptr, g->d_argmax, stream);
     }
     return OC_OK;
 }
 
 /* ─── DFlash2 draft ────────────────────────────────────────────────────── */
 
-/* Top-k over one logits row (k=16) on device: one block per row. Each thread
- * keeps a sorted top-K over its stride slice, then the block merges by
- * repeatedly taking the global max and invalidating it. Writes values and
- * indices to [row, k]. */
 constexpr int XL_TOPK = muse_tree::width;
-__global__ void k_topk_rows(const float *logits, size_t n, size_t pad,
-                            size_t rows, float *out_v, int32_t *out_i)
-{
-    const size_t row = blockIdx.x;
-    if (row >= rows) return;
-    const float *l = logits + row * pad;
-    float lv[XL_TOPK]; int li[XL_TOPK];
-    for (int k = 0; k < XL_TOPK; k++) { lv[k] = -INFINITY; li[k] = 0; }
-    for (size_t i = threadIdx.x; i < n; i += blockDim.x) {
-        float v = l[i];
-        if (v > lv[XL_TOPK - 1]) {
-            int k = XL_TOPK - 1;
-            lv[k] = v; li[k] = (int)i;
-            while (k > 0 && lv[k] > lv[k - 1]) {
-                float tv = lv[k]; lv[k] = lv[k - 1]; lv[k - 1] = tv;
-                int ti = li[k]; li[k] = li[k - 1]; li[k - 1] = ti;
-                k--;
-            }
-        }
-    }
-    __shared__ float sv[8]; __shared__ int si[8];
-    const unsigned lane = threadIdx.x & 31u, warp = threadIdx.x >> 5;
-    const unsigned nwarps = blockDim.x >> 5;
-    /* Merge: repeatedly select the max among each thread's current head. */
-    for (int k = 0; k < XL_TOPK; k++) {
-        float bv = lv[0]; int bi = li[0];
-        #pragma unroll
-        for (int off = 16; off > 0; off >>= 1) {
-            float ov = __shfl_down_sync(0xffffffffu, bv, off);
-            int oi = __shfl_down_sync(0xffffffffu, bi, off);
-            if (ov > bv) { bv = ov; bi = oi; }
-        }
-        if (lane == 0u) { sv[warp] = bv; si[warp] = bi; }
-        __syncthreads();
-        if (threadIdx.x == 0u) {
-            float m = sv[0]; int mi = si[0];
-            for (unsigned w = 1; w < nwarps; w++)
-                if (sv[w] > m) { m = sv[w]; mi = si[w]; }
-            out_v[row * XL_TOPK + k] = m;
-            out_i[row * XL_TOPK + k] = mi;
-        }
-        __syncthreads();
-        /* The thread owning the winner advances its list. */
-        float gv = sv[0]; int gi = si[0];
-        for (unsigned w = 1; w < nwarps; w++)
-            if (sv[w] > gv) { gv = sv[w]; gi = si[w]; }
-        if (lv[0] == gv && li[0] == gi) {
-            for (int j = 0; j < XL_TOPK - 1; j++) { lv[j] = lv[j + 1]; li[j] = li[j + 1]; }
-            lv[XL_TOPK - 1] = -INFINITY; li[XL_TOPK - 1] = 0;
-        }
-        __syncthreads();
-    }
-}
+static_assert(32 * XL_TOPK * sizeof(muse_vocab::Entry) <= OC_MUSE_MAX_K * sizeof(__half));
 
 /* Score all predecessor/current pairs in parallel. For the first position
  * only the anchor is a valid predecessor. Each warp reduces one edge using
@@ -1445,8 +1370,8 @@ static OcError draft_layers(OcMuseGpu *g, size_t block, unsigned kmax, Projectio
         k_logit_finish<<<(unsigned)((n_draft * g->vocab_pad + 255) / 256), 256, 0, stream>>>(
             d->d_logits, n_draft * g->vocab_pad, d->out_mult, d->softcap);
     /* top-16 candidates per row */
-    k_topk_rows<<<(unsigned)n_draft, 256, 0, stream>>>(
-        d->d_logits, g->vocab, g->vocab_pad, n_draft, d->h_unary_dev, d->h_cand_dev);
+    muse_vocab::select<XL_TOPK>(d->d_logits, g->vocab, g->vocab_pad, n_draft,
+                                g->d_xl_scratch, d->h_unary_dev, d->h_cand_dev, stream);
     /* hidden projection for the selector */
     return draft_gemm(g, d->d_hidden + H, H, d->hidden_proj, d->d_proj_h, d->rank,
                       n_draft, d->rank, H, stream);

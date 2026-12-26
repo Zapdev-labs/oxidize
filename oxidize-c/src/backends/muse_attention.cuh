@@ -85,6 +85,25 @@ __device__ __forceinline__ unsigned tree_slot(unsigned kp, unsigned prefix,
     return slot >= cap ? slot - cap : slot;
 }
 
+/* Each of four query warps contributes two 16-byte segments per lane.
+ * Keys and values use the same padded pitch as the transposed V loads. */
+__device__ __forceinline__ void stage_prefix(__half *dst, const __half *src, unsigned kv)
+{
+    #pragma unroll
+    for (unsigned t = 0; t < 2; ++t) {
+        unsigned r = t * 8 + threadIdx.x / 16, c = (threadIdx.x & 15) * 8;
+        const __half *in = src + r * kv * 128 + c;
+        __half *out = dst + r * 136 + c;
+#if __CUDA_ARCH__ >= 800
+        unsigned addr = __cvta_generic_to_shared(out);
+        asm volatile("cp.async.cg.shared.global [%0], [%1], 16;"
+                     :: "r"(addr), "l"(in) : "memory");
+#else
+        *reinterpret_cast<uint4 *>(out) = *reinterpret_cast<const uint4 *>(in);
+#endif
+    }
+}
+
 /* Global prefix partitions contain no speculative rows or masked keys.
  * Four query warps can share both K and V. The causal tail and sliding
  * window use a single warp with independent positions and ancestry. */
@@ -123,33 +142,46 @@ static __global__ void partials(const float *q, const __half *keys, const __half
     }
     float4 acc[16] = {};
     float m0 = -INFINITY, m1 = -INFINITY, l0 = 0, l1 = 0;
-    __shared__ __align__(16) __half vt[16 * 136], kt[Rows == 1 ? 1 : 16 * 136];
+    __shared__ __align__(16) __half tiles[Rows == 1 ? 1 : 4][16 * 136];
+    auto prefetch = [&](unsigned kp, unsigned stage) {
+        unsigned src = (kp * kv + kvh) * 128;
+        stage_prefix(tiles[stage], values + src, kv);
+        stage_prefix(tiles[stage + 1], keys + src, kv);
+#if __CUDA_ARCH__ >= 800
+        asm volatile("cp.async.commit_group;" ::: "memory");
+#endif
+    };
+    unsigned stage = 0;
+    if (Rows > 1) prefetch(start, stage);
     unsigned slot = ring ? start % cap : start;
     for (unsigned kp = start; kp < end; kp += 16) {
         unsigned left = Rows == 1 ? end - kp : 16;
         const muse_tree::Path *path = paths && kp + 16 > prefix ? paths + row : nullptr;
-        /* Load each V tile once in row-major order. Padding by eight halves
-         * lets ldmatrix transpose directly into the B operand of P @ V. */
-        #pragma unroll
-        for (unsigned t = 0; t < 8 / Rows; ++t) {
-            unsigned r = t * 2 * Rows + threadIdx.x / 16, c = (lane & 15) * 8;
-            uint4 val = {};
-            if (r < left) {
-                unsigned s = Rows == 1 ? tree_slot(kp + r, prefix, path, slot + r, cap) : kp + r;
-                unsigned idx = (s * kv + kvh) * 128 + c;
-                val = *reinterpret_cast<const uint4 *>(values + idx);
-                if (Rows > 1)
-                    *reinterpret_cast<uint4 *>(kt + r * 136 + c) =
-                        *reinterpret_cast<const uint4 *>(keys + idx);
-            }
-            *reinterpret_cast<uint4 *>(vt + r * 136 + c) = val;
-        }
+        __half *vt = tiles[stage];
         const unsigned *k0, *k1;
         if (Rows > 1) {
+            /* The barrier also retires all readers of the alternate tile
+             * before we overwrite it. Never prefetch past this partition. */
+#if __CUDA_ARCH__ >= 800
+            asm volatile("cp.async.wait_group 0;" ::: "memory");
+#endif
             __syncthreads();
+            const __half *kt = tiles[stage + 1];
+            stage ^= 2;
+            if (kp + 16 < end) prefetch(kp + 16, stage);
             k0 = (const unsigned *)(kt + h * 136);
             k1 = (const unsigned *)(kt + (h + 8) * 136);
         } else {
+            #pragma unroll
+            for (unsigned t = 0; t < 8; ++t) {
+                unsigned r = t * 2 + lane / 16, c = (lane & 15) * 8;
+                uint4 val = {};
+                if (r < left) {
+                    unsigned s = tree_slot(kp + r, prefix, path, slot + r, cap);
+                    val = *reinterpret_cast<const uint4 *>(values + (s * kv + kvh) * 128 + c);
+                }
+                *reinterpret_cast<uint4 *>(vt + r * 136 + c) = val;
+            }
             unsigned s0 = h < left ? tree_slot(kp + h, prefix, path, slot + h, cap) : 0;
             unsigned s1 = h + 8 < left ? tree_slot(kp + h + 8, prefix, path, slot + h + 8, cap) : 0;
             k0 = (const unsigned *)(keys + (s0 * kv + kvh) * 128);
@@ -178,8 +210,7 @@ static __global__ void partials(const float *q, const __half *keys, const __half
             muse_mma::mma(acc[j], phi, f.x, f.y);
             muse_mma::mma(acc[j], plo, f.x, f.y);
         }
-        if (Rows > 1) __syncthreads();
-        else __syncwarp();
+        if (Rows == 1) __syncwarp();
         slot += 16;
         if (ring && slot >= cap) slot -= cap;
     }
