@@ -1,6 +1,7 @@
 #pragma once
 
 #include "muse_mma.cuh"
+#include "muse_tree.cuh"
 
 /* One warp processes a group of query heads that share a KV head. Split
  * long contexts into independent ranges; a second kernel merges their
@@ -72,21 +73,42 @@ __device__ __forceinline__ float update(float &peak, float &mass, float &x,
     return keep;
 }
 
+/* RoPE and masking use logical depth. The cache holds speculative rows in
+ * expansion order. Only the final tile(s) can contain non-linear slots. */
+__device__ __forceinline__ unsigned tree_slot(unsigned kp, unsigned prefix,
+                                              const muse_tree::Path *path,
+                                              unsigned slot, unsigned cap)
+{
+    if (path && kp >= prefix) {
+        slot += path->row[kp - prefix] - (kp - prefix);
+    }
+    return slot >= cap ? slot - cap : slot;
+}
+
+/* Global prefix partitions contain no speculative rows or masked keys.
+ * Four query warps can share both K and V. The causal tail and sliding
+ * window use a single warp with independent positions and ancestry. */
+template<unsigned Rows>
 static __global__ void partials(const float *q, const __half *keys, const __half *values,
                                 const int64_t *pos, unsigned cap, unsigned heads,
-                                unsigned kv, unsigned window, unsigned kmax,
+                                unsigned kv, unsigned window,
                                 bool ring, bool bidi, float scale, unsigned span,
-                                AttnPartial *scratch)
+                                AttnPartial *scratch, const muse_tree::Path *paths,
+                                const int64_t *first_pos, unsigned parts, unsigned offset)
 {
-    /* Schedule queries on the same KV span together while its keys and
-     * values are hot. In particular, one global layer can exceed L2. */
-    const unsigned lane = threadIdx.x, row = blockIdx.x, part = blockIdx.z;
+    static_assert(Rows == 1 || Rows == 4);
+    const unsigned lane = threadIdx.x % 32, row = blockIdx.x * Rows + threadIdx.x / 32;
+    const unsigned part = blockIdx.z + offset;
     const unsigned per_kv = heads / kv, kvh = blockIdx.y;
     const unsigned base = row * heads + kvh * per_kv;
     const unsigned p = (unsigned)pos[row];
+    const unsigned prefix = paths ? (unsigned)*first_pos : 0;
     const unsigned first = window && p >= window ? p + 1 - window : 0;
-    const unsigned last = bidi ? min(kmax, p + window - 1) : p;
-    const unsigned start = first + part * span, end = min(start + span, last + 1);
+    /* The bidirectional draft always fits in one batch. Its last position
+     * changes on every replay, independently of the captured grid size. */
+    const unsigned last = bidi ? min((unsigned)pos[gridDim.x - 1], p + window - 1) : p;
+    const unsigned start = (Rows == 1 ? first : 0) + part * span;
+    const unsigned end = Rows == 1 ? min(start + span, last + 1) : start + span;
     const unsigned h = lane / 4, pair = 2 * (lane & 3);
     const unsigned head0 = base + h % per_kv, head1 = base + (h + 8) % per_kv;
     uint4 hi[8], lo[8];
@@ -101,26 +123,37 @@ static __global__ void partials(const float *q, const __half *keys, const __half
     }
     float4 acc[16] = {};
     float m0 = -INFINITY, m1 = -INFINITY, l0 = 0, l1 = 0;
-    __shared__ __align__(16) __half vt[16 * 136];
+    __shared__ __align__(16) __half vt[16 * 136], kt[Rows == 1 ? 1 : 16 * 136];
     unsigned slot = ring ? start % cap : start;
     for (unsigned kp = start; kp < end; kp += 16) {
-        unsigned left = end - kp;
-        unsigned s0 = slot + h, s1 = s0 + 8;
-        if (ring && s0 >= cap) s0 -= cap;
-        if (ring && s1 >= cap) s1 -= cap;
-        const unsigned *k0 = (const unsigned *)(keys + ((h < left ? s0 : 0) * kv + kvh) * 128);
-        const unsigned *k1 = (const unsigned *)(keys + ((h + 8 < left ? s1 : 0) * kv + kvh) * 128);
+        unsigned left = Rows == 1 ? end - kp : 16;
+        const muse_tree::Path *path = paths && kp + 16 > prefix ? paths + row : nullptr;
         /* Load each V tile once in row-major order. Padding by eight halves
          * lets ldmatrix transpose directly into the B operand of P @ V. */
         #pragma unroll
-        for (unsigned t = 0; t < 8; ++t) {
-            unsigned r = t * 2 + lane / 16, c = (lane & 15) * 8;
-            unsigned s = slot + r;
-            if (ring && s >= cap) s -= cap;
+        for (unsigned t = 0; t < 8 / Rows; ++t) {
+            unsigned r = t * 2 * Rows + threadIdx.x / 16, c = (lane & 15) * 8;
             uint4 val = {};
-            if (r < left)
-                val = *reinterpret_cast<const uint4 *>(values + (s * kv + kvh) * 128 + c);
+            if (r < left) {
+                unsigned s = Rows == 1 ? tree_slot(kp + r, prefix, path, slot + r, cap) : kp + r;
+                unsigned idx = (s * kv + kvh) * 128 + c;
+                val = *reinterpret_cast<const uint4 *>(values + idx);
+                if (Rows > 1)
+                    *reinterpret_cast<uint4 *>(kt + r * 136 + c) =
+                        *reinterpret_cast<const uint4 *>(keys + idx);
+            }
             *reinterpret_cast<uint4 *>(vt + r * 136 + c) = val;
+        }
+        const unsigned *k0, *k1;
+        if (Rows > 1) {
+            __syncthreads();
+            k0 = (const unsigned *)(kt + h * 136);
+            k1 = (const unsigned *)(kt + (h + 8) * 136);
+        } else {
+            unsigned s0 = h < left ? tree_slot(kp + h, prefix, path, slot + h, cap) : 0;
+            unsigned s1 = h + 8 < left ? tree_slot(kp + h + 8, prefix, path, slot + h + 8, cap) : 0;
+            k0 = (const unsigned *)(keys + (s0 * kv + kvh) * 128);
+            k1 = (const unsigned *)(keys + (s1 * kv + kvh) * 128);
         }
         float4 a = {}, b = {};
         #pragma unroll
@@ -130,13 +163,13 @@ static __global__ void partials(const float *q, const __half *keys, const __half
             muse_mma::mma(a, hi[t], x, y); muse_mma::mma(b, hi[t], z, w);
             muse_mma::mma(a, lo[t], x, y); muse_mma::mma(b, lo[t], z, w);
         }
-        int remaining = (int)left - (int)pair;
+        int remaining = Rows == 1 ? (int)left - (int)pair : 16;
         float keep0 = update(m0, l0, a.x, a.y, b.x, b.y, remaining, scale);
         float keep1 = update(m1, l1, a.z, a.w, b.z, b.w, remaining, scale);
         uint4 u = muse_mma::activation(make_float2(a.x, a.y), make_float2(b.x, b.y));
         uint4 v = muse_mma::activation(make_float2(a.z, a.w), make_float2(b.z, b.w));
         uint4 phi = make_uint4(u.x, v.x, u.y, v.y), plo = make_uint4(u.z, v.z, u.w, v.w);
-        __syncwarp();
+        if (Rows == 1) __syncwarp();
         #pragma unroll
         for (int j = 0; j < 16; j++) {
             uint2 f = transpose_v(vt, j * 8);
@@ -145,14 +178,15 @@ static __global__ void partials(const float *q, const __half *keys, const __half
             muse_mma::mma(acc[j], phi, f.x, f.y);
             muse_mma::mma(acc[j], plo, f.x, f.y);
         }
-        __syncwarp();
+        if (Rows > 1) __syncthreads();
+        else __syncwarp();
         slot += 16;
         if (ring && slot >= cap) slot -= cap;
     }
     #pragma unroll
     for (unsigned r = 0; r < 2; ++r) {
         if (h + r * 8 >= per_kv) continue;
-        AttnPartial &s = scratch[(base + h + r * 8) * gridDim.z + part];
+        AttnPartial &s = scratch[(base + h + r * 8) * parts + part];
         if (!pair) { s.peak = r ? m1 : m0; s.mass = r ? l1 : l0; }
         #pragma unroll
         for (int j = 0; j < 16; ++j) {

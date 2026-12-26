@@ -329,7 +329,7 @@ cuda-test-muse: cuda
 	"$$tmp/check"
 
 src/backends/cuda_exl3.cuo src/backends/cuda_muse.cuo: src/backends/muse_mma.cuh
-src/backends/cuda_muse.cuo: src/backends/muse_attention.cuh
+src/backends/cuda_muse.cuo: src/backends/muse_attention.cuh src/backends/muse_tree.cuh
 
 %.cuo: %.cu
 	nvcc $(NVCC_FLAGS) -c -o $@ $<

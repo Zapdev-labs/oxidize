@@ -2,6 +2,7 @@
  * Check trellis wraparound, partial MMA tiles and multiple 16-row chunks
  * against the CPU decoder, with unaligned strides and output canaries. */
 #include "oxidize/cuda_exl3.h"
+#include "../src/backends/muse_attention.cuh"
 #include <cuda_runtime.h>
 #include <cmath>
 #include <cstdio>
@@ -22,11 +23,11 @@ static void check_a16(const OcCudaExl3Mat &gpu, const float *dx, float *dy,
 {
     std::vector<float> solo(reference.size()), batch(reference.size());
     for (unsigned m = 0; m < 256; ++m)
-        CHECK(oc_cuda_exl3_gemm_a16(&gpu, dx + m * xs, xs, dy + m * ys, ys, 1, scratch) == OC_OK);
+        CHECK(oc_cuda_exl3_gemm_a16(&gpu, dx + m * xs, xs, dy + m * ys, ys, 1, scratch, nullptr) == OC_OK);
     CHECK(cudaMemcpy(solo.data(), dy, solo.size()*sizeof(float), cudaMemcpyDeviceToHost) == cudaSuccess);
     for (unsigned n : {2, 8, 9, 16, 17, 32, 33, 64, 65, 128, 251, 256}) {
         CHECK(cudaMemset(dy, 0xff, batch.size()*sizeof(float)) == cudaSuccess);
-        CHECK(oc_cuda_exl3_gemm_a16(&gpu, dx, xs, dy, ys, n, scratch) == OC_OK);
+        CHECK(oc_cuda_exl3_gemm_a16(&gpu, dx, xs, dy, ys, n, scratch, nullptr) == OC_OK);
         CHECK(cudaMemcpy(batch.data(), dy, batch.size()*sizeof(float), cudaMemcpyDeviceToHost) == cudaSuccess);
         double err = 0, norm = 0;
         for (size_t i = 0; i < batch.size(); ++i) {
@@ -43,8 +44,98 @@ static void check_a16(const OcCudaExl3Mat &gpu, const float *dx, float *dy,
     }
 }
 
+/* A target miss on the first-ranked child can still take its sibling and
+ * continue. The rejected sibling must not contribute either keys or values. */
+static void check_tree(bool ring)
+{
+    muse_tree::Lattice draft = {};
+    for (auto &step : draft.score)
+        for (auto &parent : step)
+            for (auto &score : parent) score = -100;
+    draft.score[0][0][0] = 3;
+    draft.score[0][0][1] = 2;
+    draft.score[1][1][3] = 0;
+    draft.token[0][0] = 42;
+    draft.token[0][1] = 43;
+    draft.token[1][3] = 55;
+    constexpr unsigned base = 510, rows = 4, heads = 16, dim = 128;
+    uint32_t tokens[rows] = {11}, next[rows] = {43, 999, 55, 77};
+    muse_tree::Tree tree;
+    tree.build(draft, base, rows, tokens);
+    CHECK(tree.size == rows && tokens[1] == 42 && tokens[2] == 43 && tokens[3] == 55);
+    muse_tree::Path path;
+    CHECK(tree.follow(tokens, next, &path) == 3);
+    CHECK(next[0] == 43 && next[1] == 55 && next[2] == 77);
+    CHECK(path.row[0] == 0 && path.row[1] == 2 && path.row[2] == 3);
+    next[0] = 37;
+    CHECK(tree.follow(tokens, next, &path) == 1 && next[0] == 37);
+
+    const unsigned cap = ring ? 512 : 520, window = ring ? 128 : 0;
+    constexpr unsigned parts = 5, span = 128, stride = heads * dim;
+    const float scale = 1.f / std::sqrt(float(dim));
+    std::mt19937 rng(17);
+    std::vector<float> q(rows * stride), got(q.size()), ref(stride);
+    std::vector<__half> k(cap * dim), v(cap * dim);
+    for (auto &x : q) x = (int(rng() % 101) - 50) / 40.f;
+    for (auto &x : k) x = __float2half((int(rng() % 51) - 25) / 20.f);
+    for (auto &x : v) x = __float2half((int(rng() % 51) - 25) / 20.f);
+
+    float *dq, *out;
+    __half *dk, *dv;
+    AttnPartial *scratch;
+    muse_tree::Layout *layout;
+    CHECK(cudaMalloc(&layout, sizeof(*layout)) == cudaSuccess);
+    CHECK(cudaMalloc(&dq, q.size() * sizeof(float)) == cudaSuccess);
+    CHECK(cudaMalloc(&out, got.size() * sizeof(float)) == cudaSuccess);
+    CHECK(cudaMalloc(&dk, k.size() * sizeof(__half)) == cudaSuccess);
+    CHECK(cudaMalloc(&dv, v.size() * sizeof(__half)) == cudaSuccess);
+    CHECK(cudaMalloc(&scratch, parts * heads * rows * sizeof(*scratch)) == cudaSuccess);
+    CHECK(cudaMemcpy(layout, &tree.layout, sizeof(*layout), cudaMemcpyHostToDevice) == cudaSuccess);
+    CHECK(cudaMemcpy(dq, q.data(), q.size()*sizeof(float), cudaMemcpyHostToDevice) == cudaSuccess);
+    auto upload = [&](const std::vector<__half> &keys, const std::vector<__half> &values) {
+        CHECK(cudaMemcpy(dk, keys.data(), keys.size()*sizeof(__half), cudaMemcpyHostToDevice) == cudaSuccess);
+        CHECK(cudaMemcpy(dv, values.data(), values.size()*sizeof(__half), cudaMemcpyHostToDevice) == cudaSuccess);
+    };
+    upload(k, v);
+    unsigned shared = ring ? 0 : 3;
+    if (shared)
+        muse_attention::partials<4><<<dim3(1, 1, shared), 128>>>(
+            dq, dk, dv, layout->pos, cap, heads, 1, 0, false, false,
+            scale, span, scratch, nullptr, layout->pos, parts, 0);
+    muse_attention::partials<1><<<dim3(rows, 1, parts-shared), 32>>>(
+        dq, dk, dv, layout->pos, cap, heads, 1, window, ring, false,
+        scale, span, scratch, layout->path, layout->pos, parts, shared);
+    muse_attention::merge<<<rows*heads, 256>>>(scratch, parts, out);
+    CHECK(cudaMemcpy(got.data(), out, got.size()*sizeof(float), cudaMemcpyDeviceToHost) == cudaSuccess);
+    for (unsigned row = 0; row < rows; ++row) {
+        auto keys = k, values = v;
+        unsigned depth = tree.layout.pos[row] - base;
+        for (unsigned i = 1; i <= depth; ++i) {
+            unsigned src = (base + tree.layout.path[row].row[i]) % cap;
+            unsigned dst = (base + i) % cap;
+            memcpy(&keys[dst*dim], &k[src*dim], dim*sizeof(__half));
+            memcpy(&values[dst*dim], &v[src*dim], dim*sizeof(__half));
+        }
+        upload(keys, values);
+        muse_attention::partials<1><<<dim3(1, 1, parts), 32>>>(
+            dq + row*stride, dk, dv, layout->pos + row, cap, heads, 1, window,
+            ring, false, scale, span, scratch, nullptr, layout->pos, parts, 0);
+        muse_attention::merge<<<heads, 256>>>(scratch, parts, out);
+        CHECK(cudaMemcpy(ref.data(), out, stride*sizeof(float), cudaMemcpyDeviceToHost) == cudaSuccess);
+        for (unsigned i = 0; i < stride; ++i) CHECK(ref[i] == got[row*stride+i]);
+    }
+    CHECK(cudaFree(layout) == cudaSuccess);
+    CHECK(cudaFree(dq) == cudaSuccess);
+    CHECK(cudaFree(dk) == cudaSuccess);
+    CHECK(cudaFree(dv) == cudaSuccess);
+    CHECK(cudaFree(out) == cudaSuccess);
+    CHECK(cudaFree(scratch) == cudaSuccess);
+}
+
 int main()
 {
+    check_tree(false);
+    check_tree(true);
     constexpr unsigned K = 384, N = 640, M = 256, xs = K + 3, ys = N + 5;
     std::mt19937 rng(73);
     std::vector<float> x(xs * M), y(ys * M), reference(ys * M), su(K), sv(N);

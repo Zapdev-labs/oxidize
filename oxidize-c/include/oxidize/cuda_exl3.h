@@ -33,7 +33,7 @@ OcError oc_cuda_exl3_gemm_multi(const OcCudaExl3Mat *w,
 OcError oc_cuda_exl3_gemm_a16(const OcCudaExl3Mat *w,
                                const float *in, size_t in_stride,
                                float *out, size_t out_stride,
-                               unsigned rows, void *scratch);
+                               unsigned rows, void *scratch, void *stream);
 OcError oc_cuda_exl3_upload(const OcExl3Matrix *m, OcCudaExl3Mat *out);
 void oc_cuda_exl3_free(OcCudaExl3Mat *m);
 #ifdef __cplusplus

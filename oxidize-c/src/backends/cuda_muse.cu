@@ -36,7 +36,7 @@
 #define OC_MUSE_MAX_LAYERS 64
 #define OC_MUSE_MAX_TAPS   8
 #define OC_MUSE_MAX_CHUNK  256
-#define OC_MUSE_DRAFT_ROWS 16
+#define OC_MUSE_DRAFT_ROWS muse_tree::depth
 #define OC_MUSE_MAX_K      37888
 #define OC_MUSE_DRAFT_MAX_LAYERS 8
 
@@ -81,10 +81,12 @@ __global__ void k_convert_weights(__half *dst, const float *fp32, bool bf16,
     dst[i] = v;
 }
 
-__global__ void k_embed_gather(const __half *emb, uint32_t token, float *out,
-                               size_t n)
+__global__ void k_embed_gather(const __half *emb, const int32_t *tokens, float *out,
+                               size_t n, uint32_t anchor = 0, uint32_t mask = 0)
 {
+    unsigned token = tokens ? tokens[blockIdx.y] : (blockIdx.y ? mask : anchor);
     const __half *row = emb + (size_t)token * n;
+    out += blockIdx.y * n;
     for (size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x; i < n;
          i += (size_t)gridDim.x * blockDim.x)
         out[i] = __half2float(row[i]);
@@ -254,7 +256,8 @@ __global__ void k_kv_write(__half *k_cache, __half *v_cache,
 {
     const size_t row = blockIdx.y;
     if (row >= rows) return;
-    const int64_t p = pos[row];
+    /* Even siblings at the same logical depth need distinct physical slots. */
+    const int64_t p = pos[0] + row;
     const size_t slot = ring ? (size_t)(p % (int64_t)cap) : (size_t)p;
     const size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
     const size_t n = (size_t)n_kv * hd;
@@ -348,15 +351,19 @@ __global__ void k_attn_warp(const float *q, const __half *k_cache,
     oh[lane * 4 + 3] = a3 * inv;
 }
 
+/* A graph is reused for four consecutive partition counts. */
+static constexpr unsigned graph_splits = 4;
+
 static void attention(const float *q, const __half *k, const __half *v,
                       float *out, const int64_t *pos, const int64_t *slots,
                       unsigned rows, unsigned cap, unsigned heads, unsigned kv,
                       unsigned hd, unsigned window, unsigned kmin, unsigned kmax,
-                      bool ring, bool bidi, float scale, AttnPartial *scratch)
+                      bool ring, bool bidi, float scale, AttnPartial *scratch,
+                      const muse_tree::Path *paths = nullptr, cudaStream_t stream = nullptr)
 {
     const unsigned length = min(kmax + 1, cap);
     if (length <= 32 || heads / kv > 16) {
-        k_attn_warp<<<dim3((heads + 7) / 8, rows), 256>>>(
+        k_attn_warp<<<dim3((heads + 7) / 8, rows), 256, 0, stream>>>(
             q, k, v, out, pos, slots, rows, cap, heads, kv, hd,
             window, kmin, kmax, ring, bidi, scale);
         return;
@@ -367,13 +374,25 @@ static void attention(const float *q, const __half *k, const __half *v,
     unsigned parts = (length + span - 1) / span;
     /* Bound the scratch arena independently of context x prefill width. */
     unsigned batch = max(1u, 32768u / parts);
+    /* For captured graphs kmax is the end of the bucket, not the end of
+     * this pass. Share only partitions before its earliest possible row. */
+    unsigned slack = paths && rows == OC_MUSE_DRAFT_ROWS ? graph_splits * span - 1 : 0;
+    unsigned full = !ring && !bidi && kmax + 1 > rows + slack
+                  ? (kmax + 1 - rows - slack) / span : 0;
+    if (full && batch >= 4) batch -= batch % 4;
     for (unsigned i = 0; i < rows; i += batch) {
         unsigned n = min(batch, rows - i);
         size_t offset = (size_t)i * heads * hd;
-        muse_attention::partials<<<dim3(n, kv, parts), 32>>>(
-            q + offset, k, v, pos + i, cap, heads, kv, window, kmax,
-            ring, bidi, scale, span, scratch);
-        muse_attention::merge<<<heads * n, 256>>>(scratch, parts, out + offset);
+        unsigned shared = n % 4 == 0 ? full : 0;
+        if (shared) {
+            muse_attention::partials<4><<<dim3(n / 4, kv, shared), 128, 0, stream>>>(
+                q + offset, k, v, pos + i, cap, heads, kv, window,
+                false, false, scale, span, scratch, nullptr, pos, parts, 0);
+        }
+        muse_attention::partials<1><<<dim3(n, kv, parts - shared), 32, 0, stream>>>(
+            q + offset, k, v, pos + i, cap, heads, kv, window,
+            ring, bidi, scale, span, scratch, paths ? paths + i : nullptr, pos, parts, shared);
+        muse_attention::merge<<<heads * n, 256, 0, stream>>>(scratch, parts, out + offset);
     }
 }
 
@@ -416,7 +435,7 @@ __global__ void k_tap_store(float *ring, int64_t *slot_pos, size_t cap,
 {
     const size_t r = blockIdx.y;
     if (r >= n_rows) return;
-    const int64_t p = pos[r];
+    const int64_t p = pos[0] + r;
     const size_t slot = (size_t)(p % (int64_t)cap);
     if (blockIdx.x == 0 && threadIdx.x == 0) slot_pos[slot] = p;
     const size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
@@ -513,6 +532,11 @@ typedef struct MuseDraftLayer {
     size_t kv_cap;
 } MuseDraftLayer;
 
+struct MuseGraph {
+    cudaGraphExec_t exec;
+    unsigned bucket;
+};
+
 typedef struct OcMuseDraft {
     uint32_t H, inter, n_head, n_kv, hd, n_layer, vocab, rank, top_k, block;
     uint32_t window, n_taps, mask_token, ksz, gsize, groups;
@@ -532,9 +556,30 @@ typedef struct OcMuseDraft {
     float *d_taps_in;        /* [rows, n_taps*H] staging for fc */
     float *h_unary_dev;      /* [block, 16] top-k values */
     int32_t *h_cand_dev;     /* [block, 16] top-k ids */
-    uint32_t *d_out_tokens_dev;
+    muse_tree::Lattice *d_lattice;
+    MuseGraph graph;
     size_t kv_cap, ctx_batch;
 } OcMuseDraft;
+
+/* Each thread owns a column for the whole copy. Parent rows always precede
+ * child rows, so gathering left-to-right cannot overwrite an unread value. */
+struct CacheRows {
+    uint4 *data;
+    unsigned stride, cap;
+};
+
+static __global__ void k_commit_path(const CacheRows *caches, unsigned base,
+                                      muse_tree::Path path, unsigned count)
+{
+    const CacheRows cache = caches[blockIdx.x];
+    for (unsigned col = threadIdx.x; col < cache.stride; col += blockDim.x) {
+        for (unsigned i = 1; i < count; ++i) {
+            if (path.row[i] == i) continue;
+            unsigned src = (base + path.row[i]) % cache.cap, dst = (base + i) % cache.cap;
+            cache.data[dst * cache.stride + col] = cache.data[src * cache.stride + col];
+        }
+    }
+}
 
 struct OcMuseGpu {
     OcLlamaConfig cfg;
@@ -565,6 +610,8 @@ struct OcMuseGpu {
     float *d_taps_row;       /* [rows, n_taps, D] current-chunk capture */
 
     OcMuseDraft *draft;
+    CacheRows *d_caches;
+    MuseGraph verify_graph;
     OcMuseGpuOptions opt;
 };
 
@@ -840,6 +887,17 @@ static OcError load_target(OcMuseGpu *g, const OcLlamaModel *m,
     CUCHK(cudaMalloc(&g->d_taps_row,
                      mc * g->n_taps * g->D * sizeof(float)));
     CUCHK(cudaMemset(g->d_tap_pos_slot, 0xff, g->tap_cap * sizeof(int64_t)));
+    CacheRows caches[OC_MUSE_MAX_LAYERS * 2 + 1];
+    unsigned stride = g->n_kv * g->hd / 8;
+    for (unsigned i = 0; i < g->n_layer; ++i) {
+        MuseLayerDev &l = g->layers[i];
+        caches[2*i] = {(uint4 *)l.k_cache, stride, (unsigned)l.kv_cap};
+        caches[2*i+1] = {(uint4 *)l.v_cache, stride, (unsigned)l.kv_cap};
+    }
+    caches[2*g->n_layer] = {(uint4 *)g->d_tap_ring, g->n_taps * g->D / 4, (unsigned)g->tap_cap};
+    size_t bytes = sizeof(CacheRows) * (2*g->n_layer + 1);
+    CUCHK(cudaMalloc(&g->d_caches, bytes));
+    CUCHK(cudaMemcpy(g->d_caches, caches, bytes, cudaMemcpyHostToDevice));
     return OC_OK;
 }
 
@@ -849,6 +907,7 @@ static OcError draft_load(OcMuseGpu *g, const char *dir);
 void oc_muse_gpu_free(OcMuseGpu *g)
 {
     if (!g) return;
+    if (g->verify_graph.exec) cudaGraphExecDestroy(g->verify_graph.exec);
     cudaFree(g->d_emb);
     oc_cuda_exl3_free(&g->lm_head);
     cudaFree(g->d_final_norm);
@@ -869,6 +928,7 @@ void oc_muse_gpu_free(OcMuseGpu *g)
     cudaFree(g->d_proj); cudaFree(g->d_logits); cudaFree(g->d_pos);
     cudaFree(g->d_xl_scratch); cudaFree(g->d_argmax);
     cudaFree(g->d_partial);
+    cudaFree(g->d_caches);
     cudaFree(g->d_tap_ring); cudaFree(g->d_tap_pos_slot); cudaFree(g->d_taps_row);
     if (g->draft) { draft_free(g->draft); free(g->draft); }
     free(g);
@@ -905,102 +965,219 @@ OcError oc_muse_gpu_init(OcMuseGpu **out, const OcLlamaModel *model,
 
 /* ─── target GEMM helpers ──────────────────────────────────────────────── */
 
+/* Outside graph capture the entire prefill workspace belongs to lane 0.
+ * Four concurrent projections each use up to 16 rows (32 half rows for
+ * split-precision dense weights), well inside a quarter of that arena. */
+static __half *projection_scratch(OcMuseGpu *g, unsigned lane)
+{
+    constexpr unsigned stride = OC_MUSE_MAX_CHUNK / 4;
+    static_assert(stride >= 2 * OC_MUSE_DRAFT_ROWS);
+    return reinterpret_cast<__half *>(g->d_xl_scratch) + lane * stride * OC_MUSE_MAX_K;
+}
+
 static OcError muse_gemm_exl3(OcMuseGpu *g, const OcCudaExl3Mat *w,
                               const float *in, size_t in_stride,
-                              float *out, size_t out_stride, size_t M)
+                              float *out, size_t out_stride, size_t M,
+                              cudaStream_t stream = nullptr, unsigned lane = 0)
 {
     if (M == 0 || M > OC_MUSE_MAX_CHUNK) return OC_ERR_INVALID_ARG;
     return oc_cuda_exl3_gemm_a16(w, in, in_stride, out, out_stride,
-                                 (unsigned)M, g->d_xl_scratch);
+                                 (unsigned)M, projection_scratch(g, lane), stream);
 }
 
 static OcError draft_gemm(OcMuseGpu *g, const float *in, size_t in_stride,
                           const DraftLinear &w, float *out, size_t out_stride,
-                          size_t M, size_t N, size_t K)
+                          size_t M, size_t N, size_t K,
+                          cudaStream_t stream = nullptr, unsigned lane = 0)
 {
-    if (w.xl.trellis) return muse_gemm_exl3(g, &w.xl, in, in_stride, out, out_stride, M);
+    if (w.xl.trellis)
+        return muse_gemm_exl3(g, &w.xl, in, in_stride, out, out_stride, M, stream, lane);
     if (K % 128 || K > OC_MUSE_MAX_K || N % 16 || M > OC_MUSE_DRAFT_ROWS)
         return OC_ERR_MODEL;
     DraftWeights tiles = {reinterpret_cast<const uint4 *>(w.dense), (unsigned)K};
     unsigned groups = M <= 8 ? 1 : 2;
-    uint4 *scratch = reinterpret_cast<uint4 *>(g->d_xl_scratch);
-    muse_mma::prepare<<<K / 128 * groups, 256>>>(in, in_stride, scratch, M, groups);
-    muse_mma::run(tiles, out, out_stride, M, N, K, scratch, 0);
+    uint4 *scratch = reinterpret_cast<uint4 *>(projection_scratch(g, lane));
+    muse_mma::prepare<<<K / 128 * groups, 256, 0, stream>>>(in, in_stride, scratch, M, groups);
+    muse_mma::run(tiles, out, out_stride, M, N, K, scratch, stream);
     return cudaGetLastError() == cudaSuccess ? OC_OK : OC_ERR_BACKEND;
 }
 
 /* ─── target forward ────────────────────────────────────────────────────── */
 
+/* Record independent projections as parallel branches of a single graph.
+ * Capture events express dependencies; none are needed during replay. */
+struct ProjectionStreams {
+    cudaStream_t streams[4] = {};
+    cudaEvent_t events[4] = {};
+
+    OcError init() {
+        for (unsigned i = 0; i < 4; ++i) {
+            CUCHK(cudaStreamCreateWithFlags(&streams[i], cudaStreamNonBlocking));
+            CUCHK(cudaEventCreateWithFlags(&events[i], cudaEventDisableTiming));
+        }
+        return OC_OK;
+    }
+
+    ~ProjectionStreams() {
+        for (unsigned i = 0; i < 4; ++i) {
+            if (events[i]) cudaEventDestroy(events[i]);
+            if (streams[i]) cudaStreamDestroy(streams[i]);
+        }
+    }
+
+    OcError fork(unsigned n) {
+        CUCHK(cudaEventRecord(events[0], streams[0]));
+        for (unsigned i = 1; i < n; ++i)
+            CUCHK(cudaStreamWaitEvent(streams[i], events[0], 0));
+        return OC_OK;
+    }
+
+    OcError join(unsigned n) {
+        for (unsigned i = 1; i < n; ++i) {
+            CUCHK(cudaEventRecord(events[i], streams[i]));
+            CUCHK(cudaStreamWaitEvent(streams[0], events[i], 0));
+        }
+        return OC_OK;
+    }
+};
+
+/* Empty causal splits have zero mass. Round up to amortize graph
+ * construction without changing the 128/512-key reduction boundary. */
+template<class Record>
+static OcError replay(MuseGraph &cached, unsigned kmax, Record record)
+{
+    const unsigned bucket = kmax | (graph_splits * attn_span(kmax + 1) - 1);
+    if (!cached.exec || bucket != cached.bucket) {
+        if (cached.exec) {
+            CUCHK(cudaGraphExecDestroy(cached.exec));
+            cached.exec = nullptr;
+        }
+        ProjectionStreams group;
+        OcError e = group.init();
+        if (e != OC_OK) return e;
+        cudaStream_t stream = group.streams[0];
+        CUCHK(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal));
+        e = record(bucket, &group);
+        cudaGraph_t graph = nullptr;
+        cudaError_t end = cudaStreamEndCapture(stream, &graph);
+        if (end != cudaSuccess || e != OC_OK) {
+            if (graph) cudaGraphDestroy(graph);
+            return e != OC_OK ? e : OC_ERR_BACKEND;
+        }
+        cudaError_t rc = cudaGraphInstantiate(&cached.exec, graph, nullptr, nullptr, 0);
+        cudaGraphDestroy(graph);
+        CUCHK(rc);
+        cached.bucket = bucket;
+    }
+    CUCHK(cudaGraphLaunch(cached.exec, nullptr));
+    return OC_OK;
+}
+
+static OcError target_layers(OcMuseGpu *g, size_t rows, bool capture, size_t logit_rows,
+                              unsigned kmax, const muse_tree::Path *paths, ProjectionStreams *group);
+
 static OcError muse_forward_chunk(OcMuseGpu *g, const uint32_t *tokens,
-                                  const int64_t *pos_h, size_t rows,
-                                  bool capture, size_t logit_rows)
+                                  int64_t pos0, size_t rows,
+                                  bool capture, size_t logit_rows,
+                                  const muse_tree::Layout *layout)
 {
     if (rows == 0 || rows > OC_MUSE_MAX_CHUNK) return OC_ERR_INVALID_ARG;
+    const size_t D = g->D;
+    const unsigned threads = 256;
+
+    static_assert(sizeof(muse_tree::Layout) <= OC_MUSE_MAX_CHUNK * sizeof(int64_t));
+    const muse_tree::Path *paths = nullptr;
+    if (layout) {
+        CUCHK(cudaMemcpy(g->d_pos, layout, sizeof(*layout), cudaMemcpyHostToDevice));
+        paths = reinterpret_cast<muse_tree::Layout *>(g->d_pos)->path;
+    } else {
+        int64_t pos_h[OC_MUSE_MAX_CHUNK];
+        for (size_t r = 0; r < rows; ++r) pos_h[r] = pos0 + (int64_t)r;
+        CUCHK(cudaMemcpy(g->d_pos, pos_h, rows * sizeof(int64_t), cudaMemcpyHostToDevice));
+    }
+    for (size_t r = 0; r < rows; r++)
+        if (tokens[r] >= g->vocab) return OC_ERR_INVALID_ARG;
+    /* Reuse the output IDs until the final projection overwrites them. */
+    CUCHK(cudaMemcpy(g->d_argmax, tokens, rows * sizeof(uint32_t), cudaMemcpyHostToDevice));
+    k_embed_gather<<<dim3(6, rows), 256>>>(g->d_emb, g->d_argmax, g->d_x, D);
+    k_rmsnorm_plain<<<rows, threads>>>(g->d_x, g->d_x, g->eps, D);
+
+    const unsigned kmax = (unsigned)(pos0 + rows - 1);  // physical extent, not depth
+    if (!paths || rows != OC_MUSE_DRAFT_ROWS)
+        return target_layers(g, rows, capture, logit_rows, kmax, paths, nullptr);
+
+    /* Only the fixed-size verifier is captured. Positions and ancestry
+     * are read from persistent device storage, not baked into the graph. */
+    return replay(g->verify_graph, kmax, [&](unsigned bucket, ProjectionStreams *group) {
+        return target_layers(g, rows, true, rows, bucket, paths, group);
+    });
+}
+
+static OcError target_layers(OcMuseGpu *g, size_t rows, bool capture, size_t logit_rows,
+                              unsigned kmax, const muse_tree::Path *paths, ProjectionStreams *group)
+{
+    cudaStream_t stream = group ? group->streams[0] : nullptr;
     const size_t D = g->D, n_head = g->n_head, n_kv = g->n_kv, hd = g->hd;
     const size_t qn = n_head * hd, kvn = n_kv * hd, n_ff = g->n_ff;
     const unsigned threads = 256;
-
-    CUCHK(cudaMemcpy(g->d_pos, pos_h, rows * sizeof(int64_t),
-                     cudaMemcpyHostToDevice));
-    for (size_t r = 0; r < rows; r++) {
-        if (tokens[r] >= g->vocab) return OC_ERR_INVALID_ARG;
-        k_embed_gather<<<6, 256>>>(g->d_emb, tokens[r], g->d_x + r * D, D);
-    }
-    k_rmsnorm_plain<<<rows, threads>>>(g->d_x, g->d_x, g->eps, D);
-
+    auto project = [&](unsigned i, const OcCudaExl3Mat *w, float *out, size_t width) {
+        return muse_gemm_exl3(g, w, g->d_normed, D, out, width, rows,
+                              group ? group->streams[i] : nullptr, group ? i : 0);
+    };
     for (uint32_t l = 0; l < g->n_layer; l++) {
         MuseLayerDev *ld = &g->layers[l];
-        k_rmsnorm_w<<<rows, threads>>>(g->d_x, ld->attn_norm, g->d_normed, g->eps, D);
-        OcError e = muse_gemm_exl3(g, &ld->q, g->d_normed, D, g->d_q, qn, rows);
+        k_rmsnorm_w<<<rows, threads, 0, stream>>>(g->d_x, ld->attn_norm, g->d_normed, g->eps, D);
+        if (group && group->fork(4) != OC_OK) return OC_ERR_BACKEND;
+        OcError e = project(0, &ld->q, g->d_q, qn);
         if (e != OC_OK) return e;
-        e = muse_gemm_exl3(g, &ld->k, g->d_normed, D, g->d_k, kvn, rows);
+        e = project(1, &ld->k, g->d_k, kvn);
         if (e != OC_OK) return e;
-        e = muse_gemm_exl3(g, &ld->v, g->d_normed, D, g->d_v, kvn, rows);
+        e = project(2, &ld->v, g->d_v, kvn);
         if (e != OC_OK) return e;
-        e = muse_gemm_exl3(g, &ld->gate, g->d_normed, D, g->d_gate, qn, rows);
+        e = project(3, &ld->gate, g->d_gate, qn);
         if (e != OC_OK) return e;
+        if (group && group->join(4) != OC_OK) return OC_ERR_BACKEND;
 
         const bool rope = !g->rope_swa_only || ld->ring;
-        k_qk_norm_rope<<<(unsigned)(rows * (n_head + n_kv)), 128>>>(
+        k_qk_norm_rope<<<(unsigned)(rows * (n_head + n_kv)), 128, 0, stream>>>(
             g->d_q, g->d_k, rows, (uint32_t)n_head, (uint32_t)n_kv,
             (uint32_t)hd, g->d_pos, g->rope_theta, g->eps, rope);
 
-        k_kv_write<<<dim3((unsigned)((kvn + 255) / 256), (unsigned)rows), 256>>>(
+        k_kv_write<<<dim3((unsigned)((kvn + 255) / 256), (unsigned)rows), 256, 0, stream>>>(
             ld->k_cache, ld->v_cache, ld->slot_pos, g->d_k, g->d_v, g->d_pos,
             ld->kv_cap, rows, (uint32_t)n_kv, (uint32_t)hd, ld->ring);
 
-        int64_t kmax = pos_h[rows - 1];
         attention(
             g->d_q, ld->k_cache, ld->v_cache, g->d_attn, g->d_pos,
             ld->slot_pos, rows, ld->kv_cap, (uint32_t)n_head, (uint32_t)n_kv,
             (uint32_t)hd, ld->ring ? g->window : 0, 0, kmax, ld->ring, false,
-            g->attn_scale, g->d_partial);
+            g->attn_scale, g->d_partial, paths, stream);
 
-        k_sigmoid_gate_mul<<<(unsigned)((rows * qn + 255) / 256), 256>>>(
+        k_sigmoid_gate_mul<<<(unsigned)((rows * qn + 255) / 256), 256, 0, stream>>>(
             g->d_attn, g->d_gate, rows * qn);
 
-        e = muse_gemm_exl3(g, &ld->o, g->d_attn, qn, g->d_proj, D, rows);
+        e = muse_gemm_exl3(g, &ld->o, g->d_attn, qn, g->d_proj, D, rows, stream);
         if (e != OC_OK) return e;
-        k_rmsnorm_w<<<rows, threads>>>(g->d_proj, ld->post_attn_norm,
+        k_rmsnorm_w<<<rows, threads, 0, stream>>>(g->d_proj, ld->post_attn_norm,
                                         g->d_proj, g->post_eps, D);
-        k_muse_residual_add<<<(unsigned)((rows * D + 255) / 256), 256>>>(
+        k_muse_residual_add<<<(unsigned)((rows * D + 255) / 256), 256, 0, stream>>>(
             g->d_x, g->d_proj, rows * D);
 
-        k_rmsnorm_w<<<rows, threads>>>(g->d_x, ld->ffn_norm, g->d_normed, g->eps, D);
-        e = muse_gemm_exl3(g, &ld->ffn_gate, g->d_normed, D,
-                           g->d_ffn_gate, n_ff, rows);
+        k_rmsnorm_w<<<rows, threads, 0, stream>>>(g->d_x, ld->ffn_norm, g->d_normed, g->eps, D);
+        if (group && group->fork(2) != OC_OK) return OC_ERR_BACKEND;
+        e = project(0, &ld->ffn_gate, g->d_ffn_gate, n_ff);
         if (e != OC_OK) return e;
-        e = muse_gemm_exl3(g, &ld->ffn_up, g->d_normed, D,
-                           g->d_ffn_up, n_ff, rows);
+        e = project(1, &ld->ffn_up, g->d_ffn_up, n_ff);
         if (e != OC_OK) return e;
-        k_silu_mul<<<(unsigned)((rows * n_ff + 255) / 256), 256>>>(
+        if (group && group->join(2) != OC_OK) return OC_ERR_BACKEND;
+        k_silu_mul<<<(unsigned)((rows * n_ff + 255) / 256), 256, 0, stream>>>(
             g->d_ffn_gate, g->d_ffn_up, rows * n_ff);
         e = muse_gemm_exl3(g, &ld->ffn_down, g->d_ffn_gate, n_ff,
-                           g->d_proj, D, rows);
+                           g->d_proj, D, rows, stream);
         if (e != OC_OK) return e;
-        k_rmsnorm_w<<<rows, threads>>>(g->d_proj, ld->post_ffn_norm,
+        k_rmsnorm_w<<<rows, threads, 0, stream>>>(g->d_proj, ld->post_ffn_norm,
                                         g->d_proj, g->post_eps, D);
-        k_muse_residual_add<<<(unsigned)((rows * D + 255) / 256), 256>>>(
+        k_muse_residual_add<<<(unsigned)((rows * D + 255) / 256), 256, 0, stream>>>(
             g->d_x, g->d_proj, rows * D);
 
         if (capture) {
@@ -1009,7 +1186,7 @@ static OcError muse_forward_chunk(OcMuseGpu *g, const uint32_t *tokens,
                 CUCHK(cudaMemcpy2DAsync(g->d_taps_row + ti * D,
                                         g->n_taps * D * sizeof(float), g->d_x,
                                         D * sizeof(float), D * sizeof(float),
-                                        rows, cudaMemcpyDeviceToDevice));
+                                        rows, cudaMemcpyDeviceToDevice, stream));
             }
         }
     }
@@ -1017,13 +1194,13 @@ static OcError muse_forward_chunk(OcMuseGpu *g, const uint32_t *tokens,
     if (logit_rows) {
         const float *x = g->d_x + (rows - logit_rows) * D;
         rows = logit_rows;
-        k_rmsnorm_w<<<rows, threads>>>(x, g->d_final_norm, g->d_normed, g->eps, D);
+        k_rmsnorm_w<<<rows, threads, 0, stream>>>(x, g->d_final_norm, g->d_normed, g->eps, D);
         OcError e = muse_gemm_exl3(g, &g->lm_head, g->d_normed, D,
-                                   g->d_logits, g->vocab_pad, rows);
+                                   g->d_logits, g->vocab_pad, rows, stream);
         if (e != OC_OK) return e;
-        k_logit_finish<<<(unsigned)((rows * g->vocab_pad + 255) / 256), 256>>>(
+        k_logit_finish<<<(unsigned)((rows * g->vocab_pad + 255) / 256), 256, 0, stream>>>(
             g->d_logits, rows * g->vocab_pad, g->logit_scale, g->softcap);
-        k_argmax_rows<<<(unsigned)rows, 256>>>(
+        k_argmax_rows<<<(unsigned)rows, 256, 0, stream>>>(
             g->d_logits, g->vocab, g->vocab_pad, rows, g->d_argmax);
     }
     return OC_OK;
@@ -1035,7 +1212,7 @@ static OcError muse_forward_chunk(OcMuseGpu *g, const uint32_t *tokens,
  * keeps a sorted top-K over its stride slice, then the block merges by
  * repeatedly taking the global max and invalidating it. Writes values and
  * indices to [row, k]. */
-#define XL_TOPK 16
+constexpr int XL_TOPK = muse_tree::width;
 __global__ void k_topk_rows(const float *logits, size_t n, size_t pad,
                             size_t rows, float *out_v, int32_t *out_i)
 {
@@ -1090,42 +1267,29 @@ __global__ void k_topk_rows(const float *logits, size_t n, size_t pad,
     }
 }
 
-/* Selector walk: sequential over positions (predecessor chaining), one block.
- * unary/cand: [n_pos, 16] on device. proj_h: [n_pos, rank]. Codebooks
- * pred/succ: [vocab, rank] f16. Writes chosen token ids to out[0..n_pos). */
-__global__ void k_selector_walk(const float *unary, const int32_t *cand,
-                                const float *proj_h, const __half *pred_cb,
-                                const __half *succ_cb, uint32_t anchor,
-                                uint32_t n_pos, uint32_t rank,
-                                int32_t *out_tokens)
+/* Score all predecessor/current pairs in parallel. For the first position
+ * only the anchor is a valid predecessor. Each warp reduces one edge using
+ * the same dot-product order as the original single-path selector. */
+static __global__ void k_selector_scores(const float *unary, const int32_t *cand,
+                                          const float *proj_h, const __half *pred_cb,
+                                          const __half *succ_cb, uint32_t anchor,
+                                          uint32_t rank, muse_tree::Lattice *lattice)
 {
-    const unsigned tid = threadIdx.x;
-    if (tid >= 32) return;
-    uint32_t pred = anchor;
-    for (uint32_t p = 0; p < n_pos; p++) {
-        const __half *A = pred_cb + (size_t)pred * rank;
-        const float *h = proj_h + (size_t)p * rank;
-        float best = -INFINITY; uint32_t best_tok = 0;
-        for (unsigned c = 0; c < XL_TOPK; c++) {
-            uint32_t tok = (uint32_t)cand[p * XL_TOPK + c];
-            const __half *B = succ_cb + (size_t)tok * rank;
-            float s = 0.0f;
-            for (uint32_t d = tid; d < rank; d += 32u)
-                s += __half2float(A[d]) * h[d] * __half2float(B[d]);
-            #pragma unroll
-            for (int off = 16; off > 0; off >>= 1)
-                s += __shfl_down_sync(0xffffffffu, s, off);
-            if (tid == 0u) {
-                s += unary[p * XL_TOPK + c];
-                if (s > best) { best = s; best_tok = tok; }
-            }
-        }
-        if (tid == 0u) {
-            out_tokens[p] = (int32_t)best_tok;
-            pred = best_tok;
-        }
-        pred = (uint32_t)__shfl_sync(0xffffffffu, pred, 0);
-        __syncwarp();
+    const unsigned p = blockIdx.y, prev = blockIdx.x;
+    if (!p && prev) return;
+    const unsigned c = threadIdx.x / 32, lane = threadIdx.x % 32;
+    const unsigned pred = p ? cand[(p - 1) * XL_TOPK + prev] : anchor;
+    const unsigned tok = cand[p * XL_TOPK + c];
+    const __half *a = pred_cb + (size_t)pred * rank;
+    const __half *b = succ_cb + (size_t)tok * rank;
+    const float *h = proj_h + (size_t)p * rank;
+    float s = 0;
+    for (unsigned i = lane; i < rank; i += 32)
+        s += __half2float(a[i]) * h[i] * __half2float(b[i]);
+    s = mwarp_sum(s);
+    if (!lane) {
+        if (!prev) lattice->token[p][c] = tok;
+        lattice->score[p][prev][c] = s + unary[p * XL_TOPK + c];
     }
 }
 
@@ -1185,120 +1349,137 @@ static OcError draft_build_ctx_batch(OcMuseGpu *g, int64_t p0, size_t rows)
     return cudaGetLastError() == cudaSuccess ? OC_OK : OC_ERR_BACKEND;
 }
 
-static OcError draft_propose(OcMuseGpu *g, uint32_t anchor, int64_t start_pos,
-                             uint32_t *out_tokens, size_t block)
+static OcError draft_layers(OcMuseGpu *g, size_t block, unsigned kmax, ProjectionStreams *group)
 {
     OcMuseDraft *d = g->draft;
-    double tp0 = muse_now();
+    cudaStream_t stream = group ? group->streams[0] : nullptr;
     const size_t H = d->H, hd = d->hd;
     const size_t n_head = d->n_head, n_kv = d->n_kv, kvn = n_kv * hd;
     const size_t inter = d->inter;
     const size_t groups = d->groups, gsize = d->gsize, ksz = d->ksz;
-
-    /* noise rows: [anchor, mask, ..., mask] */
-    k_embed_gather<<<6, 256>>>(g->d_emb, anchor, d->d_hidden, H);
-    for (size_t i = 1; i < block; i++)
-        k_embed_gather<<<6, 256>>>(g->d_emb, d->mask_token,
-                                   d->d_hidden + i * H, H);
-    int64_t pos_h[OC_MUSE_MAX_CHUNK];
-    for (size_t i = 0; i < block; i++) pos_h[i] = start_pos + (int64_t)i;
-    CUCHK(cudaMemcpy(d->d_pos, pos_h, block * sizeof(int64_t),
-                     cudaMemcpyHostToDevice));
+    auto project = [&](unsigned i, const DraftLinear &w, float *out, size_t width) {
+        return draft_gemm(g, d->d_conv_out, H, w, out, width, block, width, H,
+                          group ? group->streams[i] : nullptr, group ? i : 0);
+    };
 
     for (uint32_t l = 0; l < d->n_layer; l++) {
         MuseDraftLayer *L = &d->layers[l];
         /* input norm */
-        k_rmsnorm_w<<<block, 256>>>(d->d_hidden, L->input_norm, d->d_normed, d->eps, H);
+        k_rmsnorm_w<<<block, 256, 0, stream>>>(d->d_hidden, L->input_norm, d->d_normed, d->eps, H);
         /* conv prepare: dynamic kernels + tap-0 conv */
         OcError e = draft_gemm(g, d->d_normed, H, L->aconv_proj,
                                   d->d_conv_dyn, 2 * ksz * groups, block,
-                                  2 * ksz * groups, H);
+                                  2 * ksz * groups, H, stream);
         if (e != OC_OK) return e;
         size_t total_h = block * H;
-        k_dynconv<<<(unsigned)((total_h + 255) / 256), 256>>>(
+        k_dynconv<<<(unsigned)((total_h + 255) / 256), 256, 0, stream>>>(
             d->d_normed, d->d_conv_dyn, L->aconv_base,
             d->d_conv_out, block, H, groups, gsize, ksz, 0);
         /* q/k/v of conv'd hidden */
-        e = draft_gemm(g, d->d_conv_out, H, L->q, d->d_q, n_head * hd,
-                          block, n_head * hd, H);
+        if (group && group->fork(3) != OC_OK) return OC_ERR_BACKEND;
+        e = project(0, L->q, d->d_q, n_head * hd);
         if (e != OC_OK) return e;
-        e = draft_gemm(g, d->d_conv_out, H, L->k, d->d_k, kvn, block, kvn, H);
+        e = project(1, L->k, d->d_k, kvn);
         if (e != OC_OK) return e;
-        e = draft_gemm(g, d->d_conv_out, H, L->v, d->d_v, kvn, block, kvn, H);
+        e = project(2, L->v, d->d_v, kvn);
         if (e != OC_OK) return e;
+        if (group && group->join(3) != OC_OK) return OC_ERR_BACKEND;
         /* q_norm + RoPE on q; k_norm + RoPE on k_noise */
-        k_qk_norm_rope_w<<<(unsigned)(block * (n_head + n_kv)), 128>>>(
+        k_qk_norm_rope_w<<<(unsigned)(block * (n_head + n_kv)), 128, 0, stream>>>(
             d->d_q, d->d_k, block, block, n_head, n_kv, hd,
             L->q_norm, L->k_norm, d->d_pos, d->d_pos, d->rope_theta, d->eps, true);
         /* write noise K/V into the ring */
-        k_kv_write<<<dim3((unsigned)((kvn + 255) / 256), (unsigned)block), 256>>>(
+        k_kv_write<<<dim3((unsigned)((kvn + 255) / 256), (unsigned)block), 256, 0, stream>>>(
             L->k_cache, L->v_cache, L->slot_pos, d->d_k, d->d_v, d->d_pos,
             d->kv_cap, block, d->n_kv, d->hd, true);
         /* attention over ring: kp range [start - window + 1, start + block - 1] */
-        int64_t kmin = start_pos - (int64_t)d->window + 1;
-        if (kmin < 0) kmin = 0;
-        int64_t kmax = start_pos + (int64_t)block - 1;
+        unsigned kmin = kmax + 1 > d->window + block - 1
+                      ? kmax + 1 - (d->window + block - 1) : 0;
         attention(
             d->d_q, L->k_cache, L->v_cache, d->d_attn, d->d_pos, L->slot_pos,
             block, L->kv_cap, (uint32_t)n_head, (uint32_t)n_kv, (uint32_t)hd,
-            d->window, kmin, kmax, true, true, rsqrtf((float)hd), g->d_partial);
+            d->window, kmin, kmax, true, true, rsqrtf((float)hd), g->d_partial, nullptr, stream);
         /* o_proj */
         e = draft_gemm(g, d->d_attn, n_head * hd, L->o, d->d_proj, H, block,
-                          H, n_head * hd);
+                          H, n_head * hd, stream);
         if (e != OC_OK) return e;
         /* conv finish (tap 1) + residual */
-        k_dynconv<<<(unsigned)((total_h + 255) / 256), 256>>>(
+        k_dynconv<<<(unsigned)((total_h + 255) / 256), 256, 0, stream>>>(
             d->d_proj, d->d_conv_dyn, L->aconv_base,
             d->d_conv_out, block, H, groups, gsize, ksz, 1);
-        k_muse_residual_add<<<(unsigned)((total_h + 255) / 256), 256>>>(
+        k_muse_residual_add<<<(unsigned)((total_h + 255) / 256), 256, 0, stream>>>(
             d->d_hidden, d->d_conv_out, total_h);
         /* MLP */
-        k_rmsnorm_w<<<block, 256>>>(d->d_hidden, L->post_norm, d->d_normed, d->eps, H);
+        k_rmsnorm_w<<<block, 256, 0, stream>>>(d->d_hidden, L->post_norm, d->d_normed, d->eps, H);
         e = draft_gemm(g, d->d_normed, H, L->mconv_proj, d->d_conv_dyn,
-                          2 * ksz * groups, block, 2 * ksz * groups, H);
+                          2 * ksz * groups, block, 2 * ksz * groups, H, stream);
         if (e != OC_OK) return e;
-        k_dynconv<<<(unsigned)((total_h + 255) / 256), 256>>>(
+        k_dynconv<<<(unsigned)((total_h + 255) / 256), 256, 0, stream>>>(
             d->d_normed, d->d_conv_dyn, L->mconv_base,
             d->d_conv_out, block, H, groups, gsize, ksz, 0);
-        e = draft_gemm(g, d->d_conv_out, H, L->mlp_gate, d->d_up, inter,
-                          block, inter, H);
+        if (group && group->fork(2) != OC_OK) return OC_ERR_BACKEND;
+        e = project(0, L->mlp_gate, d->d_up, inter);
         if (e != OC_OK) return e;
-        e = draft_gemm(g, d->d_conv_out, H, L->mlp_up, d->d_gu, inter,
-                          block, inter, H);
+        e = project(1, L->mlp_up, d->d_gu, inter);
         if (e != OC_OK) return e;
-        k_silu_mul<<<(unsigned)((block * inter + 255) / 256), 256>>>(
+        if (group && group->join(2) != OC_OK) return OC_ERR_BACKEND;
+        k_silu_mul<<<(unsigned)((block * inter + 255) / 256), 256, 0, stream>>>(
             d->d_up, d->d_gu, block * inter);
         e = draft_gemm(g, d->d_up, inter, L->mlp_down, d->d_proj, H, block,
-                          H, inter);
+                          H, inter, stream);
         if (e != OC_OK) return e;
-        k_dynconv<<<(unsigned)((total_h + 255) / 256), 256>>>(
+        k_dynconv<<<(unsigned)((total_h + 255) / 256), 256, 0, stream>>>(
             d->d_proj, d->d_conv_dyn, L->mconv_base,
             d->d_conv_out, block, H, groups, gsize, ksz, 1);
-        k_muse_residual_add<<<(unsigned)((total_h + 255) / 256), 256>>>(
+        k_muse_residual_add<<<(unsigned)((total_h + 255) / 256), 256, 0, stream>>>(
             d->d_hidden, d->d_conv_out, total_h);
     }
     /* final norm on block rows */
-    k_rmsnorm_w<<<block, 256>>>(d->d_hidden, d->norm, d->d_hidden, d->eps, H);
+    k_rmsnorm_w<<<block, 256, 0, stream>>>(d->d_hidden, d->norm, d->d_hidden, d->eps, H);
     /* draft logits via target lm_head on rows 1..block-1 */
     const size_t n_draft = block - 1;
     OcError e = muse_gemm_exl3(g, &g->lm_head, d->d_hidden + H, H,
-                               d->d_logits, g->vocab_pad, n_draft);
+                               d->d_logits, g->vocab_pad, n_draft, stream);
     if (e != OC_OK) return e;
     if (d->out_mult != 1.0f || d->softcap > 0)
-        k_logit_finish<<<(unsigned)((n_draft * g->vocab_pad + 255) / 256), 256>>>(
+        k_logit_finish<<<(unsigned)((n_draft * g->vocab_pad + 255) / 256), 256, 0, stream>>>(
             d->d_logits, n_draft * g->vocab_pad, d->out_mult, d->softcap);
     /* top-16 candidates per row */
-    k_topk_rows<<<(unsigned)n_draft, 256>>>(
+    k_topk_rows<<<(unsigned)n_draft, 256, 0, stream>>>(
         d->d_logits, g->vocab, g->vocab_pad, n_draft, d->h_unary_dev, d->h_cand_dev);
     /* hidden projection for the selector */
-    e = draft_gemm(g, d->d_hidden + H, H, d->hidden_proj, d->d_proj_h, d->rank,
-                      n_draft, d->rank, H);
+    return draft_gemm(g, d->d_hidden + H, H, d->hidden_proj, d->d_proj_h, d->rank,
+                      n_draft, d->rank, H, stream);
+}
+
+static OcError draft_propose(OcMuseGpu *g, uint32_t anchor, int64_t start_pos,
+                             muse_tree::Lattice *lattice, size_t block)
+{
+    OcMuseDraft *d = g->draft;
+    double tp0 = muse_now();
+    int64_t pos_h[OC_MUSE_DRAFT_ROWS];
+    for (size_t i = 0; i < block; i++) pos_h[i] = start_pos + (int64_t)i;
+    CUCHK(cudaMemcpy(d->d_pos, pos_h, block * sizeof(int64_t), cudaMemcpyHostToDevice));
+    k_embed_gather<<<dim3(6, block), 256>>>(g->d_emb, nullptr, d->d_hidden, d->H,
+                                           anchor, d->mask_token);
+    unsigned kmax = (unsigned)pos_h[block - 1];
+    OcError e;
+    if (block == OC_MUSE_DRAFT_ROWS && start_pos >= 32 &&
+        d->kv_cap > 32 && d->n_head / d->n_kv <= 16) {
+        /* The draft ring stops growing, so its graph can be reused even
+         * as the target global attention expands into the next bucket. */
+        e = replay(d->graph, min(kmax, (unsigned)d->kv_cap - 1),
+                   [&](unsigned bucket, ProjectionStreams *group) {
+                       return draft_layers(g, block, bucket, group);
+                   });
+    } else {
+        e = draft_layers(g, block, kmax, nullptr);
+    }
     if (e != OC_OK) return e;
-    k_selector_walk<<<1, 32>>>(
+    k_selector_scores<<<dim3(XL_TOPK, block - 1), XL_TOPK * 32>>>(
         d->h_unary_dev, d->h_cand_dev, d->d_proj_h, d->pred_cb, d->succ_cb,
-        anchor, (uint32_t)n_draft, (uint32_t)d->rank, (int32_t *)d->d_out_tokens_dev);
-    CUCHK(cudaMemcpy(out_tokens, d->d_out_tokens_dev,
-                     n_draft * sizeof(uint32_t), cudaMemcpyDeviceToHost));
+        anchor, d->rank, d->d_lattice);
+    CUCHK(cudaMemcpy(lattice, d->d_lattice, sizeof(*lattice), cudaMemcpyDeviceToHost));
     if (muse_trace())
         oc_log(OC_LOG_INFO, "trace: draft propose %.2f ms", (muse_now() - tp0) * 1e3);
     return OC_OK;
@@ -1307,6 +1488,7 @@ static OcError draft_propose(OcMuseGpu *g, uint32_t anchor, int64_t start_pos,
 static void draft_free(OcMuseDraft *d)
 {
     if (!d) return;
+    if (d->graph.exec) cudaGraphExecDestroy(d->graph.exec);
     d->fc.release(); d->hidden_proj.release();
     cudaFree(d->hidden_norm); cudaFree(d->norm);
     cudaFree(d->pred_cb); cudaFree(d->succ_cb);
@@ -1326,7 +1508,8 @@ static void draft_free(OcMuseDraft *d)
     cudaFree(d->d_attn); cudaFree(d->d_gu); cudaFree(d->d_up);
     cudaFree(d->d_logits); cudaFree(d->d_proj_h);
     cudaFree(d->d_pos); cudaFree(d->d_taps_in);
-    cudaFree(d->h_unary_dev); cudaFree(d->h_cand_dev); cudaFree(d->d_out_tokens_dev);
+    cudaFree(d->h_unary_dev); cudaFree(d->h_cand_dev);
+    cudaFree(d->d_lattice);
 }
 
 /* Parse num_target_layer_ids from the draft config json. */
@@ -1532,7 +1715,8 @@ static OcError draft_load(OcMuseGpu *g, const char *dir)
     CUCHK(cudaMalloc(&d->d_pos, d->ctx_batch * sizeof(int64_t)));
     CUCHK(cudaMalloc(&d->h_unary_dev, block * XL_TOPK * sizeof(float)));
     CUCHK(cudaMalloc(&d->h_cand_dev, block * XL_TOPK * sizeof(int32_t)));
-    CUCHK(cudaMalloc(&d->d_out_tokens_dev, block * sizeof(uint32_t)));
+    CUCHK(cudaMalloc(&d->d_lattice, sizeof(muse_tree::Lattice)));
+    CUCHK(cudaMemset(d->d_lattice, 0, sizeof(muse_tree::Lattice)));
     d->kv_cap = d->window + d->block;
     oc_log(OC_LOG_INFO,
            "muse-gpu: DFlash2 draft loaded (%u layers, block %u, rank %u, "
@@ -1545,13 +1729,12 @@ static OcError draft_load(OcMuseGpu *g, const char *dir)
 
 /* Prefill requests zero or one logit row; verification needs every row. */
 static OcError target_forward_step(OcMuseGpu *g, const uint32_t *tokens,
-                                   int64_t pos0, size_t rows, size_t logit_rows)
+                                   int64_t pos0, size_t rows, size_t logit_rows,
+                                   const muse_tree::Layout *layout = nullptr)
 {
-    int64_t pos_h[OC_MUSE_MAX_CHUNK];
-    for (size_t r = 0; r < rows; r++) pos_h[r] = pos0 + (int64_t)r;
     const bool capture = g->draft != NULL;
     double t0 = muse_now();
-    OcError e = muse_forward_chunk(g, tokens, pos_h, rows, capture, logit_rows);
+    OcError e = muse_forward_chunk(g, tokens, pos0, rows, capture, logit_rows, layout);
     if (e != OC_OK) return e;
     if (muse_trace()) {
         cudaDeviceSynchronize();
@@ -1735,6 +1918,8 @@ static OcError muse_generate(OcMuseGpu *g, const OcTokenizer *tok,
         const size_t span = stats->produced >= spans.order ? spans.propose(block, remaining) : 0;
         size_t n = span ? span : (d ? d->block : 1);
         if (n > remaining) n = remaining;
+        muse_tree::Tree tree;
+        const muse_tree::Layout *layout = nullptr;
         if (!span && n > 1) {
             /* A long run of copies may have advanced past the draft ring. */
             if (pos >= d->window && cursor <= pos - d->window)
@@ -1746,15 +1931,42 @@ static OcError muse_generate(OcMuseGpu *g, const OcTokenizer *tok,
                 if (e != OC_OK) return e;
                 cursor += rows;
             }
-            OcError e = draft_propose(g, block[0], pos, block + 1, n);
+            muse_tree::Lattice lattice;
+            OcError e = draft_propose(g, block[0], pos, &lattice, n);
             if (e != OC_OK) return e;
+            /* The warp fallback needs contiguous history, as does a pass
+             * straddling a change in the attention reduction partition. */
+            if (pos >= 32 && g->n_head / g->n_kv <= 16 &&
+                (pos >= 2048 || pos + n <= 2048)) {
+                tree.build(lattice, pos, (unsigned)n, block);
+                n = tree.size;
+                layout = &tree.layout;
+            } else {
+                unsigned prev = 0;
+                for (unsigned i = 1; i < n; ++i) {
+                    const float *scores = lattice.score[i-1][prev];
+                    prev = 0;
+                    for (unsigned j = 1; j < XL_TOPK; ++j)
+                        if (scores[j] > scores[prev]) prev = j;
+                    block[i] = lattice.token[i-1][prev];
+                }
+            }
         }
-        OcError e = target_forward_step(g, block, pos, n, n);
+        OcError e = target_forward_step(g, block, pos, n, n, layout);
         if (e != OC_OK) return e;
         CUCHK(cudaMemcpy(pending, g->d_argmax, n * sizeof(uint32_t),
                          cudaMemcpyDeviceToHost));
-        count = 1;
-        while (count < n && pending[count - 1] == block[count]) ++count;
+        if (layout) {
+            muse_tree::Path path;
+            count = tree.follow(block, pending, &path);
+            if (path.row[count-1] != count-1) {
+                k_commit_path<<<2*g->n_layer+1, 256>>>(g->d_caches, pos, path, count);
+                CUCHK(cudaGetLastError());
+            }
+        } else {
+            count = 1;
+            while (count < n && pending[count - 1] == block[count]) ++count;
+        }
         pos += count;
         ++stats->rounds;
         from_span = span != 0;

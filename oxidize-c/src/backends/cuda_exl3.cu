@@ -146,7 +146,9 @@ static __global__ void project_a16(Trellis<FourBit> w, const uint2 *__restrict__
     unsigned lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
     unsigned nt = blockIdx.x * Tiles, g0 = blockIdx.y * Groups;
     float4 acc[Groups][Tiles] = {};
-    #pragma unroll 1
+    /* Overlap independent trellis loads on narrow verification tiles.
+     * Wide tiles already have enough work in flight per warp. */
+    #pragma unroll (FourBit && Groups <= 2 && Tiles == 1 ? 4 : 1)
     for (unsigned kt = warp; kt < K / 16; kt += 8) {
         uint4 a[Tiles];
         #pragma unroll
@@ -186,40 +188,42 @@ static __global__ void project_a16(Trellis<FourBit> w, const uint2 *__restrict__
 
 template<unsigned Groups, unsigned Tiles>
 static void project_half(const OcCudaExl3Mat *w, const float *x, size_t xs,
-                         float *y, size_t ys, unsigned rows, void *scratch)
+                         float *y, size_t ys, unsigned rows, void *scratch,
+                         cudaStream_t stream)
 {
     unsigned K = w->input_dim, N = w->output_dim;
     constexpr unsigned tile = Groups * 8;
     unsigned batches = (rows + tile - 1) / tile;
-    hadamard<true, true><<<dim3(K / 128, batches * tile), 32>>>(
+    hadamard<true, true><<<dim3(K / 128, batches * tile), 32, 0, stream>>>(
         x, xs, (const __half *)w->suh_h, rows, scratch, nullptr);
     dim3 grid(N / (16 * Tiles), batches);
     const unsigned *packed = (const unsigned *)w->trellis;
     if (w->bits_twice == 8)
-        project_a16<Groups, Tiles><<<grid, 256>>>(Trellis<true>{packed, N / 16, 8},
+        project_a16<Groups, Tiles><<<grid, 256, 0, stream>>>(Trellis<true>{packed, N / 16, 8},
                                                  (const uint2 *)scratch, y, rows, K, ys);
     else
-        project_a16<Groups, Tiles><<<grid, 256>>>(Trellis<false>{packed, N / 16, w->bits_twice},
+        project_a16<Groups, Tiles><<<grid, 256, 0, stream>>>(Trellis<false>{packed, N / 16, w->bits_twice},
                                                  (const uint2 *)scratch, y, rows, K, ys);
-    hadamard<false><<<dim3(N / 128, rows), 32>>>(
+    hadamard<false><<<dim3(N / 128, rows), 32, 0, stream>>>(
         y, ys, (const __half *)w->svh_h, rows, nullptr, y);
 }
 
 OcError oc_cuda_exl3_gemm_a16(const OcCudaExl3Mat *w, const float *in,
                                size_t xs, float *out, size_t ys,
-                               unsigned rows, void *scratch)
+                               unsigned rows, void *scratch, void *stream_v)
 {
+    cudaStream_t stream = (cudaStream_t)stream_v;
     if (!w || !w->trellis || !w->suh_h || !w->svh_h || !in || !out ||
         !rows || rows > 256 || !scratch || xs < w->input_dim || ys < w->output_dim ||
         !w->input_dim || !w->output_dim || w->input_dim % 128 || w->output_dim % 128)
         return OC_ERR_INVALID_ARG;
     unsigned b = w->bits_twice;
     if (w->codebook != 2 || b < 2 || b > 16 || ((b & 1u) && b > 7)) return OC_ERR_QUANT;
-    if (rows <= 8) project_half<1,1>(w, in, xs, out, ys, rows, scratch);
+    if (rows <= 8) project_half<1,1>(w, in, xs, out, ys, rows, scratch, stream);
     else if (rows <= 16 || w->output_dim <= 512)
-        project_half<2,1>(w, in, xs, out, ys, rows, scratch);
-    else if (rows <= 32) project_half<4,1>(w, in, xs, out, ys, rows, scratch);
-    else project_half<8,4>(w, in, xs, out, ys, rows, scratch);
+        project_half<2,1>(w, in, xs, out, ys, rows, scratch, stream);
+    else if (rows <= 32) project_half<4,1>(w, in, xs, out, ys, rows, scratch, stream);
+    else project_half<8,4>(w, in, xs, out, ys, rows, scratch, stream);
     return cudaGetLastError() == cudaSuccess ? OC_OK : OC_ERR_BACKEND;
 }
 
