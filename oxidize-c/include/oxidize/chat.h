@@ -2,8 +2,9 @@
  * chat.h — chat template formatting for OpenAI-compatible server.
  *
  * Renders OpenAI-style message arrays (role + content) into model-specific
- * prompt strings. Supports ChatML (Qwen/Mistral), Llama-3, Llama-2, and
- * Gemma formats. Auto-detected from architecture or specified via CLI.
+ * prompt strings. Supports ChatML (Qwen/Mistral), Llama-3, Llama-2, Gemma,
+ * K2-Horizon, and Muse Glimmer formats. Auto-detected from architecture or
+ * specified via CLI.
  */
 #ifndef OXIDIZE_CHAT_H
 #define OXIDIZE_CHAT_H
@@ -21,9 +22,10 @@ typedef enum {
     OC_CHAT_CHATML,              /* Qwen/Mistral: <|im_start|>role\n...   */
     OC_CHAT_LLAMA3,              /* Llama-3: <|start_header_id|>role...    */
     OC_CHAT_LLAMA2,              /* Llama-2: [INST] ... [/INST]           */
-    OC_CHAT_GEMMA,              /* Gemma: <start_of_turn>role\n...        */
-    OC_CHAT_PLAIN,              /* Plain text concatenation              */
-    OC_CHAT_K2,                 /* K2-Horizon: <|ifm|im_start|>role\n...  */
+    OC_CHAT_GEMMA,               /* Gemma: <start_of_turn>role\n...        */
+    OC_CHAT_PLAIN,               /* Plain text concatenation              */
+    OC_CHAT_K2,                  /* K2-Horizon: <|ifm|im_start|>role\n...  */
+    OC_CHAT_MUSE,                /* Muse Glimmer: <|start|>role<|message|> */
 } OcChatTemplate;
 
 /* Render a single message into the template buffer.
@@ -39,7 +41,13 @@ typedef enum {
  * Returns the number of bytes written (excluding NUL). Returns 0 on error
  * or truncation. Returns OC_CHAT_RENDER_SKIP when the template drops the
  * message (K2 roles other than system/user/assistant/tool) and there is
- * nothing to append; that is not an error. */
+ * nothing to append; that is not an error.
+ *
+ * OC_CHAT_MUSE renders one turn (`<|start|>role<|message|>content<|eot|>`,
+ * escaped so caller text cannot tokenize as structure) and never the
+ * generation prompt: its system preamble depends on the whole
+ * conversation, so callers that need one use oc_chat_render_messages. It
+ * skips roles the Muse template drops (`OC_CHAT_RENDER_SKIP`). */
 #define OC_CHAT_RENDER_SKIP ((size_t)-1)
 size_t oc_chat_render_message(OcChatTemplate template,
                               const char *role, const char *content,
@@ -55,7 +63,12 @@ size_t oc_chat_render_message(OcChatTemplate template,
  *   out      : output buffer
  *   out_cap  : capacity
  *
- * Returns bytes written (excluding NUL). */
+ * Returns bytes written (excluding NUL). OC_CHAT_MUSE also renders the
+ * system preamble first (identity, knowledge cutoff, current date,
+ * instructions from a leading system/developer message, reasoning
+ * strength, valid recipients) and appends the generation prompt
+ * (`<|start|>assistant`) after the last message; it is BOS-free, so encode
+ * with OC_TOK_ADD_BOS. */
 size_t oc_chat_render_messages(OcChatTemplate template,
                                const char * const *roles,
                                const char * const *contents,

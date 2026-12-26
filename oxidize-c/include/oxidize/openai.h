@@ -33,6 +33,8 @@
 #include "oxidize/scheduler.h"
 #include "oxidize/tokenizer.h"
 
+struct OcMuseGpu;
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -56,6 +58,9 @@ typedef struct OcOpenaiState {
     OcSchedConfig  sched;
     OcKvCacheType  kv_type;
     bool           kv_set;     /* true when kv_type is an explicit choice */
+    /* Muse Glimmer CUDA engine (native EXL3 + DFlash2); non-NULL routes
+     * generation here instead of the CPU OcLlamaSession path. */
+    struct OcMuseGpu *muse;
 } OcOpenaiState;
 
 /* ─── Operational endpoints ───────────────────────────────────────────────
@@ -93,6 +98,56 @@ bool oc_openai_stream_authorize(const OcHttpRequest *req, int *out_status,
 
 /* Convenience: build a JSON error response body (malloc'd, caller frees). */
 char *oc_openai_error_json(const char *message, const char *type);
+
+/* ─── Muse answer shaping ────────────────────────────────────────────────
+ *
+ * The native Muse Glimmer checkpoint answers in a multi-message turn format:
+ * it emits `<|start|>assistant to=<recipient><|message|>`, may reason in
+ * private `to=self` messages (each closed by `<|eom|>`), and finally answers
+ * with `to=user` closed by `<|eot|>`. An OpenAI-compatible reply exposes only
+ * the answer text, so this filter drops everything before the answer header
+ * and stops at the turn end. It is incremental (markers may span decoded
+ * deltas and only a marker-sized tail is held back) and is shared by the
+ * server and the CLI.
+ *
+ * When no answer header ever appears (a plain text completion) the buffered
+ * text is returned verbatim at flush. A `to=user` message is emitted as soon
+ * as it arrives (only a possible turn-end marker is held back); a private
+ * message that is cut off by max_tokens is dropped, never emitted.
+ */
+typedef struct OcMuseAnswerStream {
+    char  *carry;        /* bytes not yet classified (owned)          */
+    size_t carry_len;
+    size_t carry_cap;
+    bool   done;         /* turn end seen                            */
+    int    state;        /* internal parser state                    */
+    size_t scanned;      /* header search already done up to here    */
+    bool   seeded;       /* prompt opened the header, not yet used   */
+    bool   open_header;  /* header consumed, <|message|> not yet seen */
+} OcMuseAnswerStream;
+
+/* Receives NUL-terminated answer text. Return false to stop generation. */
+typedef bool (*OcMuseEmitFn)(const char *text, void *user);
+
+void oc_muse_answer_init(OcMuseAnswerStream *s);
+/* Seed the parser from the generation prompt. When it already ends with
+ * `<|start|>assistant` the model continues that header instead of repeating
+ * it, so the parser must not wait for another one. */
+void oc_muse_answer_seed(OcMuseAnswerStream *s, const char *prompt);
+/* Feed one decoded delta. Returns false when `emit` asked to stop. */
+bool oc_muse_answer_feed(OcMuseAnswerStream *s, const char *delta, size_t n,
+                         OcMuseEmitFn emit, void *user);
+/* Emit whatever is still held back. */
+bool oc_muse_answer_flush(OcMuseAnswerStream *s, OcMuseEmitFn emit,
+                          void *user);
+void oc_muse_answer_free(OcMuseAnswerStream *s);
+
+/* Forward the GPU's UTF-8 deltas through the same recipient filter for
+ * the CLI and the OpenAI server. `generated` includes private tokens. */
+OcError oc_muse_generate_answer(struct OcMuseGpu *gpu, const OcTokenizer *tok,
+                                const char *prompt, const uint32_t *ids,
+                                size_t n_ids, size_t limit, size_t *generated,
+                                OcMuseEmitFn emit, void *user);
 
 /* Copy a tuning plan onto server state and/or explicit CLI overrides.
  * `plan` may be NULL (overrides only). explicit_prefill_chunk > 0 and

@@ -2639,7 +2639,8 @@ static OcError session_init_kv_impl2(OcLlamaModel *model, OcLlamaSession *out,
     out->ffn_gate = xcalloc(model->cfg.n_ff, sizeof(float));
     out->ffn_up = xcalloc(model->cfg.n_ff, sizeof(float));
     out->dequant_temp = xcalloc(maxw, sizeof(float));
-    out->logits = xcalloc(model->cfg.vocab_size, sizeof(float));
+    out->logits = xcalloc((size_t)model->cfg.vocab_size > model->output.rows
+        ? model->cfg.vocab_size : (model->output.rows ? model->output.rows : 1u), sizeof(float));
     out->last_hidden = xcalloc(model->cfg.n_embd, sizeof(float));
     /* qwen4exp's MTP head consumes the hc_mult-wide residual. */
     out->mtp_hidden = xcalloc(model->cfg.is_qwen4exp

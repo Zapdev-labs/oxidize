@@ -12,6 +12,7 @@
  */
 #define _POSIX_C_SOURCE 200809L   /* strdup */
 #include "oxidize/openai.h"
+#include "oxidize/cuda_muse.h"
 
 #include "oxidize/autotune.h"
 #include "oxidize/error.h"
@@ -104,7 +105,19 @@ OcError oc_openai_apply_tuning_plan(OcOpenaiState *st, const OcTuningPlan *plan,
  * workers are still using them. */
 static pthread_mutex_t g_generation_mutex = PTHREAD_MUTEX_INITIALIZER;
 
-#define OC_OPENAI_MAX_PROMPT_BYTES (1024u * 1024u)
+/* A request prompt can be as large as the request body the HTTP core accepts
+ * (16 MiB), so prompt buffers are sized from the body instead of a fixed
+ * stack copy. The rendered Muse chat prompt adds its preamble and turn
+ * markers around the message text, hence the slack. */
+#define OC_OPENAI_PROMPT_SLACK (64u * 1024u)
+
+static size_t prompt_capacity(const OcHttpRequest *req)
+{
+    size_t body = req != NULL && req->body != NULL ? strlen(req->body) : 0;
+    if (body > OC_HTTP_MAX_REQUEST_BYTES) body = OC_HTTP_MAX_REQUEST_BYTES;
+    if (body < OC_OPENAI_PROMPT_SLACK) return OC_OPENAI_PROMPT_SLACK;
+    return body + OC_OPENAI_PROMPT_SLACK;
+}
 
 static OcChatTemplate chat_template_for_state(const OcOpenaiState *st)
 {
@@ -205,6 +218,53 @@ static const char *find_json_string_field(const char *json, const char *key,
     return out;
 }
 
+/* Largest prompt the HTTP core can deliver: a 16 MiB body of JSON-escaped
+ * text unescapes to just under the body size, so the limit plus one for the
+ * NUL holds any prompt. Small prompts only allocate what they need. */
+#define OC_OPENAI_MAX_PROMPT_BYTES (OC_HTTP_MAX_REQUEST_BYTES + 1u)
+
+/* A request prompt with its own buffer. */
+typedef struct OcPromptText {
+    char  *data;
+    size_t cap;
+} OcPromptText;
+
+static void prompt_text_free(OcPromptText *p)
+{
+    free(p->data);
+    p->data = NULL;
+    p->cap = 0;
+}
+
+static bool prompt_text_alloc(OcPromptText *p, size_t cap)
+{
+    p->data = cap > 0 ? malloc(cap) : NULL;
+    p->cap = p->data != NULL ? cap : 0;
+    if (p->data != NULL) p->data[0] = '\0';
+    return p->data != NULL;
+}
+
+/* Extract the LAST "prompt" string field, or the first "input" string field
+ * (the Responses API accepts either), into `scratch`. Returns the prompt, or
+ * NULL when the body has no prompt or it does not fit. */
+static const char *extract_prompt(const char *json, OcPromptText *scratch)
+{
+    if (json == NULL || scratch == NULL) return NULL;
+    if (!prompt_text_alloc(scratch, OC_OPENAI_MAX_PROMPT_BYTES)) return NULL;
+    const char *pattern = "\"prompt\"";
+    const char *found = NULL;
+    for (const char *p = strstr(json, pattern); p != NULL;
+         p = strstr(p + strlen(pattern), pattern))
+        found = p;
+    const char *key = "prompt";
+    if (found == NULL) {
+        found = strstr(json, "\"input\"");
+        key = "input";
+    }
+    if (found == NULL) return NULL;
+    return find_json_string_field(json, key, scratch->data, scratch->cap);
+}
+
 static int find_json_int_field(const char *json, const char *key, int def)
 {
     char pattern[128];
@@ -296,6 +356,11 @@ static bool find_message_content(const char *object, char *out, size_t out_cap)
     return true;
 }
 
+/* Muse needs the whole conversation as an array (its template folds a system
+ * message into a preamble and appends the generation prompt at the end), so
+ * the request's message objects are collected first and rendered once.
+ * `out` receives the rendered prompt; other templates keep the incremental
+ * per-message path. */
 static bool extract_messages_content(const char *json, OcChatTemplate template,
                                      char *out, size_t out_cap,
                                      size_t *system_prefix_chars)
@@ -310,6 +375,65 @@ static bool extract_messages_content(const char *json, OcChatTemplate template,
     char role[64];
     char *content = malloc(out_cap);
     if (content == NULL) return false;
+    if (template == OC_CHAT_MUSE) {
+        /* Each message is parsed into the shared `content` buffer and kept
+         * as one strdup'd role/content pair; roles[i]/contents[i] are the
+         * only owners, so there is no second table to keep in sync. */
+        size_t cap = 8;
+        const char **roles = malloc(cap * sizeof(*roles));
+        const char **contents = malloc(cap * sizeof(*contents));
+        bool ok = roles != NULL && contents != NULL;
+        const char *object_start;
+        const char *object_end;
+        while (ok && next_message_object(&p, &object_start, &object_end)) {
+            size_t object_len = (size_t)(object_end - object_start);
+            char *object = malloc(object_len + 1);
+            if (!object) { ok = false; break; }
+            memcpy(object, object_start, object_len);
+            object[object_len] = '\0';
+            const bool parsed =
+                find_json_string_field(object, "role", role, sizeof(role)) &&
+                find_message_content(object, content, out_cap);
+            free(object);
+            if (!parsed) { ok = false; break; }
+            if (message_count == cap) {
+                size_t want = cap * 2;
+                const char **nr = realloc(roles, want * sizeof(*nr));
+                if (nr == NULL) { ok = false; break; }
+                roles = nr;
+                const char **nc = realloc(contents, want * sizeof(*nc));
+                if (nc == NULL) { ok = false; break; }
+                contents = nc;
+                cap = want;
+            }
+            char *role_copy = strdup(role);
+            char *content_copy = strdup(content);
+            if (role_copy == NULL || content_copy == NULL) {
+                free(role_copy);
+                free(content_copy);
+                ok = false;
+                break;
+            }
+            roles[message_count] = role_copy;
+            contents[message_count] = content_copy;
+            message_count++;
+        }
+        if (ok && message_count > 0) {
+            out_i = oc_chat_render_messages(template, roles, contents,
+                                            message_count, out, out_cap);
+            ok = out_i > 0;
+        } else {
+            ok = false;
+        }
+        for (size_t i = 0; i < message_count; i++) {
+            free((char *)roles[i]);
+            free((char *)contents[i]);
+        }
+        free(roles);
+        free(contents);
+        free(content);
+        return ok;
+    }
     const char *object_start;
     const char *object_end;
     while (next_message_object(&p, &object_start, &object_end)) {
@@ -567,16 +691,148 @@ static bool restore_system_prefix(OcOpenaiState *st, OcLlamaSession *sess,
     return restored;
 }
 
+/* Prompt BOS policy for the Muse engine: the checkpoint's
+ * tokenizer.ggml.add_bos_token (its HF post-processor inserts
+ * <|begin_of_text|>), else the tokenizer's own default. Other architectures
+ * keep the historical has_add_bos_token check below. */
+static OcSpecialTokenPolicy muse_prompt_policy(const OcTokenizer *tok)
+{
+    if (tok->has_add_bos_token && tok->add_bos_token) return OC_TOK_ADD_BOS;
+    if (oc_tokenizer_add_bos_default(tok)) return OC_TOK_ADD_BOS;
+    return OC_TOK_DEFAULT;
+}
+
+/* Grow `*buf` to hold `need` bytes (plus NUL) and append `n` bytes of `src`.
+ * Returns false on OOM. */
+static bool text_append(char **buf, size_t *len, size_t *cap,
+                        const char *src, size_t n)
+{
+    if (*len + n + 1 > *cap) {
+        size_t want = *cap ? *cap : 256;
+        while (want < *len + n + 1) want *= 2;
+        char *grown = realloc(*buf, want);
+        if (grown == NULL) return false;
+        *buf = grown;
+        *cap = want;
+    }
+    memcpy(*buf + *len, src, n);
+    *len += n;
+    (*buf)[*len] = '\0';
+    return true;
+}
+
+typedef struct {
+    char *text;
+    size_t len, cap;
+    bool (*on_text)(const char *, void *);
+    void *on_text_context;
+} MuseTextSink;
+
+static bool muse_text_sink(const char *text, void *user)
+{
+    MuseTextSink *sink = user;
+    if (sink->on_text != NULL)
+        return sink->on_text(text, sink->on_text_context);
+    return text_append(&sink->text, &sink->len, &sink->cap, text, strlen(text));
+}
+
+/* Token counts of one generation, for the OpenAI usage object. */
+typedef struct OcGenerationUsage {
+    size_t prompt_tokens;
+    size_t completion_tokens;
+} OcGenerationUsage;
+
+typedef struct MuseAnswerSink {
+    OcMuseAnswerStream answer;
+    OcMuseEmitFn emit;
+    void *user;
+    bool ok;
+} MuseAnswerSink;
+
+static bool muse_answer_cb(const char *text, void *user)
+{
+    MuseAnswerSink *sink = user;
+    sink->ok = oc_muse_answer_feed(&sink->answer, text, strlen(text), sink->emit, sink->user);
+    return sink->ok && !sink->answer.done;
+}
+
+OcError oc_muse_generate_answer(OcMuseGpu *gpu, const OcTokenizer *tok,
+                                const char *prompt, const uint32_t *ids,
+                                size_t n_ids, size_t limit, size_t *generated,
+                                OcMuseEmitFn emit, void *user)
+{
+    MuseAnswerSink sink = { .emit = emit, .user = user, .ok = true };
+    oc_muse_answer_init(&sink.answer);
+    oc_muse_answer_seed(&sink.answer, prompt);
+    OcError e = oc_muse_gpu_generate(gpu, tok, ids, n_ids, limit, NULL, 0,
+                                     NULL, generated, muse_answer_cb, &sink);
+    if (e == OC_OK && sink.ok)
+        sink.ok = oc_muse_answer_flush(&sink.answer, emit, user);
+    oc_muse_answer_free(&sink.answer);
+    return sink.ok ? e : OC_ERR_IO;
+}
+
+/* Run the Muse engine once and shape its live output. Each piece the engine's
+ * text callback delivers is forwarded through the answer filter as it
+ * arrives (no ids are stored and nothing is decoded twice); the filtered
+ * answer is also accumulated for the non-streaming reply. Returns the
+ * malloc'd answer or NULL on failure. */
+static char *muse_generate_answer(OcOpenaiState *st, const char *prompt,
+                                  int max_tokens,
+                                  bool (*on_text)(const char *, void *),
+                                  void *on_text_context,
+                                  OcGenerationUsage *usage)
+{
+    uint32_t *ids = NULL;
+    size_t n_ids = 0;
+    OcError ge = oc_tokenizer_encode(st->tokenizer, prompt,
+                                     muse_prompt_policy(st->tokenizer),
+                                     &ids, &n_ids);
+    if (ge != OC_OK || n_ids == 0) {
+        free(ids);
+        return NULL;
+    }
+    if (max_tokens < 0) max_tokens = 0;
+    MuseTextSink collect = { NULL, 0, 0, on_text, on_text_context };
+    size_t n_gen = 0;
+    ge = oc_muse_generate_answer(st->muse, st->tokenizer, prompt, ids, n_ids,
+                                 (size_t)max_tokens, &n_gen, muse_text_sink, &collect);
+    free(ids);
+    if (usage != NULL) {
+        usage->prompt_tokens = n_ids;
+        usage->completion_tokens = n_gen;
+    }
+    if (ge != OC_OK) {
+        free(collect.text);
+        return NULL;
+    }
+    return collect.text ? collect.text : strdup("");
+}
+
+/* Returns the completion text, or NULL on failure. `usage` (optional)
+ * receives the token counts when the path can report them. */
 static char *generate_completion_unlocked(OcOpenaiState *st,
                                           const char *prompt,
                                           size_t system_prefix_chars,
                                           int max_tokens, float temperature,
                                           float top_p,
                                           bool (*on_text)(const char *, void *),
-                                          void *on_text_context)
+                                          void *on_text_context,
+                                          OcGenerationUsage *usage)
 {
+    if (usage != NULL) { usage->prompt_tokens = 0; usage->completion_tokens = 0; }
     if (st == NULL || !st->model_loaded || st->model == NULL || st->tokenizer == NULL) {
         return NULL;
+    }
+    if (st->muse != NULL) {
+        /* Muse Glimmer CUDA engine (native EXL3 + DFlash2 speculation). It is
+         * greedy, so temperature/top_p do not apply, and it owns its own KV
+         * storage, so there is no session or prefix cache here. */
+        (void)system_prefix_chars;
+        (void)temperature;
+        (void)top_p;
+        return muse_generate_answer(st, prompt, max_tokens, on_text,
+                                    on_text_context, usage);
     }
     OcLlamaSession sess;
     if (openai_session_init(st, &sess) != OC_OK) {
@@ -647,11 +903,13 @@ static char *generate_completion_unlocked(OcOpenaiState *st,
     result[0] = '\0';
 
     size_t n_hist = n_ids;
+    size_t n_out = 0;
     for (int t = 0; t < max_tokens; t++) {
         uint32_t tok = oc_sample(sess.logits, st->model->cfg.vocab_size, &scfg,
                                  ids, n_hist);
         if (oc_tokenizer_is_eog(st->tokenizer, tok)) break;
         ids[n_hist++] = tok;
+        n_out++;
         char *piece = NULL;
         if (oc_tokenizer_decode(st->tokenizer, &tok, 1, &piece) == OC_OK && piece) {
             size_t plen = strlen(piece);
@@ -671,6 +929,10 @@ static char *generate_completion_unlocked(OcOpenaiState *st,
         }
         if (oc_llama_forward(&sess, tok, sess.logits) != OC_OK) break;
     }
+    if (usage != NULL) {
+        usage->prompt_tokens = n_ids;
+        usage->completion_tokens = n_out;
+    }
     free(ids);
     oc_llama_session_free(&sess);
     return result;
@@ -680,13 +942,15 @@ static char *generate_completion(OcOpenaiState *st, const char *prompt,
                                  size_t system_prefix_chars,
                                  int max_tokens, float temperature, float top_p,
                                  bool (*on_text)(const char *, void *),
-                                 void *on_text_context)
+                                 void *on_text_context,
+                                 OcGenerationUsage *usage)
 {
     pthread_mutex_lock(&g_generation_mutex);
     char *result = generate_completion_unlocked(st, prompt,
                                                 system_prefix_chars,
                                                 max_tokens, temperature, top_p,
-                                                on_text, on_text_context);
+                                                on_text, on_text_context,
+                                                usage);
     pthread_mutex_unlock(&g_generation_mutex);
     return result;
 }
@@ -733,14 +997,16 @@ bool oc_openai_stream_authorize(const OcHttpRequest *req, int *out_status,
         }
     }
     if (ok && strcmp(req->path, "/v1/completions") == 0) {
-        char prompt[8192];
-        if (find_json_string_field(req->body, "prompt", prompt, sizeof(prompt)) == NULL) {
+        OcPromptText scratch = { 0 };
+        if (extract_prompt(req->body, &scratch) == NULL) {
             *out_status = 400;
             *out_body = oc_openai_error_json("missing 'prompt' field", "invalid_request_error");
             ok = false;
         }
+        prompt_text_free(&scratch);
     } else if (ok && strcmp(req->path, "/v1/chat/completions") == 0) {
-        char *prompt = calloc(OC_OPENAI_MAX_PROMPT_BYTES, 1);
+        const size_t cap = prompt_capacity(req);
+        char *prompt = malloc(cap);
         if (prompt == NULL) {
             *out_status = 500;
             *out_body = oc_openai_error_json("out of memory", "server_error");
@@ -748,8 +1014,7 @@ bool oc_openai_stream_authorize(const OcHttpRequest *req, int *out_status,
         } else {
             size_t prefix = 0;
             const bool valid = extract_messages_content(req->body,
-                chat_template_for_state(st), prompt,
-                OC_OPENAI_MAX_PROMPT_BYTES, &prefix);
+                chat_template_for_state(st), prompt, cap, &prefix);
             free(prompt);
             if (!valid) {
                 *out_status = 400;
@@ -783,13 +1048,15 @@ static void handle_completion(OcOpenaiState *st, const OcHttpRequest *req,
         *out_status = 503;
         return;
     }
-    char prompt[8192] = {0};
-    if (find_json_string_field(req->body, "prompt", prompt, sizeof(prompt)) == NULL) {
+    OcPromptText prompt = { 0 };
+    if (extract_prompt(req->body, &prompt) == NULL) {
+        prompt_text_free(&prompt);
         *out_body = oc_openai_error_json("missing 'prompt' field", "invalid_request_error");
         *out_status = 400;
         return;
     }
     if (!st->model_loaded || st->model == NULL || st->tokenizer == NULL) {
+        prompt_text_free(&prompt);
         *out_body = oc_openai_error_json("no model loaded", "server_error");
         *out_status = 503;
         return;
@@ -803,10 +1070,13 @@ static void handle_completion(OcOpenaiState *st, const OcHttpRequest *req,
         .request = req, .model = st->model_id, .chat = false,
         .connected = stream && req->stream_write != NULL,
     };
-    char *text = generate_completion(st, prompt, 0, max_tokens, (float)temp, (float)top_p,
+    OcGenerationUsage usage = { 0 };
+    char *text = generate_completion(st, prompt.data, 0, max_tokens,
+                                     (float)temp, (float)top_p,
                                      stream_ctx.connected
                                          ? send_completion_delta : NULL,
-                                     &stream_ctx);
+                                     &stream_ctx, &usage);
+    prompt_text_free(&prompt);
     if (text == NULL) {
         *out_body = oc_openai_error_json("generation failed", "server_error");
         *out_status = 500;
@@ -838,8 +1108,9 @@ static void handle_completion(OcOpenaiState *st, const OcHttpRequest *req,
     snprintf(buf, cap,
         "{\"id\":\"cmpl-oxidize\",\"object\":\"text_completion\",\"created\":0,"
         "\"model\":\"%s\",\"choices\":[{\"text\":\"%s\",\"index\":0,\"finish_reason\":\"stop\"}],"
-        "\"usage\":{\"prompt_tokens\":0,\"completion_tokens\":0,\"total_tokens\":0}}",
-        escaped_model, escaped_text);
+        "\"usage\":{\"prompt_tokens\":%zu,\"completion_tokens\":%zu,\"total_tokens\":%zu}}",
+        escaped_model, escaped_text, usage.prompt_tokens, usage.completion_tokens,
+        usage.prompt_tokens + usage.completion_tokens);
     free(escaped_text);
     free(escaped_model);
     *out_status = 200;
@@ -855,7 +1126,8 @@ static void handle_chat_completion(OcOpenaiState *st, const OcHttpRequest *req,
         return;
     }
     bool stream = oc_http_json_bool_field(req->body, "stream", false);
-    char *prompt = calloc(OC_OPENAI_MAX_PROMPT_BYTES, 1);
+    const size_t prompt_cap = prompt_capacity(req);
+    char *prompt = malloc(prompt_cap);
     if (prompt == NULL) {
         *out_body = oc_openai_error_json("out of memory", "server_error");
         *out_status = 500;
@@ -863,8 +1135,7 @@ static void handle_chat_completion(OcOpenaiState *st, const OcHttpRequest *req,
     }
     size_t system_prefix_chars = 0;
     OcChatTemplate template = chat_template_for_state(st);
-    if (!extract_messages_content(req->body, template, prompt,
-                                  OC_OPENAI_MAX_PROMPT_BYTES,
+    if (!extract_messages_content(req->body, template, prompt, prompt_cap,
                                   &system_prefix_chars)) {
         free(prompt);
         *out_body = oc_openai_error_json("invalid or oversized messages", "invalid_request_error");
@@ -884,11 +1155,12 @@ static void handle_chat_completion(OcOpenaiState *st, const OcHttpRequest *req,
         .request = req, .model = st->model_id, .chat = true,
         .connected = stream && req->stream_write != NULL,
     };
+    OcGenerationUsage usage = { 0 };
     char *text = generate_completion(st, prompt, system_prefix_chars,
                                      max_tokens, (float)temp, (float)top_p,
                                      stream_ctx.connected
                                          ? send_completion_delta : NULL,
-                                     &stream_ctx);
+                                     &stream_ctx, &usage);
     free(prompt);
     if (text == NULL) {
         *out_body = oc_openai_error_json("generation failed", "server_error");
@@ -921,8 +1193,9 @@ static void handle_chat_completion(OcOpenaiState *st, const OcHttpRequest *req,
         "{\"id\":\"chatcmpl-oxidize\",\"object\":\"chat.completion\",\"created\":0,"
         "\"model\":\"%s\",\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\","
         "\"content\":\"%s\"},\"finish_reason\":\"stop\"}],"
-        "\"usage\":{\"prompt_tokens\":0,\"completion_tokens\":0,\"total_tokens\":0}}",
-        escaped_model, escaped_text);
+        "\"usage\":{\"prompt_tokens\":%zu,\"completion_tokens\":%zu,\"total_tokens\":%zu}}",
+        escaped_model, escaped_text, usage.prompt_tokens, usage.completion_tokens,
+        usage.prompt_tokens + usage.completion_tokens);
     free(escaped_text);
     free(escaped_model);
     *out_status = 200;
@@ -937,6 +1210,16 @@ static void handle_embeddings(OcOpenaiState *st, const OcHttpRequest *req,
     if (!st->model_loaded) {
         *out_body = oc_openai_error_json("no model loaded", "server_error");
         *out_status = 503;
+        return;
+    }
+    if (st->muse != NULL) {
+        /* The Muse CUDA engine has no hidden-state export, and the CPU
+         * session would need a second copy of the weights. Say so instead of
+         * falling into the generic session path. */
+        *out_body = oc_openai_error_json(
+            "embeddings are not supported by the Muse CUDA engine",
+            "invalid_request_error");
+        *out_status = 400;
         return;
     }
     char input[8192];
@@ -1032,21 +1315,21 @@ static void handle_responses(OcOpenaiState *st, const OcHttpRequest *req,
         *out_status = 503;
         return;
     }
-    char prompt[8192];
-    if (!find_json_string_field(req->body, "input", prompt, sizeof(prompt))) {
-        if (!find_json_string_field(req->body, "prompt", prompt, sizeof(prompt))) {
-            *out_body = oc_openai_error_json("missing 'input' field", "invalid_request_error");
-            *out_status = 400;
-            return;
-        }
+    OcPromptText prompt = { 0 };
+    if (extract_prompt(req->body, &prompt) == NULL) {
+        prompt_text_free(&prompt);
+        *out_body = oc_openai_error_json("missing 'input' field", "invalid_request_error");
+        *out_status = 400;
+        return;
     }
     int max_tokens = find_json_int_field(req->body, "max_output_tokens", 128);
     if (max_tokens == 128)
         max_tokens = find_json_int_field(req->body, "max_tokens", 128);
     double temp = find_json_double_field(req->body, "temperature", 0.0);
     double top_p = find_json_double_field(req->body, "top_p", 0.95);
-    char *text = generate_completion(st, prompt, 0, max_tokens, (float)temp, (float)top_p,
-                                     NULL, NULL);
+    char *text = generate_completion(st, prompt.data, 0, max_tokens,
+                                     (float)temp, (float)top_p, NULL, NULL, NULL);
+    prompt_text_free(&prompt);
     if (!text) {
         *out_body = oc_openai_error_json("generation failed", "server_error");
         *out_status = 500; return;
@@ -1244,6 +1527,265 @@ void oc_openai_handler(const OcHttpRequest *req,
     }
     /* The HTTP server core (http.c) frees the response body after write()
      * when body_len > 0. Handlers always return malloc'd buffers. */
+}
+
+/* ─── Muse answer shaping ──────────────────────────────────────────────── */
+
+enum {
+    MUSE_ANS_HEADER = 0,  /* before an assistant header            */
+    MUSE_ANS_SKIP,        /* private message (to=self/commentary)  */
+    MUSE_ANS_TEXT,        /* answer text                           */
+};
+
+static const char k_muse_header[] = "<|start|>assistant";
+static const char k_muse_message[] = "<|message|>";
+static const char k_muse_eom[] = "<|eom|>";
+static const char k_muse_eot[] = "<|eot|>";
+
+/* First occurrence of `needle` in p[0..n), or NULL (memmem is GNU-only and
+ * this file is POSIX). */
+static const char *muse_find(const char *p, size_t n, const char *needle)
+{
+    size_t ml = strlen(needle);
+    if (ml == 0 || n < ml) return NULL;
+    for (size_t i = 0; i + ml <= n; i++) {
+        if (p[i] == needle[0] && memcmp(p + i, needle, ml) == 0)
+            return p + i;
+    }
+    return NULL;
+}
+
+/* Longest marker prefix held back at the end of the buffer, so a marker split
+ * across deltas is still recognized. */
+static size_t muse_holdback(const char *p, size_t n, const char *marker)
+{
+    size_t ml = strlen(marker);
+    size_t max = n < ml - 1 ? n : ml - 1;
+    for (size_t k = max; k > 0; k--) {
+        if (memcmp(p + n - k, marker, k) == 0) return k;
+    }
+    return 0;
+}
+
+static bool muse_carry_append(OcMuseAnswerStream *s, const char *delta, size_t n)
+{
+    if (s->carry_len + n + 1 > s->carry_cap) {
+        size_t want = s->carry_cap ? s->carry_cap : 128;
+        while (want < s->carry_len + n + 1) want *= 2;
+        char *grown = realloc(s->carry, want);
+        if (grown == NULL) return false;
+        s->carry = grown;
+        s->carry_cap = want;
+    }
+    memcpy(s->carry + s->carry_len, delta, n);
+    s->carry_len += n;
+    s->carry[s->carry_len] = '\0';
+    return true;
+}
+
+static void muse_carry_drop(OcMuseAnswerStream *s, size_t n)
+{
+    if (n >= s->carry_len) { s->carry_len = 0; return; }
+    memmove(s->carry, s->carry + n, s->carry_len - n);
+    s->carry_len -= n;
+}
+
+static bool muse_emit_text(OcMuseEmitFn emit, void *user, char *text, size_t n)
+{
+    if (emit == NULL || n == 0) return true;
+    /* carry has a spare byte. Temporarily terminate the emitted prefix. */
+    char saved = text[n];
+    text[n] = '\0';
+    bool more = emit(text, user);
+    text[n] = saved;
+    return more;
+}
+
+/* Consume as much of the carried text as is unambiguous. */
+static bool muse_answer_consume(OcMuseAnswerStream *s, OcMuseEmitFn emit, void *user)
+{
+    for (;;) {
+        if (s->done) { s->carry_len = 0; return true; }
+        char *p = s->carry;
+        size_t n = s->carry_len;
+        if (s->state == MUSE_ANS_TEXT) {
+            const char *end = muse_find(p, n, k_muse_eot);
+            /* Emit the answer as soon as it arrives; only a possible partial
+             * <|eot|> is held back. */
+            size_t emit_n = end ? (size_t)(end - p)
+                                : n - muse_holdback(p, n, k_muse_eot);
+            bool more = muse_emit_text(emit, user, p, emit_n);
+            muse_carry_drop(s, emit_n);
+            if (!more) return false;
+            if (end) {
+                /* Drop through the end marker. */
+                muse_carry_drop(s, strlen(k_muse_eot));
+                s->done = true;
+            }
+            return true;
+        }
+        if (s->state == MUSE_ANS_HEADER) {
+            if (s->seeded) {
+                /* The prompt already opened the header, so the model
+                 * continues it with a recipient instead of repeating it. */
+                s->seeded = false;
+                s->open_header = true;
+            }
+            if (s->open_header) {
+                /* Recipient text follows the header; the answer starts after
+                 * <|message|>. A repeated header is tolerated. */
+                const size_t hlen = strlen(k_muse_header);
+                if (n >= hlen && memcmp(p, k_muse_header, hlen) == 0) {
+                    muse_carry_drop(s, hlen);
+                    continue;
+                }
+                const char *msg = muse_find(p, n, k_muse_message);
+                if (msg == NULL) {
+                    /* Only an explicit public recipient opens an answer. */
+                    if (n <= 64) return true;
+                    s->open_header = false;
+                    s->state = MUSE_ANS_SKIP;
+                    continue;
+                }
+                size_t hdr_n = (size_t)(msg - p);
+                const char *r = p;
+                size_t rn = hdr_n;
+                while (rn > 0 && (*r == ' ' || *r == '\t')) { r++; rn--; }
+                bool to_user = rn == strlen("to=user") &&
+                               memcmp(r, "to=user", rn) == 0;
+                muse_carry_drop(s, hdr_n + strlen(k_muse_message));
+                s->open_header = false;
+                s->state = to_user ? MUSE_ANS_TEXT : MUSE_ANS_SKIP;
+                continue;
+            }
+            /* Skip assistant headers for private messages; stop at the first
+             * to=user one. Any non-header text before a header is dropped
+             * (the model must open with a header). */
+            const size_t hlen = strlen(k_muse_header);
+            const size_t from = s->scanned > hlen - 1 ? s->scanned - (hlen - 1) : 0;
+            const char *h = from < n ? muse_find(p + from, n - from, k_muse_header)
+                                     : NULL;
+            if (h == NULL) {
+                /* Keep the text: if no header ever arrives this is a plain
+                 * completion, and flush returns it verbatim. Bounded by the
+                 * generated length; the scan resumes where it stopped so the
+                 * retained text is not rescanned on every delta. */
+                s->scanned = n;
+                return true;
+            }
+            muse_carry_drop(s, (size_t)(h - p) + hlen);
+            s->scanned = 0;
+            s->open_header = true;
+            continue;
+        }
+        if (s->state == MUSE_ANS_SKIP) {
+            const char *eom = muse_find(p, n, k_muse_eom);
+            const char *eot = muse_find(p, n, k_muse_eot);
+            const char *end = eom && (!eot || eom < eot) ? eom : eot;
+            if (end == NULL) {
+                size_t keep = muse_holdback(p, n, k_muse_eom);
+                size_t keep2 = muse_holdback(p, n, k_muse_eot);
+                if (keep2 > keep) keep = keep2;
+                muse_carry_drop(s, n - keep);
+                return true;
+            }
+            size_t skip = (size_t)(end - p) +
+                strlen(end == eom ? k_muse_eom : k_muse_eot);
+            bool turn_end = end == eot;
+            muse_carry_drop(s, skip);
+            if (turn_end) { s->done = true; return true; }
+            s->state = MUSE_ANS_HEADER;
+            s->scanned = 0;   /* new data: search it from the start */
+            continue;
+        }
+        return true;
+    }
+}
+
+void oc_muse_answer_init(OcMuseAnswerStream *s)
+{
+    if (s == NULL) return;
+    memset(s, 0, sizeof(*s));
+    s->state = MUSE_ANS_HEADER;
+}
+
+void oc_muse_answer_seed(OcMuseAnswerStream *s, const char *prompt)
+{
+    if (s == NULL || prompt == NULL) return;
+    const char *last = NULL;
+    for (const char *p = strstr(prompt, k_muse_header); p != NULL;
+         p = strstr(p + 1, k_muse_header))
+        last = p;
+    if (last == NULL) return;
+    const char *tail = last + strlen(k_muse_header);
+    const char *msg = strstr(tail, k_muse_message);
+    if (msg != NULL) {
+        /* The prompt already closed a header: answer or skip its message. */
+        size_t rn = (size_t)(msg - tail);
+        while (rn > 0 && (*tail == ' ' || *tail == '\t')) { tail++; rn--; }
+        s->state = rn == strlen("to=user") && memcmp(tail, "to=user", rn) == 0
+            ? MUSE_ANS_TEXT : MUSE_ANS_SKIP;
+        return;
+    }
+    if (*tail == '\0') {
+        s->seeded = true;
+        return;
+    }
+    /* A partial recipient: let the parser finish it with the next deltas. */
+    if (muse_carry_append(s, tail, strlen(tail))) s->open_header = true;
+}
+
+bool oc_muse_answer_feed(OcMuseAnswerStream *s, const char *delta, size_t n,
+                         OcMuseEmitFn emit, void *user)
+{
+    if (s == NULL || (delta == NULL && n > 0)) return false;
+    if (s->done) return true;
+    if (!muse_carry_append(s, delta, n)) return false;
+    return muse_answer_consume(s, emit, user);
+}
+
+bool oc_muse_answer_flush(OcMuseAnswerStream *s, OcMuseEmitFn emit, void *user)
+{
+    if (s == NULL) return false;
+    if (s->done) return true;
+    if (s->state == MUSE_ANS_TEXT) {
+        /* Generation stopped (max_tokens): a trailing fragment of <|eot|> is
+         * a truncated marker, not answer text, so only the rest is emitted. */
+        size_t emit_n = s->carry_len - muse_holdback(s->carry, s->carry_len,
+                                                    k_muse_eot);
+        bool more = muse_emit_text(emit, user, s->carry, emit_n);
+        s->carry_len = 0;
+        s->done = true;
+        return more;
+    }
+    if (s->state == MUSE_ANS_HEADER && s->open_header) {
+        /* The turn was cut before <|message|>: there is no answer text yet,
+         * and the recipient line must not leak. */
+        s->carry_len = 0;
+        s->done = true;
+        return true;
+    }
+    if (s->state == MUSE_ANS_HEADER && s->carry_len > 0) {
+        /* No assistant header at all: plain text (a completion-style prompt).
+         * Return it verbatim rather than swallowing the whole answer. */
+        bool more = muse_emit_text(emit, user, s->carry, s->carry_len);
+        s->carry_len = 0;
+        s->done = true;
+        return more;
+    }
+    /* A private message was cut off mid-turn (max_tokens): keep the text the
+     * model spent on reasoning out of the answer, as the reference parser
+     * does, and emit nothing. */
+    s->carry_len = 0;
+    s->done = true;
+    return true;
+}
+
+void oc_muse_answer_free(OcMuseAnswerStream *s)
+{
+    if (s == NULL) return;
+    free(s->carry);
+    memset(s, 0, sizeof(*s));
 }
 
 void oc_openai_attach_http(OcHttpServer *srv, OcOpenaiState *st)

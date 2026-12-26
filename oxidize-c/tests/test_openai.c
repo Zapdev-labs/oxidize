@@ -302,3 +302,148 @@ Test(openai, chat_missing_messages_returns_400)
     oc_http_server_stop(&srv);
     oc_http_server_join(&srv);
 }
+
+/* ─── Muse chat request path ───────────────────────────────────────────── */
+
+/* The message collector used to index a NULL table on the first message.
+ * A Muse-templated model with no weights still gets past parsing, so the
+ * request must not crash and must not be rejected as invalid JSON. */
+Test(openai, muse_chat_request_does_not_crash)
+{
+    OcHttpServer srv;
+    static OcLlamaModel model = { .arch = OC_ARCH_MUSE_GLIMMER };
+    memset(&g_state, 0, sizeof(g_state));
+    g_state.model = &model;
+    g_state.model_loaded = true;
+    g_state.model_id = "muse-test";
+    start_server(&srv);
+    const char *body =
+        "{\"messages\":[{\"role\":\"user\",\"content\":\"hello\"},"
+        "{\"role\":\"assistant\",\"content\":\"hi\"},"
+        "{\"role\":\"user\",\"content\":\"again\"}]}";
+    char req[512];
+    int n = snprintf(req, sizeof(req),
+        "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: %zu\r\n\r\n%s",
+        strlen(body), body);
+    size_t len;
+    char *resp = send_raw(srv.port, req, (size_t)n, &len);
+    cr_assert(strstr(resp, "503") != NULL, "reaches the model check, got: %s", resp);
+    cr_assert(strstr(resp, "invalid or oversized messages") == NULL);
+    free(resp);
+    oc_http_server_stop(&srv);
+    oc_http_server_join(&srv);
+}
+
+/* ─── Muse answer shaping ─────────────────────────────────────────────── */
+
+typedef struct {
+    char  *text;
+    size_t len, cap;
+} AnswerBuf;
+
+static bool answer_collect(const char *text, void *user)
+{
+    AnswerBuf *b = user;
+    size_t n = strlen(text);
+    if (b->len + n + 1 > b->cap) {
+        size_t want = b->cap ? b->cap : 64;
+        while (want < b->len + n + 1) want *= 2;
+        char *grown = realloc(b->text, want);
+        if (grown == NULL) return false;
+        b->text = grown;
+        b->cap = want;
+    }
+    memcpy(b->text + b->len, text, n + 1);
+    b->len += n;
+    return true;
+}
+
+static char *shape_answer(const char *prompt, const char *input, size_t chunk)
+{
+    OcMuseAnswerStream stream;
+    AnswerBuf out = { 0 };
+    oc_muse_answer_init(&stream);
+    oc_muse_answer_seed(&stream, prompt);
+    const size_t n = strlen(input);
+    for (size_t i = 0; i < n && !stream.done; i += chunk) {
+        size_t part = n - i < chunk ? n - i : chunk;
+        cr_assert(oc_muse_answer_feed(&stream, input + i, part, answer_collect, &out));
+    }
+    cr_assert(oc_muse_answer_flush(&stream, answer_collect, &out));
+    oc_muse_answer_free(&stream);
+    if (out.text == NULL) return strdup("");
+    return out.text;
+}
+
+/* Each marker split across two deltas must still be recognized. */
+Test(openai, answer_filter_split_markers)
+{
+    const char *prompt = "<|start|>assistant";
+    const char *turn =
+        " to=self<|message|>secret plan<|eom|>"
+        "<|start|>assistant to=user<|message|>visible<|eot|>";
+    char *whole = shape_answer(prompt, turn, strlen(turn));
+    cr_assert_str_eq(whole, "visible");
+    free(whole);
+    for (size_t chunk = 1; chunk <= 9; chunk++) {
+        char *got = shape_answer(prompt, turn, chunk);
+        cr_assert_str_eq(got, "visible", "chunk %zu", chunk);
+        free(got);
+    }
+}
+
+/* The prompt already ends with the header, so the model continues with the
+ * recipient instead of repeating the header. */
+Test(openai, answer_filter_seeded_header_without_repeat)
+{
+    char *got = shape_answer("<|start|>assistant",
+                             "to=user<|message|>Hello!<|eot|>", 3);
+    cr_assert_str_eq(got, "Hello!");
+    free(got);
+}
+
+/* A prompt that ends with a closed header skips or answers its message. */
+Test(openai, answer_filter_seeded_closed_header)
+{
+    char *skip = shape_answer("<|start|>assistant to=self<|message|>",
+                              "reasoning<|eom|><|start|>assistant to=user"
+                              "<|message|>answer<|eot|>", 5);
+    cr_assert_str_eq(skip, "answer");
+    free(skip);
+    char *text = shape_answer("<|start|>assistant to=user<|message|>",
+                              "answer<|eot|>", 2);
+    cr_assert_str_eq(text, "answer");
+    free(text);
+}
+
+/* A private message cut off by max_tokens never leaks into the answer. */
+Test(openai, answer_filter_truncated_private_message_is_private)
+{
+    char *got = shape_answer("<|start|>assistant",
+                             " to=self<|message|>the hidden reasoning<|eom|>"
+                             "<|start|>assistant to=user<|message|>ok<|eo", 4);
+    cr_assert_str_eq(got, "ok", "got: %s", got);
+    free(got);
+    char *cut = shape_answer("<|start|>assistant",
+                             " to=self<|message|>the hidden reasoning that "
+                             "never finished", 7);
+    cr_assert_str_eq(cut, "", "private text leaked: %s", cut);
+    free(cut);
+}
+
+/* A plain completion (no headers at all) is returned verbatim. */
+Test(openai, answer_filter_plain_completion_intact)
+{
+    char *got = shape_answer("Once upon a time", " there was a <|start|> cat.",
+                             3);
+    cr_assert_str_eq(got, " there was a <|start|> cat.");
+    free(got);
+}
+
+Test(openai, answer_preserves_utf8_and_space_before_stop)
+{
+    char *got = shape_answer("<|start|>assistant to=user<|message|>",
+                             "caf\xC3\xA9 <|eot|>", 1);
+    cr_assert_str_eq(got, "caf\xC3\xA9 ");
+    free(got);
+}
