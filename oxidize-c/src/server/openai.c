@@ -740,6 +740,7 @@ static bool muse_text_sink(const char *text, void *user)
 typedef struct OcGenerationUsage {
     size_t prompt_tokens;
     size_t completion_tokens;
+    size_t cached_tokens;
 } OcGenerationUsage;
 
 typedef struct MuseAnswerSink {
@@ -801,6 +802,7 @@ static char *muse_generate_answer(OcOpenaiState *st, const char *prompt,
     if (usage != NULL) {
         usage->prompt_tokens = n_ids;
         usage->completion_tokens = n_gen;
+        usage->cached_tokens = max_tokens > 0 ? oc_muse_gpu_cached_tokens(st->muse) : 0;
     }
     if (ge != OC_OK) {
         free(collect.text);
@@ -820,14 +822,12 @@ static char *generate_completion_unlocked(OcOpenaiState *st,
                                           void *on_text_context,
                                           OcGenerationUsage *usage)
 {
-    if (usage != NULL) { usage->prompt_tokens = 0; usage->completion_tokens = 0; }
+    if (usage != NULL) *usage = (OcGenerationUsage){ 0 };
     if (st == NULL || !st->model_loaded || st->model == NULL || st->tokenizer == NULL) {
         return NULL;
     }
     if (st->muse != NULL) {
-        /* Muse Glimmer CUDA engine (native EXL3 + DFlash2 speculation). It is
-         * greedy, so temperature/top_p do not apply, and it owns its own KV
-         * storage, so there is no session or prefix cache here. */
+        /* The greedy CUDA engine owns its KV storage and prefix matching. */
         (void)system_prefix_chars;
         (void)temperature;
         (void)top_p;
@@ -932,6 +932,7 @@ static char *generate_completion_unlocked(OcOpenaiState *st,
     if (usage != NULL) {
         usage->prompt_tokens = n_ids;
         usage->completion_tokens = n_out;
+        usage->cached_tokens = consumed;
     }
     free(ids);
     oc_llama_session_free(&sess);
@@ -1040,6 +1041,94 @@ bool oc_openai_stream_authorize(const OcHttpRequest *req, int *out_status,
     return ok;
 }
 
+/* Loopback SSE for the chat gateway. The detokenizer emits a special token
+ * in one callback. Never reinterpret markup embedded in ordinary text as
+ * a recipient change, or send private message bodies across this boundary. */
+typedef struct {
+    OcCompletionStream *stream;
+    enum { CHANNEL_HEADER, CHANNEL_BODY, CHANNEL_SKIP, CHANNEL_BETWEEN } state;
+    char header[160];
+    size_t len;
+} MuseChannel;
+
+static bool channel_send(MuseChannel *ch, const char *data)
+{
+    const OcHttpRequest *req = ch->stream->request;
+    return req->stream_write(req->stream_context, data, strlen(data));
+}
+
+static bool channel_token(const char *piece, void *ctx)
+{
+    MuseChannel *ch = ctx;
+    if (!strcmp(piece, "<|eot|>")) return false;
+    if (!strcmp(piece, "<|eom|>")) {
+        bool open = ch->state == CHANNEL_BODY;
+        ch->state = CHANNEL_BETWEEN;
+        return !open || channel_send(ch, "data: {\"end\":true}\n\n");
+    }
+    if (!strcmp(piece, "<|start|>")) {
+        if (ch->state != CHANNEL_BETWEEN && ch->state != CHANNEL_HEADER)
+            return false;
+        ch->len = 0;
+        ch->state = CHANNEL_HEADER;
+        return true;
+    }
+    if (ch->state == CHANNEL_HEADER) {
+        if (strcmp(piece, "<|message|>")) {
+            size_t n = strlen(piece);
+            if (n >= sizeof(ch->header) - ch->len) {
+                ch->state = CHANNEL_SKIP;
+                return true;
+            }
+            memcpy(ch->header + ch->len, piece, n);
+            ch->len += n;
+            return true;
+        }
+        ch->header[ch->len] = '\0';
+        ch->state = CHANNEL_SKIP;
+        const char prefix[] = "assistant to=";
+        if (strncmp(ch->header, prefix, sizeof(prefix) - 1)) return true;
+        const char *name = ch->header + sizeof(prefix) - 1;
+        if (!*name || !strcmp(name, "self") || !strcmp(name, "commentary")) return true;
+        for (const char *p = name; *p; ++p)
+            if (!isalnum((unsigned char)*p) && !strchr("._-", *p)) return true;
+        char line[224];
+        snprintf(line, sizeof(line), "data: {\"recipient\":\"%s\"}\n\n", name);
+        ch->state = CHANNEL_BODY;
+        return channel_send(ch, line);
+    }
+    return ch->state != CHANNEL_BODY || send_completion_delta(piece, ch->stream);
+}
+
+static void stream_muse_channels(OcOpenaiState *st, OcCompletionStream *stream,
+                                 const char *prompt, int limit)
+{
+    MuseChannel ch = { .stream = stream, .state = CHANNEL_HEADER,
+                       .header = "assistant", .len = sizeof("assistant") - 1 };
+    uint32_t *ids = NULL;
+    size_t n = 0, generated = 0;
+    pthread_mutex_lock(&g_generation_mutex);
+    OcError err = oc_tokenizer_encode(st->tokenizer, prompt,
+                                      muse_prompt_policy(st->tokenizer), &ids, &n);
+    if (err == OC_OK && limit > 0 && n && n + (size_t)limit <= st->model->cfg.n_ctx)
+        err = oc_muse_gpu_generate(st->muse, st->tokenizer, ids, n, (size_t)limit,
+                                   NULL, 0, NULL, &generated, channel_token, &ch);
+    else
+        err = OC_ERR_INVALID_ARG;
+    size_t cached = oc_muse_gpu_cached_tokens(st->muse);
+    pthread_mutex_unlock(&g_generation_mutex);
+    free(ids);
+    if (err != OC_OK) {
+        channel_send(&ch, "data: {\"error\":true}\n\n");
+        return;
+    }
+    char final[192];
+    snprintf(final, sizeof(final),
+             "data: {\"prompt_tokens\":%zu,\"completion_tokens\":%zu,\"cached_tokens\":%zu}\n\n",
+             n, generated, cached);
+    channel_send(&ch, final);
+}
+
 static void handle_completion(OcOpenaiState *st, const OcHttpRequest *req,
                               int *out_status, const char **out_body)
 {
@@ -1070,6 +1159,17 @@ static void handle_completion(OcOpenaiState *st, const OcHttpRequest *req,
         .request = req, .model = st->model_id, .chat = false,
         .connected = stream && req->stream_write != NULL,
     };
+    const char *channels = st->muse ? getenv("OC_MUSE_CHANNELS") : NULL;
+    if (stream_ctx.connected && channels && !strcmp(channels, "1") &&
+        st->mw && st->mw->auth.enabled && req->client_ip &&
+        !strcmp(req->client_ip, "127.0.0.1") &&
+        oc_http_json_bool_field(req->body, "muse_channels", false)) {
+        stream_muse_channels(st, &stream_ctx, prompt.data, max_tokens);
+        prompt_text_free(&prompt);
+        *out_body = NULL;
+        *out_status = 200;
+        return;
+    }
     OcGenerationUsage usage = { 0 };
     char *text = generate_completion(st, prompt.data, 0, max_tokens,
                                      (float)temp, (float)top_p,
@@ -1108,9 +1208,10 @@ static void handle_completion(OcOpenaiState *st, const OcHttpRequest *req,
     snprintf(buf, cap,
         "{\"id\":\"cmpl-oxidize\",\"object\":\"text_completion\",\"created\":0,"
         "\"model\":\"%s\",\"choices\":[{\"text\":\"%s\",\"index\":0,\"finish_reason\":\"stop\"}],"
-        "\"usage\":{\"prompt_tokens\":%zu,\"completion_tokens\":%zu,\"total_tokens\":%zu}}",
+        "\"usage\":{\"prompt_tokens\":%zu,\"completion_tokens\":%zu,\"total_tokens\":%zu,"
+        "\"prompt_tokens_details\":{\"cached_tokens\":%zu}}}",
         escaped_model, escaped_text, usage.prompt_tokens, usage.completion_tokens,
-        usage.prompt_tokens + usage.completion_tokens);
+        usage.prompt_tokens + usage.completion_tokens, usage.cached_tokens);
     free(escaped_text);
     free(escaped_model);
     *out_status = 200;
@@ -1193,9 +1294,10 @@ static void handle_chat_completion(OcOpenaiState *st, const OcHttpRequest *req,
         "{\"id\":\"chatcmpl-oxidize\",\"object\":\"chat.completion\",\"created\":0,"
         "\"model\":\"%s\",\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\","
         "\"content\":\"%s\"},\"finish_reason\":\"stop\"}],"
-        "\"usage\":{\"prompt_tokens\":%zu,\"completion_tokens\":%zu,\"total_tokens\":%zu}}",
+        "\"usage\":{\"prompt_tokens\":%zu,\"completion_tokens\":%zu,\"total_tokens\":%zu,"
+        "\"prompt_tokens_details\":{\"cached_tokens\":%zu}}}",
         escaped_model, escaped_text, usage.prompt_tokens, usage.completion_tokens,
-        usage.prompt_tokens + usage.completion_tokens);
+        usage.prompt_tokens + usage.completion_tokens, usage.cached_tokens);
     free(escaped_text);
     free(escaped_model);
     *out_status = 200;

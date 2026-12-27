@@ -31,6 +31,10 @@ OcError oc_muse_gpu_init(OcMuseGpu **out, const OcLlamaModel *model,
                          const OcMuseGpuOptions *opt);
 void oc_muse_gpu_free(OcMuseGpu *g);
 
+/* Number of input IDs reused by the last successful generation. Read
+ * before releasing the engine's single-generation lock. */
+size_t oc_muse_gpu_cached_tokens(const OcMuseGpu *g);
+
 /* Process prompt tokens (prefill) and generate up to max_tokens greedy tokens.
  * When stop_ids contains token ids those terminate generation. text_cb, if
  * non-NULL, receives complete UTF-8 pieces incrementally and returns false

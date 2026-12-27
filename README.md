@@ -115,6 +115,44 @@ curl -N http://127.0.0.1:8080/v1/chat/completions \
   -d '{"model":"default","messages":[{"role":"user","content":"hi"}],"stream":true}'
 ```
 
+### Auren Flash on two CUDA devices
+
+For the native EXL3 checkpoint with its matching DFlash2 `draft/`, set
+`OC_MUSE_TP=2` to pipeline prefill and split verification across two GPUs
+with bidirectional peer access. This accelerates **one** greedy stream.
+Omit the variable for one GPU. Choose `--ctx` to fit the devices.
+
+For a **private, single-user** server, `OC_MUSE_PREFIX_CACHE=1` also reuses
+unchanged tokens from the last prompt. It reserves additional GPU memory.
+A changed or evicted prefix is recomputed. Leave reuse off across trust
+boundaries: timing and `usage.prompt_tokens_details.cached_tokens` can
+reveal a shared prefix.
+
+The optional Auren chat adapter supports OpenAI text chat, streaming and
+function calls for clients such as Pi. It needs Bun, Python 3, Jinja2 and
+the trusted checkpoint's `chat_template.jinja`. Run both commands from a
+private directory containing `Auren-Flash-EXL3-4bit/`, `api.key` (a random
+native server key) and `gateway.sha256` (the hex SHA-256 digest of a
+**different** high-entropy client bearer key, hashed without a newline).
+Keep the keys out of the checkout.
+
+```bash
+# Native server, accessible only on loopback
+OC_MUSE_TP=2 OC_MUSE_PREFIX_CACHE=1 OC_MUSE_CHANNELS=1 \
+  /path/to/oxidize-c/oxidize-c --backend cuda --model Auren-Flash-EXL3-4bit \
+  --draft-model Auren-Flash-EXL3-4bit/draft --ctx 32768 --serve-api \
+  --host 127.0.0.1 --port 8080 --api-key "$(cat api.key)"
+
+# In another terminal
+bun /path/to/oxidize-c/scripts/auren/gateway.js
+```
+
+Use base URL `http://127.0.0.1:8181/v1`, model `Auren-Flash-EXL3-4bit`
+and the client key. The adapter exposes `/models` and `/chat/completions`,
+not raw completions. Sampling parameters do not change greedy generation.
+Keep the default loopback bind or place `AUREN_BIND` behind a TLS proxy.
+To test the adapter's argument parsing, run `bun test oxidize-c/scripts/auren`.
+
 ## Features
 
 - **Formats:** GGUF (memory-mapped) and native EXL3 SafeTensors checkpoints;
