@@ -306,7 +306,7 @@ static void check_prefix(const char *path)
     OcMuseGpu *gpu = nullptr;
     std::string draft = std::string(path) + "/draft";
     OcMuseGpuOptions opt = {};
-    opt.n_ctx = 24576;
+    opt.n_ctx = 65536;
     opt.draft_dir = draft.c_str();
     CHECK(oc_muse_gpu_init(&gpu, &model, &opt) == OC_OK);
     using Ids = std::vector<uint32_t>;
@@ -333,10 +333,17 @@ static void check_prefix(const char *path)
     auto edited = run(prompt, 1007);
     run(Ids(16, 70), 0);
     CHECK(run(prompt, 0) == edited);
+    /* A warm extension relocates global K/V on both ranks. Compare a
+     * replay and a cold recomputation, including speculative commits. */
+    prompt.resize(8193, 103);
+    auto grown = run(prompt, 2181);
+    CHECK(run(prompt, 8192) == grown);
+    run(Ids(16, 70), 0);
+    CHECK(run(prompt, 0) == grown);
     /* The original prefix still matches by ID, but the ring no longer
      * holds its first rows. Shortening to it must restart at position 0. */
     prompt.resize(19041, 83);
-    run(prompt, 2181);
+    run(prompt, 8193);
     prompt.resize(2181);
     CHECK(run(prompt, 0) == edited);
     oc_muse_gpu_free(gpu);

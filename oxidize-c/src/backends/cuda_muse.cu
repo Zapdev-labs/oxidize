@@ -8,8 +8,8 @@
  * weights stay resident on the GPU; every target linear runs through the
  * Split-K EXL3 kernel, with wider tiles for prefill and matching source spans.
  *
- * KV cache is f16: sliding layers use a window-sized ring, global layers a
- * linear n_ctx buffer. At 1M context the cache is ~13.6 GB.
+ * Each stage owns its layers' f16 KV during both prefill and verification.
+ * Sliding layers use a bounded ring. Global layers grow with live context.
  *
  * DFlash2 draft (optional): 5-layer block-diffusion model, block 16, reads
  * concatenated target hidden states at layers {1,13,25,37,49}, drafts a block
@@ -483,22 +483,11 @@ static void attention(const float *q, const __half *k, const __half *v,
     }
 }
 
-/* Copy current-chunk tap rows into the target tap ring at slot pos % cap,
- * and stamp slot_pos with the absolute position (all on device). */
-__global__ void k_tap_store(float *ring, int64_t *slot_pos, size_t cap,
-                            uint32_t n_taps, size_t D, const float *rows_in,
-                            const int64_t *pos, size_t n_rows)
+static __global__ void k_tap_store(float4 *ring, unsigned cap, unsigned stride,
+                                    const float4 *src, const int64_t *pos)
 {
-    const size_t r = blockIdx.y;
-    if (r >= n_rows) return;
-    const int64_t p = pos[0] + r;
-    const size_t slot = (size_t)(p % (int64_t)cap);
-    if (blockIdx.x == 0 && threadIdx.x == 0) slot_pos[slot] = p;
-    const size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
-    if (i >= n_taps * D) return;
-    const size_t ti = i / D, d = i % D;
-    ring[(slot * n_taps + ti) * D + d] =
-        rows_in[(r * n_taps + ti) * D + d];
+    unsigned row = blockIdx.y, i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < stride) ring[((*pos + row) % cap) * stride + i] = src[row * stride + i];
 }
 
 __global__ void k_logit_finish(float *logits, size_t n, float scale, float cap)
@@ -563,7 +552,6 @@ typedef struct MuseLayerDev {
     OcCudaExl3Mat q, k, v, gate, o, ffn_gate, ffn_up, ffn_down;
     float *attn_norm, *post_attn_norm, *ffn_norm, *post_ffn_norm;
     __half *k_cache, *v_cache;
-    int64_t *slot_pos;
     size_t kv_cap;
     bool ring;
 } MuseLayerDev;
@@ -601,8 +589,10 @@ struct MuseGraphCache {
     MuseGraph &at(unsigned kmax) { return entries[min(kmax / 512, 4u)]; }
 
     void release() {
-        for (auto &entry : entries)
+        for (auto &entry : entries) {
             if (entry.exec) cudaGraphExecDestroy(entry.exec);
+            entry = {};
+        }
     }
 };
 
@@ -666,6 +656,9 @@ struct OcMuseGpu {
     OcCudaExl3Mat lm_head;
     float *d_final_norm;
     MuseLayerDev layers[OC_MUSE_MAX_LAYERS];
+    unsigned first_layer;
+    unsigned global_cap;
+    __half *global_kv;
 
     float *d_x, *d_normed, *d_q, *d_k, *d_v, *d_attn, *d_gate;
     float *d_ffn_gate, *d_ffn_up, *d_proj;
@@ -675,12 +668,11 @@ struct OcMuseGpu {
     int32_t *d_argmax;
     int64_t *d_pos;
 
-    /* target tap ring (last window+block positions), per tap */
+    /* Store the FC result, not all five inputs, for EXL3 drafts. */
     uint32_t n_taps;
     uint32_t tap_ids[OC_MUSE_MAX_TAPS];
-    size_t tap_cap;
-    float *d_tap_ring;       /* [tap_cap, n_taps, D] */
-    int64_t *d_tap_pos_slot; /* [tap_cap] */
+    unsigned tap_cap, tap_width;
+    float *d_tap_ring;
     float *d_taps_row;       /* [rows, n_taps, D] current-chunk capture */
 
     OcMuseDraft *draft;
@@ -884,7 +876,8 @@ static OcError load_target(OcMuseGpu *g, const OcLlamaModel *m,
     g->n_ctx = (opt && opt->n_ctx) ? opt->n_ctx : c->n_ctx;
     if (g->n_ctx > c->n_ctx) g->n_ctx = c->n_ctx;
     if (g->n_ctx == 0) g->n_ctx = 4096;
-    if (g->n_layer > OC_MUSE_MAX_LAYERS || g->hd != 128 || !g->n_kv ||
+    if (c->n_layer > OC_MUSE_MAX_LAYERS || g->first_layer >= g->n_layer ||
+        g->hd != 128 || !g->n_kv ||
         !g->n_head || g->n_head % g->n_kv || !g->D || !g->vocab ||
         g->n_head > OC_MUSE_MAX_K / g->hd ||
         g->D > OC_MUSE_MAX_K || g->n_ff > OC_MUSE_MAX_K ||
@@ -913,7 +906,7 @@ static OcError load_target(OcMuseGpu *g, const OcLlamaModel *m,
         }
     }
 
-    for (uint32_t l = 0; l < g->n_layer; l++) {
+    for (uint32_t l = g->first_layer; l < g->n_layer; l++) {
         const OcLlamaLayer *L = &m->layers[l];
         MuseLayerDev *d = &g->layers[l];
         e = up_exl3(L->attn_q.exl3, &d->q);
@@ -932,14 +925,11 @@ static OcError load_target(OcMuseGpu *g, const OcLlamaModel *m,
         d->ring = L->sliding_window > 0;
         /* A verify block writes all K/V before its first query runs. The
          * rejected suffix must not evict any of that query's history. */
-        d->kv_cap = d->ring ? (size_t)g->window + OC_MUSE_MAX_CHUNK - 1 + g->history : g->n_ctx;
-        if (d->kv_cap == 0) return OC_ERR_MODEL;
-        size_t bytes = d->kv_cap * (size_t)g->n_kv * g->hd * sizeof(__half);
-        CUCHK(cudaMalloc(&d->k_cache, bytes));
-        CUCHK(cudaMalloc(&d->v_cache, bytes));
-        CUCHK(cudaMalloc(&d->slot_pos, d->kv_cap * sizeof(int64_t)));
-        CUCHK(cudaMemset(d->k_cache, 0, bytes));
-        CUCHK(cudaMemset(d->v_cache, 0, bytes));
+        if (!d->ring) continue;
+        d->kv_cap = min(g->n_ctx, g->window + OC_MUSE_MAX_CHUNK - 1 + g->history);
+        size_t elems = d->kv_cap * g->n_kv * g->hd;
+        CUCHK(cudaMalloc(&d->k_cache, 2 * elems * sizeof(__half)));
+        d->v_cache = d->k_cache + elems;
     }
 
     const size_t mc = OC_MUSE_MAX_CHUNK;
@@ -970,23 +960,8 @@ static OcError load_target(OcMuseGpu *g, const OcLlamaModel *m,
     for (uint32_t i = 0; i < 5; i++) g->tap_ids[i] = MUSE_TAPS_DEFAULT[i];
     CUCHK(cudaMalloc(&g->d_taps_row,
                      mc * g->n_taps * g->D * sizeof(float)));
-    if (front_layers) return OC_OK;
-    g->tap_cap = (size_t)min(g->window, g->n_ctx) + mc + g->history;
-    CUCHK(cudaMalloc(&g->d_tap_ring,
-                     g->tap_cap * g->n_taps * g->D * sizeof(float)));
-    CUCHK(cudaMalloc(&g->d_tap_pos_slot, g->tap_cap * sizeof(int64_t)));
-    CUCHK(cudaMemset(g->d_tap_pos_slot, 0xff, g->tap_cap * sizeof(int64_t)));
-    CacheRows caches[OC_MUSE_MAX_LAYERS * 2 + 1];
-    unsigned stride = g->n_kv * g->hd / 8;
-    for (unsigned i = 0; i < g->n_layer; ++i) {
-        MuseLayerDev &l = g->layers[i];
-        caches[2*i] = {(uint4 *)l.k_cache, stride, (unsigned)l.kv_cap};
-        caches[2*i+1] = {(uint4 *)l.v_cache, stride, (unsigned)l.kv_cap};
-    }
-    caches[2*g->n_layer] = {(uint4 *)g->d_tap_ring, g->n_taps * g->D / 4, (unsigned)g->tap_cap};
-    size_t bytes = sizeof(CacheRows) * (2*g->n_layer + 1);
-    CUCHK(cudaMalloc(&g->d_caches, bytes));
-    CUCHK(cudaMemcpy(g->d_caches, caches, bytes, cudaMemcpyHostToDevice));
+    if (!front_layers)
+        CUCHK(cudaMalloc(&g->d_caches, sizeof(CacheRows) * (2*g->n_layer + 1)));
     return OC_OK;
 }
 
@@ -1002,7 +977,8 @@ void oc_muse_gpu_free(OcMuseGpu *g)
     cudaFree(g->d_emb);
     oc_cuda_exl3_free(&g->lm_head);
     cudaFree(g->d_final_norm);
-    for (uint32_t l = 0; l < g->n_layer && l < OC_MUSE_MAX_LAYERS; l++) {
+    cudaFree(g->global_kv);
+    for (uint32_t l = g->first_layer; l < g->n_layer && l < OC_MUSE_MAX_LAYERS; l++) {
         MuseLayerDev *d = &g->layers[l];
         oc_cuda_exl3_free(&d->q); oc_cuda_exl3_free(&d->k);
         oc_cuda_exl3_free(&d->v); oc_cuda_exl3_free(&d->gate);
@@ -1010,8 +986,7 @@ void oc_muse_gpu_free(OcMuseGpu *g)
         oc_cuda_exl3_free(&d->ffn_up); oc_cuda_exl3_free(&d->ffn_down);
         cudaFree(d->attn_norm); cudaFree(d->post_attn_norm);
         cudaFree(d->ffn_norm); cudaFree(d->post_ffn_norm);
-        cudaFree(d->k_cache); cudaFree(d->v_cache);
-        cudaFree(d->slot_pos);
+        if (d->ring) cudaFree(d->k_cache);
     }
     cudaFree(g->d_x); cudaFree(g->d_normed); cudaFree(g->d_q);
     cudaFree(g->d_k); cudaFree(g->d_v); cudaFree(g->d_attn);
@@ -1020,7 +995,7 @@ void oc_muse_gpu_free(OcMuseGpu *g)
     cudaFree(g->d_xl_scratch); cudaFree(g->d_argmax);
     cudaFree(g->d_partial);
     cudaFree(g->d_caches);
-    cudaFree(g->d_tap_ring); cudaFree(g->d_tap_pos_slot); cudaFree(g->d_taps_row);
+    cudaFree(g->d_tap_ring); cudaFree(g->d_taps_row);
     free(g->prefix);
     free(g);
 }
@@ -1038,6 +1013,7 @@ OcError oc_muse_gpu_init(OcMuseGpu **out, const OcLlamaModel *model,
      * Reuse is opt-in for a single trust domain, never implicit in TP. */
     const char *reuse = getenv("OC_MUSE_PREFIX_CACHE");
     if (dual && reuse && !strcmp(reuse, "1")) g->history = 16384;
+    if (dual) g->first_layer = model->cfg.n_layer / 2;
     OcError e = load_target(g, model, opt);
     if (e != OC_OK) { oc_muse_gpu_free(g); return e; }
     if (opt && opt->draft_dir && opt->draft_dir[0]) {
@@ -1053,14 +1029,11 @@ OcError oc_muse_gpu_init(OcMuseGpu **out, const OcLlamaModel *model,
         if (e != OC_OK) { oc_muse_gpu_free(g); return e; }
         oc_log(OC_LOG_INFO, "muse-gpu: pipelined prefill, %u extra prefix rows, two-device verification", g->history);
     }
-    size_t kvbytes = 0;
-    for (uint32_t l = 0; l < g->n_layer; l++)
-        kvbytes += g->layers[l].kv_cap * (size_t)g->n_kv * g->hd * 2 * sizeof(__half);
     oc_log(OC_LOG_INFO,
            "muse-gpu: %u layers, vocab %u (pad %u), ctx %u, window %u, "
-           "KV %.2f GB%s",
+           "on-demand global KV%s",
            g->n_layer, g->vocab, g->vocab_pad, g->n_ctx, g->window,
-           (double)kvbytes * 1e-9, g->draft ? ", DFlash2 enabled" : "");
+           g->draft ? ", DFlash2 enabled" : "");
     *out = g;
     return OC_OK;
 }
@@ -1159,6 +1132,95 @@ static void peer_close(OcMuseGpu *g)
     delete g->peer;
 }
 
+/* One allocation per stage, laid out as K0,V0,K1,V1,... . The prefix is
+ * contiguous in each plane, so a grow copies all live planes in one call. */
+static OcError resize_global(OcMuseGpu *g, unsigned cap, unsigned keep)
+{
+    unsigned count = 0;
+    for (unsigned i = g->first_layer; i < g->n_layer; ++i)
+        count += !g->layers[i].ring;
+    if (!count) return OC_OK;
+    size_t stride = (size_t)g->n_kv * g->hd;
+    size_t bytes = stride * sizeof(__half);
+    __half *data = nullptr;
+    CUCHK(cudaMalloc(&data, 2 * count * bytes * cap));
+    if (keep) {
+        size_t old = g->global_cap * bytes;
+        cudaError_t e = cudaMemcpy2D(data, cap * bytes, g->global_kv, old,
+                                     keep * bytes, 2 * count, cudaMemcpyDeviceToDevice);
+        if (e != cudaSuccess) { cudaFree(data); return OC_ERR_BACKEND; }
+    }
+    cudaFree(g->global_kv);
+    g->global_kv = data;
+    for (unsigned i = g->first_layer; i < g->n_layer; ++i) {
+        MuseLayerDev &l = g->layers[i];
+        if (l.ring) continue;
+        l.kv_cap = cap;
+        l.k_cache = data;
+        l.v_cache = data + stride * cap;
+        data += 2 * stride * cap;
+    }
+    return OC_OK;
+}
+
+/* Reserve actual history, not the caller's potentially enormous generation
+ * limit. Release excess storage on a much shorter cold request. Graphs hold
+ * raw addresses, as does the table used to compact accepted tree paths. */
+static OcError reserve_kv(OcMuseGpu *g, size_t required, size_t keep)
+{
+    constexpr unsigned block = 8192;
+    unsigned cap = min((size_t)g->n_ctx, (required + block - 1) / block * block);
+    if (cap <= g->global_cap && (keep || cap * 4ull >= g->global_cap)) return OC_OK;
+    if (required > g->global_cap)
+        cap = max(cap, min(g->n_ctx, g->global_cap * 2));
+    g->verify_graph.release();
+    OcMuseGpu *front = g->peer ? g->peer->front : nullptr;
+    if (front) {
+        CUCHK(cudaSetDevice(1));
+        OcError e = resize_global(front, cap, keep);
+        CUCHK(cudaSetDevice(0));
+        if (e != OC_OK) return e;
+        front->global_cap = cap;
+    }
+    OcError e = resize_global(g, cap, keep);
+    /* A failed resize invalidates the prefix and the old pointer table. */
+    g->global_cap = 0;
+    if (e != OC_OK) return e;
+    if (g->draft) {
+        CacheRows caches[OC_MUSE_MAX_LAYERS * 2 + 1];
+        unsigned stride = g->n_kv * g->hd / 8;
+        for (unsigned i = 0; i < g->n_layer; ++i) {
+            const auto &l = (i < g->first_layer ? front : g)->layers[i];
+            caches[2*i] = {(uint4 *)l.k_cache, stride, (unsigned)l.kv_cap};
+            caches[2*i+1] = {(uint4 *)l.v_cache, stride, (unsigned)l.kv_cap};
+        }
+        caches[2*g->n_layer] = {(uint4 *)g->d_tap_ring, g->tap_width / 4, g->tap_cap};
+        CUCHK(cudaMemcpy(g->d_caches, caches, sizeof(CacheRows) * (2*g->n_layer + 1),
+                         cudaMemcpyHostToDevice));
+    }
+    g->global_cap = cap;
+    return OC_OK;
+}
+
+/* Draft taps are consumed only through this row-wise projection. Store its
+ * exact FP32 output instead of five FP32 hidden states. A dense assistant
+ * can project at most 16 rows and keeps the original unprojected ring. */
+static OcError store_context(OcMuseGpu *g, unsigned rows)
+{
+    OcMuseDraft *d = g->draft;
+    const float *src = g->d_taps_row;
+    if (d->fc.xl.trellis) {
+        OcError e = muse_gemm_exl3(g, &d->fc.xl, src, d->n_taps * d->H,
+                                   d->d_ctx, d->H, rows);
+        if (e != OC_OK) return e;
+        src = d->d_ctx;
+    }
+    unsigned stride = g->tap_width / 4;
+    k_tap_store<<<dim3((stride + 255) / 256, rows), 256>>>(
+        (float4 *)g->d_tap_ring, g->tap_cap, stride, (const float4 *)src, g->d_pos);
+    return cudaGetLastError() == cudaSuccess ? OC_OK : OC_ERR_BACKEND;
+}
+
 /* Empty causal splits have zero mass. Round up to amortize graph
  * construction without changing the 128/512-key reduction boundary. */
 template<class Record>
@@ -1193,8 +1255,47 @@ static OcError replay(MuseGraph &cached, unsigned kmax, Record record)
 }
 
 static OcError target_layers(OcMuseGpu *g, size_t rows, bool capture, size_t logit_rows,
-                              unsigned kmax, const muse_tree::Path *paths, ProjectionStreams *group,
-                              unsigned first_layer = 0, OcMuseGpu *mirror = nullptr);
+                              unsigned kmax, const muse_tree::Path *paths, ProjectionStreams *group);
+
+/* The only stage boundary: forward the residual and taps, never the KV. */
+static void handoff(OcMuseGpu *g, unsigned rows, cudaStream_t stream)
+{
+    OcMuseGpu *front = g->peer->front;
+    muse_parallel::push(front->d_x, g->d_x, (size_t)rows * g->D * sizeof(float), stream);
+    unsigned width = g->D / 4, stride = width * g->n_taps;
+    for (unsigned i = 0; i < front->n_taps; ++i) {
+        if (front->tap_ids[i] >= front->n_layer) continue;
+        muse_parallel::scatter<<<dim3((width + 255) / 256, rows), 256, 0, stream>>>(
+            (const float4 *)front->d_taps_row + i * width,
+            (float4 *)g->d_taps_row + i * width, width, stride, stride);
+    }
+}
+
+static OcError verify_layers(OcMuseGpu *g, unsigned rows, bool capture, unsigned logits,
+                              unsigned kmax, const muse_tree::Path *paths, ProjectionStreams *group)
+{
+    if (g->peer) {
+        auto &peer = *g->peer;
+        OcMuseGpu *front = peer.front;
+        auto *other = group ? &front->peer->verify : nullptr;
+        cudaStream_t main = group ? group->streams[0] : nullptr;
+        cudaStream_t first = other ? other->streams[0] : nullptr;
+        size_t bytes = paths ? sizeof(muse_tree::Layout) : ((rows + 1) / 2) * sizeof(uint4);
+        muse_parallel::push(g->d_pos, front->d_pos, bytes, main);
+        muse_parallel::push(g->d_x, front->d_x, (size_t)rows * g->D * sizeof(float), main);
+        CUCHK(cudaEventRecord(peer.sent, main));
+        CUCHK(cudaSetDevice(1));
+        CUCHK(cudaStreamWaitEvent(first, peer.sent, 0));
+        auto *layout = reinterpret_cast<muse_tree::Layout *>(front->d_pos);
+        OcError e = target_layers(front, rows, capture, 0, kmax, paths ? layout->path : nullptr, other);
+        if (e != OC_OK) { cudaSetDevice(0); return e; }
+        handoff(g, rows, first);
+        CUCHK(cudaEventRecord(peer.done, first));
+        CUCHK(cudaSetDevice(0));
+        CUCHK(cudaStreamWaitEvent(main, peer.done, 0));
+    }
+    return target_layers(g, rows, capture, logits, kmax, paths, group);
+}
 
 static OcError muse_forward_chunk(OcMuseGpu *g, const uint32_t *tokens,
                                   int64_t pos0, size_t rows,
@@ -1224,16 +1325,15 @@ static OcError muse_forward_chunk(OcMuseGpu *g, const uint32_t *tokens,
 
     const unsigned kmax = (unsigned)(pos0 + rows - 1);  // physical extent, not depth
     if (!paths || rows != OC_MUSE_DRAFT_ROWS)
-        return target_layers(g, rows, capture, logit_rows, kmax, paths, nullptr);
+        return verify_layers(g, rows, capture, logit_rows, kmax, paths, nullptr);
 
     return replay(g->verify_graph.at(kmax), kmax, [&](unsigned bucket, ProjectionStreams *group) {
-        return target_layers(g, rows, true, rows, bucket, paths, group);
+        return verify_layers(g, rows, true, rows, bucket, paths, group);
     });
 }
 
 static OcError target_layers(OcMuseGpu *g, size_t rows, bool capture, size_t logit_rows,
-                              unsigned kmax, const muse_tree::Path *paths, ProjectionStreams *group,
-                              unsigned first_layer, OcMuseGpu *mirror)
+                              unsigned kmax, const muse_tree::Path *paths, ProjectionStreams *group)
 {
     cudaStream_t stream = group ? group->streams[0] : nullptr;
     const size_t D = g->D, n_head = g->n_head, n_kv = g->n_kv, hd = g->hd;
@@ -1252,8 +1352,8 @@ static OcError target_layers(OcMuseGpu *g, size_t rows, bool capture, size_t log
             if (next) k_rmsnorm_w<<<rows, threads, 0, stream>>>(g->d_x, next, g->d_normed, g->eps, D);
         }
     };
-    k_rmsnorm_w<<<rows, threads, 0, stream>>>(g->d_x, g->layers[first_layer].attn_norm, g->d_normed, g->eps, D);
-    for (uint32_t l = first_layer; l < g->n_layer; l++) {
+    k_rmsnorm_w<<<rows, threads, 0, stream>>>(g->d_x, g->layers[g->first_layer].attn_norm, g->d_normed, g->eps, D);
+    for (uint32_t l = g->first_layer; l < g->n_layer; l++) {
         MuseLayerDev *ld = &g->layers[l];
         if (group && group->fork(4) != OC_OK) return OC_ERR_BACKEND;
         OcError e = project(0, &ld->q, g->d_q, qn);
@@ -1274,20 +1374,12 @@ static OcError target_layers(OcMuseGpu *g, size_t rows, bool capture, size_t log
             (uint32_t)hd, g->d_pos, g->rope_theta, g->eps, rope);
 
         k_kv_write<<<dim3((unsigned)((kvn + 255) / 256), (unsigned)rows), 256, 0, stream>>>(
-            ld->k_cache, ld->v_cache, ld->slot_pos, g->d_k, g->d_v, g->d_pos,
+            ld->k_cache, ld->v_cache, nullptr, g->d_k, g->d_v, g->d_pos,
             ld->kv_cap, rows, (uint32_t)n_kv, (uint32_t)hd, ld->ring);
-        if (mirror) {
-            /* Keep rank zero's decode cache current without ever reading
-             * attention history over PCIe. The other stage owns later layers. */
-            auto &dest = mirror->layers[l];
-            k_kv_write<<<dim3((kvn + 255) / 256, rows), 256, 0, stream>>>(
-                dest.k_cache, dest.v_cache, dest.slot_pos, g->d_k, g->d_v, g->d_pos,
-                dest.kv_cap, rows, n_kv, hd, ld->ring);
-        }
 
         attention(
             g->d_q, ld->k_cache, ld->v_cache, g->d_attn, g->d_pos,
-            ld->slot_pos, rows, ld->kv_cap, (uint32_t)n_head, (uint32_t)n_kv,
+            nullptr, rows, ld->kv_cap, (uint32_t)n_head, (uint32_t)n_kv,
             (uint32_t)hd, ld->ring ? g->window : 0, 0, kmax, ld->ring, false,
             g->attn_scale, g->d_partial, paths, stream);
 
@@ -1300,7 +1392,7 @@ static OcError target_layers(OcMuseGpu *g, size_t rows, bool capture, size_t log
         residual(ld->post_attn_norm, ld->ffn_norm);
         if (group && g->peer) {
             e = g->peer->ffn(g, {ld->ffn_gate, ld->ffn_up, ld->ffn_down},
-                             g->peer->layer(l), g->d_normed, g->d_proj, group);
+                             g->peer->weights[l], g->d_normed, g->d_proj, group);
             if (e != OC_OK) return e;
         } else {
             if (group && group->fork(2) != OC_OK) return OC_ERR_BACKEND;
@@ -1393,14 +1485,19 @@ static OcError draft_context(OcMuseGpu *g, const float *src, size_t rows, Projec
     const size_t H = d->H, taps_h = d->n_taps * H;
     cudaStream_t stream = group ? group->streams[0] : nullptr;
     if (!src) {
-        unsigned stride = taps_h / 4;
+        unsigned stride = g->tap_width / 4;
+        float *dst = d->fc.xl.trellis ? d->d_ctx : d->d_taps_in;
         k_gather_taps<<<dim3((stride + 255) / 256, rows), 256, 0, stream>>>(
-            (const float4 *)g->d_tap_ring, (float4 *)d->d_taps_in, d->d_pos, g->tap_cap, stride);
-        src = d->d_taps_in;
+            (const float4 *)g->d_tap_ring, (float4 *)dst, d->d_pos, g->tap_cap, stride);
+        src = dst;
     }
-    OcError e = draft_gemm(g, src, taps_h, d->fc, d->d_ctx, H, rows, H, taps_h, stream);
-    if (e != OC_OK) return e;
-    k_rmsnorm_w<<<rows, 256, 0, stream>>>(d->d_ctx, d->hidden_norm, d->d_ctx, d->eps, H);
+    OcError e;
+    if (!d->fc.xl.trellis) {
+        e = draft_gemm(g, src, taps_h, d->fc, d->d_ctx, H, rows, H, taps_h, stream);
+        if (e != OC_OK) return e;
+        src = d->d_ctx;
+    }
+    k_rmsnorm_w<<<rows, 256, 0, stream>>>(src, d->hidden_norm, d->d_ctx, d->eps, H);
     /* per-layer ctx K/V into the rings */
     const size_t kvn = d->n_kv * d->hd;
     for (uint32_t l = 0; l < d->n_layer; l++) {
@@ -1440,7 +1537,7 @@ static OcError draft_build_ctx_batch(OcMuseGpu *g, int64_t p0, size_t rows)
     } else {
         size_t slot = (size_t)p0 % g->tap_cap;
         const float *src = rows <= g->tap_cap - slot
-            ? g->d_tap_ring + slot * d->n_taps * d->H : nullptr;
+            ? g->d_tap_ring + slot * g->tap_width : nullptr;
         e = draft_context(g, src, rows, nullptr);
     }
     if (muse_trace()) {
@@ -1812,8 +1909,12 @@ static OcError draft_load(OcMuseGpu *g, const char *dir)
     for (uint32_t l = 0; l < d->n_layer; ++l)
         if (!d->layers[l].k.xl.trellis || !d->layers[l].v.xl.trellis)
             d->ctx_batch = OC_MUSE_DRAFT_ROWS;
-    CUCHK(cudaMalloc(&d->d_taps_in, d->ctx_batch * taps_h * sizeof(float)));
-    CUCHK(cudaMalloc(&d->d_ctx, d->ctx_batch * H * sizeof(float)));
+    g->tap_cap = min(g->n_ctx, g->window + OC_MUSE_MAX_CHUNK + g->history);
+    g->tap_width = d->fc.xl.trellis ? H : taps_h;
+    CUCHK(cudaMalloc(&g->d_tap_ring, (size_t)g->tap_cap * g->tap_width * sizeof(float)));
+    if (!d->fc.xl.trellis)
+        CUCHK(cudaMalloc(&d->d_taps_in, d->ctx_batch * taps_h * sizeof(float)));
+    CUCHK(cudaMalloc(&d->d_ctx, OC_MUSE_MAX_CHUNK * H * sizeof(float)));
     CUCHK(cudaMalloc(&d->d_hidden, block * H * sizeof(float)));
     CUCHK(cudaMalloc(&d->d_normed, block * H * sizeof(float)));
     CUCHK(cudaMalloc(&d->d_conv_dyn, block * 2 * d->ksz * d->groups * sizeof(float)));
@@ -1849,22 +1950,18 @@ static OcError target_forward_step(OcMuseGpu *g, const uint32_t *tokens,
 {
     const bool capture = g->draft != NULL;
     double t0 = muse_now();
+    if (pos0 + rows > g->global_cap) {
+        OcError e = reserve_kv(g, pos0 + rows, pos0);
+        if (e != OC_OK) return e;
+    }
     OcError e = muse_forward_chunk(g, tokens, pos0, rows, capture, logit_rows, layout);
-    if (e != OC_OK) return e;
+    if (e != OC_OK) { cudaSetDevice(0); return e; }
     if (muse_trace()) {
         cudaDeviceSynchronize();
         oc_log(OC_LOG_INFO, "trace: target rows=%zu pos=%lld %.2f ms",
                rows, (long long)pos0, (muse_now() - t0) * 1e3);
     }
-    if (capture) {
-        size_t nd = (size_t)g->n_taps * g->D;
-        dim3 tg((unsigned)((nd + 255) / 256), (unsigned)rows);
-        k_tap_store<<<tg, 256>>>(g->d_tap_ring, g->d_tap_pos_slot,
-                                 g->tap_cap, g->n_taps, g->D, g->d_taps_row,
-                                 g->d_pos, rows);
-        if (cudaGetLastError() != cudaSuccess) return OC_ERR_BACKEND;
-    }
-    return OC_OK;
+    return capture ? store_context(g, rows) : OC_OK;
 }
 
 struct MuseStats {

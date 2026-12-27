@@ -19,9 +19,8 @@ static __global__ void k_prompt_positions(int64_t *pos, unsigned base, unsigned 
     if (threadIdx.x < rows) pos[threadIdx.x] = base + threadIdx.x;
 }
 
-/* The embedding lookup is the only remote read. Stage 1 (GPU 1) keeps
- * its own prompt KV and sends new KV to the full GPU 0 cache while working.
- * The stages share one handoff slot. GPU 1 may start the next block as
+/* The embedding lookup is the only remote read. Both stages retain their
+ * own prompt KV for verification. GPU 1 may start the next block as
  * soon as this block is sent; it waits only before reusing that slot. */
 static OcError prompt_pipeline(OcMuseGpu *g, const uint32_t *ids, size_t n, size_t start)
 {
@@ -41,28 +40,18 @@ static OcError prompt_pipeline(OcMuseGpu *g, const uint32_t *ids, size_t n, size
         k_prompt_positions<<<1, OC_MUSE_MAX_CHUNK>>>(front->d_pos, pos, rows);
         k_embed_gather<<<dim3(6, rows), 256>>>(g->d_emb, front->d_argmax + pos, front->d_x, g->D);
         k_rmsnorm_plain<<<rows, 256>>>(front->d_x, front->d_x, front->eps, front->D);
-        OcError e = target_layers(front, rows, true, 0, last, nullptr, nullptr, 0, g);
+        OcError e = target_layers(front, rows, true, 0, last, nullptr, nullptr);
         if (e != OC_OK) return e;
         if (pos != start) CUCHK(cudaStreamWaitEvent(nullptr, peer.sent, 0));
-        size_t bytes = (size_t)rows * g->D * sizeof(float);
-        muse_parallel::push(front->d_x, g->d_x, bytes, nullptr);
-        for (unsigned i = 0; i < front->n_taps; ++i) {
-            if (front->tap_ids[i] >= front->n_layer) continue;
-            unsigned width = g->D / 4, stride = width * g->n_taps;
-            dim3 grid((width + 255) / 256, rows);
-            muse_parallel::scatter<<<grid, 256>>>(
-                (const float4 *)front->d_taps_row + i * width,
-                (float4 *)g->d_taps_row + i * width, width, stride, stride);
-        }
+        handoff(g, rows, nullptr);
         CUCHK(cudaEventRecord(peer.done));
         CUCHK(cudaSetDevice(0));
         CUCHK(cudaStreamWaitEvent(nullptr, peer.done, 0));
         k_prompt_positions<<<1, OC_MUSE_MAX_CHUNK>>>(g->d_pos, pos, rows);
-        e = target_layers(g, rows, true, pos + rows == n, last, nullptr, nullptr, front->n_layer);
+        e = target_layers(g, rows, true, pos + rows == n, last, nullptr, nullptr);
         if (e != OC_OK) return e;
-        dim3 grid((g->n_taps * g->D + 255) / 256, rows);
-        k_tap_store<<<grid, 256>>>(g->d_tap_ring, g->d_tap_pos_slot, g->tap_cap, g->n_taps,
-                                   g->D, g->d_taps_row, g->d_pos, rows);
+        e = store_context(g, rows);
+        if (e != OC_OK) return e;
         CUCHK(cudaEventRecord(peer.sent));
         pos += rows;
     }
@@ -71,6 +60,8 @@ static OcError prompt_pipeline(OcMuseGpu *g, const uint32_t *ids, size_t n, size
 
 static OcError prompt_forward(OcMuseGpu *g, const uint32_t *ids, size_t n, size_t pos)
 {
+    OcError reserved = reserve_kv(g, n + OC_MUSE_DRAFT_ROWS, pos);
+    if (reserved != OC_OK) return reserved;
     if (g->peer) {
         OcError e = prompt_pipeline(g, ids, n, pos);
         if (e != OC_OK) cudaSetDevice(0);
