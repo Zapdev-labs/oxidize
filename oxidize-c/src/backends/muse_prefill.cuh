@@ -50,8 +50,6 @@ static OcError prompt_pipeline(OcMuseGpu *g, const uint32_t *ids, size_t n, size
         k_prompt_positions<<<1, OC_MUSE_MAX_CHUNK>>>(g->d_pos, pos, rows);
         e = target_layers(g, rows, true, pos + rows == n, last, nullptr, nullptr);
         if (e != OC_OK) return e;
-        e = store_context(g, rows);
-        if (e != OC_OK) return e;
         CUCHK(cudaEventRecord(peer.sent));
         pos += rows;
     }

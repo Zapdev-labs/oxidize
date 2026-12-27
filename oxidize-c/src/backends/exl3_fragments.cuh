@@ -16,8 +16,8 @@ OcError expand(const OcCudaExl3Mat &gate, const OcCudaExl3Mat &up,
                cudaStream_t stream);
 OcError prepare(const float *input, const __half *scale, unsigned width,
                 __half *fragments, cudaStream_t stream);
-OcError project_gate(const OcCudaExl3Mat &w, const __half *fragments, float *tmp,
-                     float *peer, cudaStream_t stream);
+OcError project_peer(const OcCudaExl3Mat &w, const __half *fragments, float *tmp,
+                     float *peer, unsigned stride, cudaStream_t stream);
 OcError project_attention(const OcCudaExl3Mat &w, const float *input, const float *gate,
                           float *out, __half *scratch, cudaStream_t stream);
 OcError project(const OcCudaExl3Mat &w, const __half *fragments,

@@ -40,6 +40,12 @@ struct Buffers {
     unsigned *arrivals;
 };
 
+static size_t column_bytes(const OcCudaExl3Mat &w)
+{
+    /* Only the 3.5-bit lanes are padded to four bits during upload. */
+    return w.input_dim * (w.bits_twice == 7 ? 8 : w.bits_twice) / 16;
+}
+
 static OcError copy_slice(OcCudaExl3Mat &to, const OcCudaExl3Mat &w, size_t first, int owner)
 {
     if (!w.strips || first >= w.output_dim || first % 128) return OC_ERR_MODEL;
@@ -56,7 +62,8 @@ static OcError copy_slice(OcCudaExl3Mat &to, const OcCudaExl3Mat &w, size_t firs
     to.bits_twice = w.bits_twice;
     to.codebook = w.codebook;
     to.strips = w.strips;
-    OcError e = copy((const char *)w.trellis + first * k / 2, &to.trellis, n * k / 2);
+    size_t bytes = column_bytes(w);
+    OcError e = copy((const char *)w.trellis + first * bytes, &to.trellis, n * bytes);
     if (e == OC_OK) e = copy(w.suh_h, &to.suh_h, k * sizeof(__half));
     if (e == OC_OK) e = copy((const __half *)w.svh_h + first, &to.svh_h, n * sizeof(__half));
     return e;
@@ -80,8 +87,8 @@ struct Peer {
     Buffers right = {};
     unsigned *left_arrivals = nullptr;
     OcCudaExl3Mat head = {};
-    float *input = nullptr, *output = nullptr, *logits = nullptr;
-    unsigned vocab_cut = 0;
+    float *input = nullptr, *logits = nullptr;
+    unsigned verify_cut = 0, draft_cut = 0;
     cudaStream_t stream = nullptr;
     cudaEvent_t sent = nullptr, left_ready = nullptr, right_ready = nullptr, done = nullptr;
     unsigned mid = 0, out = 0;
@@ -150,14 +157,21 @@ struct Peer {
             }
         }
         if (g->lm_head.trellis) {
-            vocab_cut = (g->vocab_pad / 2 + 2048) & ~255u;
-            if (vocab_cut >= g->vocab) return OC_ERR_MODEL;
-            OcError e = copy_slice(head, g->lm_head, vocab_cut, owner);
+            /* During verification the owner also projects the draft taps.
+             * Give the helper three fifths of the head. Draft selection
+             * uses a balanced suffix of that same allocation. */
+            draft_cut = (g->vocab_pad / 2 + 2048) & ~255u;
+            verify_cut = g->draft && g->draft->fc.xl.trellis
+                       ? (g->vocab_pad * 2 / 5) & ~255u : draft_cut;
+            if (!verify_cut || draft_cut >= g->vocab) return OC_ERR_MODEL;
+            OcError e = copy_slice(head, g->lm_head, verify_cut, owner);
             if (e != OC_OK) return e;
             CUCHK(cudaMalloc(&logits, rows * head.output_dim * sizeof(float)));
         }
         size_t width = g->n_ff - mid;
-        CUCHK(cudaMalloc(&right.gate, rows * max(width, (size_t)g->n_head * g->hd) * sizeof(float)));
+        /* Gate, attention gate and down projection run on the same stream. */
+        size_t scratch_width = max(max(width, (size_t)g->n_head * g->hd), (size_t)g->D - out);
+        CUCHK(cudaMalloc(&right.gate, rows * scratch_width * sizeof(float)));
         CUCHK(cudaMalloc(&right.up, rows * width * sizeof(float)));
         CUCHK(cudaMalloc(&right.scratch, 2 * rows * g->D * sizeof(__half)));
         CUCHK(cudaMalloc(&right.fragments, rows * g->n_ff * sizeof(__half)));
@@ -165,7 +179,6 @@ struct Peer {
         CUCHK(cudaMalloc(&right.arrivals, counters));
         CUCHK(cudaMemset(right.arrivals, 0, counters));
         CUCHK(cudaMalloc(&input, rows * g->D * sizeof(float)));
-        CUCHK(cudaMalloc(&output, rows * (g->D - out) * sizeof(float)));
         CUCHK(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
         CUCHK(cudaEventCreateWithFlags(&right_ready, cudaEventDisableTiming));
         CUCHK(cudaEventCreateWithFlags(&done, cudaEventDisableTiming));
@@ -194,7 +207,7 @@ struct Peer {
             for (auto &gate : attention_gate) oc_cuda_exl3_free(&gate);
             oc_cuda_exl3_free(&head);
             cudaFree(logits);
-            cudaFree(input); cudaFree(output);
+            cudaFree(input);
             cudaFree(right.gate); cudaFree(right.up);
             cudaFree(right.scratch); cudaFree(right.fragments);
             cudaFree(right.arrivals);
@@ -228,13 +241,18 @@ struct Peer {
                 result, first ? g->vocab - first : pad, pad, lists + (first ? 16 * K : 0), first);
             return cudaGetLastError() == cudaSuccess ? OC_OK : OC_ERR_BACKEND;
         };
-        OcCudaExl3Mat local = g->lm_head;
-        local.output_dim = vocab_cut;
+        const unsigned cut = K == 1 ? verify_cut : draft_cut;
+        OcCudaExl3Mat local = g->lm_head, remote = head;
+        local.output_dim = cut;
+        const unsigned skip = cut - verify_cut;
+        remote.trellis = (const char *)head.trellis + skip * column_bytes(head);
+        remote.svh_h = (const __half *)head.svh_h + skip;
+        remote.output_dim -= skip;
         OcError e = partial(local, x, g->d_logits, projection_scratch(g, 0), 0, main);
         if (e != OC_OK) return e;
         CUCHK(cudaSetDevice(helper));
         CUCHK(cudaStreamWaitEvent(stream, sent, 0));
-        e = partial(head, input, logits, right.scratch, vocab_cut, stream);
+        e = partial(remote, input, logits, right.scratch, cut, stream);
         if (e != OC_OK) return e;
         CUCHK(cudaEventRecord(done, stream));
         CUCHK(cudaSetDevice(owner));
@@ -253,7 +271,7 @@ struct Peer {
         CUCHK(cudaEventRecord(sent, send));
         CUCHK(cudaSetDevice(helper));
         CUCHK(cudaStreamWaitEvent(stream, sent, 0));
-        e = exl3_fragments::project_gate(w, right.scratch, right.gate, g->d_gate, stream);
+        e = exl3_fragments::project_peer(w, right.scratch, right.gate, g->d_gate, w.output_dim, stream);
         if (e != OC_OK) return e;
         CUCHK(cudaEventRecord(done, stream));
         CUCHK(cudaSetDevice(owner));
@@ -279,10 +297,8 @@ struct Peer {
         if (e != OC_OK) return e;
         CUCHK(cudaEventRecord(right_ready, stream));
         CUCHK(cudaStreamWaitEvent(stream, left_ready, 0));
-        e = exl3_fragments::project(peer.down, right.fragments, output, d - out, stream);
+        e = exl3_fragments::project_peer(peer.down, right.fragments, right.gate, y + out, d, stream);
         if (e != OC_OK) return e;
-        scatter<<<dim3((d - out + 1023) / 1024, rows), 256, 0, stream>>>(
-            (const float4 *)output, (float4 *)(y + out), (d - out) / 4, d / 4, (d - out) / 4);
         CUCHK(cudaEventRecord(done, stream));
 
         CUCHK(cudaSetDevice(owner));

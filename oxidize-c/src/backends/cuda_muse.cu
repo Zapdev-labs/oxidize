@@ -1205,18 +1205,18 @@ static OcError reserve_kv(OcMuseGpu *g, size_t required, size_t keep)
 /* Draft taps are consumed only through this row-wise projection. Store its
  * exact FP32 output instead of five FP32 hidden states. A dense assistant
  * can project at most 16 rows and keeps the original unprojected ring. */
-static OcError store_context(OcMuseGpu *g, unsigned rows)
+static OcError store_context(OcMuseGpu *g, unsigned rows, cudaStream_t stream, unsigned lane)
 {
     OcMuseDraft *d = g->draft;
     const float *src = g->d_taps_row;
     if (d->fc.xl.trellis) {
         OcError e = muse_gemm_exl3(g, &d->fc.xl, src, d->n_taps * d->H,
-                                   d->d_ctx, d->H, rows);
+                                   d->d_ctx, d->H, rows, stream, lane);
         if (e != OC_OK) return e;
         src = d->d_ctx;
     }
     unsigned stride = g->tap_width / 4;
-    k_tap_store<<<dim3((stride + 255) / 256, rows), 256>>>(
+    k_tap_store<<<dim3((stride + 255) / 256, rows), 256, 0, stream>>>(
         (float4 *)g->d_tap_ring, g->tap_cap, stride, (const float4 *)src, g->d_pos);
     return cudaGetLastError() == cudaSuccess ? OC_OK : OC_ERR_BACKEND;
 }
@@ -1424,13 +1424,26 @@ static OcError target_layers(OcMuseGpu *g, size_t rows, bool capture, size_t log
         }
     }
 
+    /* Only the final stage owns a draft. The captured features do not
+     * depend on logits: project them alongside the split verification head.
+     * Prefill needs the full scratch arena and stays on the main stream. */
+    const bool overlap = capture && g->draft && group && g->peer && logit_rows;
+    if (capture && g->draft) {
+        if (overlap && group->fork(4) != OC_OK) return OC_ERR_BACKEND;
+        OcError e = store_context(g, rows, overlap ? group->streams[3] : stream, overlap ? 3 : 0);
+        if (e != OC_OK) return e;
+    }
+
     if (logit_rows) {
         const float *x = g->d_x + (rows - logit_rows) * D;
         rows = logit_rows;
         k_rmsnorm_w<<<rows, threads, 0, stream>>>(x, g->d_final_norm, g->d_normed, g->eps, D);
-        if (group && g->peer)
-            return g->peer->select<1>(g, g->d_normed, rows, g->logit_scale, g->softcap,
-                                      nullptr, g->d_argmax, group);
+        if (group && g->peer) {
+            OcError e = g->peer->select<1>(g, g->d_normed, rows, g->logit_scale, g->softcap,
+                                           nullptr, g->d_argmax, group);
+            if (e != OC_OK) return e;
+            return overlap ? group->join(4) : OC_OK;
+        }
         OcError e = muse_gemm_exl3(g, &g->lm_head, g->d_normed, D,
                                    g->d_logits, g->vocab_pad, rows, stream);
         if (e != OC_OK) return e;
@@ -1965,7 +1978,7 @@ static OcError target_forward_step(OcMuseGpu *g, const uint32_t *tokens,
         oc_log(OC_LOG_INFO, "trace: target rows=%zu pos=%lld %.2f ms",
                rows, (long long)pos0, (muse_now() - t0) * 1e3);
     }
-    return capture ? store_context(g, rows) : OC_OK;
+    return OC_OK;
 }
 
 struct MuseStats {

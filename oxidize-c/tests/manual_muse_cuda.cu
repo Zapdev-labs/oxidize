@@ -217,7 +217,7 @@ static void check_expand(OcCudaExl3Mat w, const float *x, float *y, float *scrat
     unsigned width = w.output_dim / 2, rows = 16, n = rows * width;
     w.output_dim = width;
     OcCudaExl3Mat up = w;
-    up.trellis = (const char *)w.trellis + width * w.input_dim / 2;
+    up.trellis = (const char *)w.trellis + width * w.input_dim * std::max(8u, w.bits_twice) / 16;
     up.svh_h = (const __half *)w.svh_h + width;
     const __half *scale = (const __half *)w.suh_h + width;
     /* A shared input need not have the same scales for both matrices. */
@@ -254,6 +254,28 @@ static void check_expand(OcCudaExl3Mat w, const float *x, float *y, float *scrat
     CHECK(cudaFree(fragments) == cudaSuccess);
 }
 
+/* A helper writes a column slice, not a compact output. Check both
+ * neighboring shards and every row against the unsplit A16 projection. */
+static void check_peer_result(const OcCudaExl3Mat &w, const float *x, float *y, float *scratch)
+{
+    unsigned k = w.input_dim, n = w.output_dim, stride = n + 8;
+    auto *fragments = reinterpret_cast<__half *>(scratch);
+    std::vector<float> ref(16 * n), got(16 * stride);
+    CHECK(oc_cuda_exl3_gemm_a16(&w, x, k, y, n, 16, scratch, nullptr) == OC_OK);
+    CHECK(cudaMemcpy(ref.data(), y, ref.size() * sizeof(float), cudaMemcpyDeviceToHost) == cudaSuccess);
+    CHECK(cudaMemset(y, 0xff, got.size() * sizeof(float)) == cudaSuccess);
+    CHECK(exl3_fragments::prepare(x, (const __half *)w.suh_h, k, fragments, nullptr) == OC_OK);
+    CHECK(exl3_fragments::project_peer(w, fragments, y + got.size(), y + 4, stride, nullptr) == OC_OK);
+    CHECK(cudaMemcpy(got.data(), y, got.size() * sizeof(float), cudaMemcpyDeviceToHost) == cudaSuccess);
+    for (unsigned r = 0; r < 16; ++r) {
+        for (unsigned j = 0; j < stride; ++j) {
+            float v = got[r * stride + j];
+            if (j < 4 || j >= n + 4) CHECK(std::isnan(v));
+            else CHECK(v == ref[r * n + j - 4]);
+        }
+    }
+}
+
 static int check_matrices(unsigned K, unsigned N, std::initializer_list<unsigned> bits)
 {
     const unsigned M = 256, xs = K + 3, ys = N + 5;
@@ -283,6 +305,7 @@ static int check_matrices(unsigned K, unsigned N, std::initializer_list<unsigned
         CHECK(oc_cuda_exl3_upload(&cpu, &gpu) == OC_OK);
         CHECK(oc_exl3_matmul(&cpu, x.data(), xs, reference.data(), ys, M) == OC_OK);
         check_a16(gpu, dx, dy, scratch, xs, ys, reference);
+        if (gpu.strips) check_peer_result(gpu, dx, dy, scratch);
         if (gpu.strips && K >= N && N % 256 == 0) check_expand(gpu, dx, dy, scratch);
         for (unsigned rows : {1, 3, 8, 9, 15, 16, 17, 32, 33}) {
             CHECK(cudaMemset(dy, 0xff, y.size() * sizeof(float)) == cudaSuccess);
@@ -380,8 +403,9 @@ int main()
     check_vocab();
     CHECK(check_matrices(384, 640, {2, 3, 4, 5, 6, 7, 8, 10, 12, 14, 16}) == 0);
     /* Two full K strips; the narrow N path also batches multiple 16-row tiles. */
-    CHECK(check_matrices(1024, 256, {7, 8}) == 0);
-    CHECK(check_matrices(1024, 512, {7, 8}) == 0);
+    CHECK(check_matrices(1024, 256, {7, 8, 10, 12}) == 0);
+    CHECK(check_matrices(1024, 512, {7, 8, 10, 12}) == 0);
+    CHECK(check_matrices(512, 640, {10, 12}) == 0);
     std::puts("EXL3 CUDA parity: PASS");
     if (const char *model = std::getenv("OC_MUSE_TEST_MODEL")) check_prefix(model);
     return 0;

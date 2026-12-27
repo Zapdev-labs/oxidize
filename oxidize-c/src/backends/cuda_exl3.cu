@@ -51,6 +51,61 @@ static __global__ void pack_strips(const unsigned *src, uint4 *dst, unsigned str
         make_uint4(load(0), load(8), load(16), load(24));
 }
 
+/* The 5/6-bit draft projections have 40/48 bits per lane. Keep the
+ * low words together for a single vector load, then the remaining
+ * 8/16 bits per slice in the same strip. No padding or requantization. */
+template<unsigned Bits>
+static __global__ void pack_wide(const unsigned *src, unsigned *dst, unsigned strips)
+{
+    constexpr unsigned words = 8 * Bits, extra = words - 32;
+    unsigned i = threadIdx.x, bit = (i % 32) * words;
+    unsigned strip = blockIdx.x * strips + blockIdx.y;
+    const unsigned *p = src + ((blockIdx.y * 32 + i / 32) * gridDim.x + blockIdx.x) * words;
+    unsigned *block = dst + strip * 32 * words;
+    uint4 low;
+    unsigned high[4];
+    #pragma unroll
+    for (unsigned j = 0; j < 4; ++j) {
+        const unsigned *w = p + j * 8 * gridDim.x * words;
+        unsigned k = (bit + extra) / 32;
+        reinterpret_cast<unsigned *>(&low)[j] =
+            __funnelshift_l(w[(k + 1) % words], w[k], (bit + extra) & 31);
+        high[j] = __funnelshift_l(w[bit / 32 + 1], w[bit / 32], bit & 31) >> (32 - extra);
+    }
+    reinterpret_cast<uint4 *>(block)[i] = low;
+    unsigned *tail = block + 4 * 256;
+    if (Bits == 5)
+        tail[i] = high[0] | high[1] << 8 | high[2] << 16 | high[3] << 24;
+    else
+        reinterpret_cast<uint2 *>(tail)[i] = make_uint2(
+            high[0] | high[1] << 16, high[2] | high[3] << 16);
+}
+
+static __device__ __forceinline__ uint4 decode_wide(unsigned word, uint2 high,
+                                                     unsigned j, unsigned lane, unsigned bits)
+{
+    unsigned ext = bits == 5 ? (high.x >> (8 * j)) & 255
+                             : ((j < 2 ? high.x : high.y) >> (16 * (j & 1))) & 65535;
+    unsigned prev = __shfl_sync(~0u, word, (lane + 31) & 31);
+    unsigned prefix = (prev << (8 * bits - 32)) | ext;
+    unsigned idx[8];
+    #pragma unroll
+    for (unsigned t = 0; t < 8; ++t) {
+        unsigned shift = (7 - t) * bits;
+        idx[t] = (shift >= 32 ? prefix >> (shift - 32)
+                              : __funnelshift_r(word, prefix, shift)) & 65535;
+    }
+    return make_uint4(mul1_pair(idx[0], idx[1]), mul1_pair(idx[4], idx[5]),
+                      mul1_pair(idx[2], idx[3]), mul1_pair(idx[6], idx[7]));
+}
+
+static __device__ __forceinline__ uint2 strip_tail(const unsigned *block, unsigned i,
+                                                   unsigned bits)
+{
+    const unsigned *tail = block + 4 * 256;
+    return bits == 5 ? make_uint2(tail[i], 0) : reinterpret_cast<const uint2 *>(tail)[i];
+}
+
 /* Each lane reads the preceding 16 bits and its eight weights (4*b
  * bits), spanning at most three 32-bit words, wrapping within this tile. */
 template<bool FourBit>
@@ -81,6 +136,12 @@ struct Trellis {
 
     __device__ __forceinline__ uint4 operator()(unsigned kt, unsigned nt, unsigned lane) const
     {
+        if (!FourBit && strips && bits > 8) {
+            const unsigned *block = packed + (nt * strips + kt / 32) * 128 * bits;
+            unsigned i = kt % 8 * 32 + lane, j = kt / 8 % 4;
+            return decode_wide(block[4 * i + j], strip_tail(block, i, bits / 2),
+                               j, lane, bits / 2);
+        }
         if (FourBit || strips) {
             unsigned word = strips
                 ? (((nt * strips + kt / 32) * 8 + kt % 8) * 32 + lane) * 4 + kt / 8 % 4
@@ -265,8 +326,9 @@ static __global__ void expand_fragments(Expansion e, unsigned width)
  * decode across all token groups, and each activation across adjacent
  * output tiles. Reduce in batches of eight fragments to bound shared memory.
  * Never change the K partition or its summation order with the tile width. */
-template<unsigned Groups, unsigned Tiles, bool FourBit, bool Strip = false, bool Pair = false>
-static __global__ void __launch_bounds__(256, Pair ? 3 : Strip ? 5 : 1)
+template<unsigned Groups, unsigned Tiles, bool FourBit, bool Strip = false, bool Pair = false,
+         unsigned Wide = 0>
+static __global__ void __launch_bounds__(256, Pair || Wide ? 3 : Strip ? 5 : 1)
 project_a16(Trellis<FourBit> w, const uint2 *__restrict__ in,
             float *out, unsigned rows, unsigned K, size_t stride, Expansion pair = {})
 {
@@ -287,20 +349,24 @@ project_a16(Trellis<FourBit> w, const uint2 *__restrict__ in,
     #pragma unroll (!Strip && FourBit && Groups <= 2 && Tiles == 1 ? 4 : 1)
     for (unsigned strip = 0; strip < K / (128 * steps); ++strip) {
         uint4 words;
+        uint2 high;
         if (Strip) {
             static_assert(!Strip || Tiles == 1);
-            words = reinterpret_cast<const uint4 *>(w.packed)[
-                (nt * (K / 512) + strip) * 256 + threadIdx.x];
+            const unsigned *block = w.packed + (nt * (K / 512) + strip) * 256 * (Wide ? Wide : 4);
+            words = reinterpret_cast<const uint4 *>(block)[threadIdx.x];
+            if (Wide) high = strip_tail(block, threadIdx.x, Wide);
         }
         #pragma unroll
         for (unsigned s = 0; s < steps; ++s) {
             unsigned kt = (strip * steps + s) * 8 + warp;
             uint4 a[Tiles];
-            #pragma unroll
-            for (unsigned t = 0; t < Tiles; ++t)
-                a[t] = Strip ? w.decode(s == 0 ? words.x : s == 1 ? words.y :
-                                        s == 2 ? words.z : words.w, lane)
-                             : w(kt, nt + t, lane);
+            if (Strip) {
+                unsigned word = s == 0 ? words.x : s == 1 ? words.y : s == 2 ? words.z : words.w;
+                a[0] = Wide ? decode_wide(word, high, s, lane, Wide) : w.decode(word, lane);
+            } else {
+                #pragma unroll
+                for (unsigned t = 0; t < Tiles; ++t) a[t] = w(kt, nt + t, lane);
+            }
             #pragma unroll
             for (unsigned g = 0; g < Groups; ++g) {
                 uint2 b = in[(kt * pitch + (Strip ? 0 : g0) + g) * 32 + lane];
@@ -363,9 +429,15 @@ static void project_ready(const OcCudaExl3Mat *w, float *y, size_t ys, unsigned 
         if (w->bits_twice == 8)
             project_a16<Groups, 1, true, true><<<grid, 256, 0, stream>>>(
                 Trellis<true>{packed, N / 16, 8, w->strips}, (const uint2 *)scratch, y, rows, K, ys);
-        else
+        else if (w->bits_twice == 7)
             project_a16<Groups, 1, false, true><<<grid, 256, 0, stream>>>(
                 Trellis<false>{packed, N / 16, 7, w->strips}, (const uint2 *)scratch, y, rows, K, ys);
+        else if (w->bits_twice == 10)
+            project_a16<Groups, 1, false, true, false, 5><<<grid, 256, 0, stream>>>(
+                Trellis<false>{packed, N / 16, 10, w->strips}, (const uint2 *)scratch, y, rows, K, ys);
+        else
+            project_a16<Groups, 1, false, true, false, 6><<<grid, 256, 0, stream>>>(
+                Trellis<false>{packed, N / 16, 12, w->strips}, (const uint2 *)scratch, y, rows, K, ys);
     } else if (w->bits_twice == 8)
         project_a16<Groups, Tiles><<<grid, 256, 0, stream>>>(Trellis<true>{packed, N / 16, 8, w->strips},
                                                  (const uint2 *)scratch, y, rows, K, ys);
@@ -400,7 +472,7 @@ OcError exl3_fragments::expand(const OcCudaExl3Mat &gate, const OcCudaExl3Mat &u
     uint2 *inputs = reinterpret_cast<uint2 *>(scratch);
     prepare_pair<<<dim3(k / 128, 4), 128, 0, stream>>>(
         x, (const __half *)gate.suh_h, (const __half *)up.suh_h, k, inputs);
-    if (gate.strips && up.strips && gate.bits_twice == up.bits_twice) {
+    if (gate.strips && up.strips && gate.bits_twice <= 8 && gate.bits_twice == up.bits_twice) {
         auto launch = [&](auto weights) {
             project_a16<2, 1, decltype(weights)::four_bit, true, true>
                 <<<width / 8, 256, 0, stream>>>(weights, inputs, a, 16, k, width, pair);
@@ -464,7 +536,10 @@ OcError exl3_fragments::project_attention(const OcCudaExl3Mat &w, const float *i
     return cudaGetLastError() == cudaSuccess ? OC_OK : OC_ERR_BACKEND;
 }
 
-static __global__ void return_gate(const float *src, const __half *scale, unsigned width, float *dst)
+/* Inverse transform directly into the owning GPU's output columns.
+ * Contiguous float4 stores avoid a separate peer scatter per FFN. */
+static __global__ void return_columns(const float *src, const __half *scale, unsigned width,
+                                      float *dst, unsigned stride)
 {
     unsigned lane = threadIdx.x, col = lane / 4 * 16 + 2 * (lane & 3);
     unsigned base = blockIdx.y * width + blockIdx.x * 128;
@@ -480,15 +555,15 @@ static __global__ void return_gate(const float *src, const __half *scale, unsign
         reinterpret_cast<float *>(row)[k] = v[j] * __half2float(scale[blockIdx.x * 128 + k]);
     }
     __syncwarp();
-    reinterpret_cast<float4 *>(dst + base)[lane] = row[lane];
+    reinterpret_cast<float4 *>(dst + blockIdx.y * stride + blockIdx.x * 128)[lane] = row[lane];
 }
 
-OcError exl3_fragments::project_gate(const OcCudaExl3Mat &w, const __half *fragments, float *tmp,
-                                     float *peer, cudaStream_t stream)
+OcError exl3_fragments::project_peer(const OcCudaExl3Mat &w, const __half *fragments, float *tmp,
+                                     float *peer, unsigned stride, cudaStream_t stream)
 {
     project_ready<2, 1, false>(&w, tmp, w.output_dim, 16, fragments, stream);
-    return_gate<<<dim3(w.output_dim / 128, 16), 32, 0, stream>>>(
-        tmp, (const __half *)w.svh_h, w.output_dim, peer);
+    return_columns<<<dim3(w.output_dim / 128, 16), 32, 0, stream>>>(
+        tmp, (const __half *)w.svh_h, w.output_dim, peer, stride);
     return cudaGetLastError() == cudaSuccess ? OC_OK : OC_ERR_BACKEND;
 }
 
@@ -573,13 +648,17 @@ OcError oc_cuda_exl3_upload(const OcExl3Matrix *m, OcCudaExl3Mat *out)
         cudaFree(tr); return OC_ERR_BACKEND;
     }
     size_t nin = m->input_dim, nout = m->output_dim;
-    if ((m->bits_twice == 8 || m->bits_twice == 7) && nin % 512 == 0) {
+    unsigned b = m->bits_twice;
+    if ((b == 7 || b == 8 || b == 10 || b == 12) && nin % 512 == 0) {
         uint4 *packed = nullptr;
-        if (cudaMalloc(&packed, nin * nout / 2) != cudaSuccess) { cudaFree(tr); return OC_ERR_OOM; }
+        size_t size = b == 7 ? nin * nout / 2 : bytes;
+        if (cudaMalloc(&packed, size) != cudaSuccess) { cudaFree(tr); return OC_ERR_OOM; }
         unsigned strips = nin / 512;
         dim3 grid(nout / 16, strips);
-        if (m->bits_twice == 8) pack_strips<8><<<grid, 256>>>((const unsigned *)tr, packed, strips);
-        else pack_strips<7><<<grid, 256>>>((const unsigned *)tr, packed, strips);
+        if (b == 8) pack_strips<8><<<grid, 256>>>((const unsigned *)tr, packed, strips);
+        else if (b == 7) pack_strips<7><<<grid, 256>>>((const unsigned *)tr, packed, strips);
+        else if (b == 10) pack_wide<5><<<grid, 256>>>((const unsigned *)tr, (unsigned *)packed, strips);
+        else pack_wide<6><<<grid, 256>>>((const unsigned *)tr, (unsigned *)packed, strips);
         cudaError_t rc = cudaGetLastError();
         cudaError_t done = cudaFree(tr);
         if (rc != cudaSuccess || done != cudaSuccess) { cudaFree(packed); return OC_ERR_BACKEND; }
