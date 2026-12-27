@@ -11,6 +11,17 @@ struct Entry {
     int token;
 };
 
+/* The lowest lane wins ties. Load the lanes in the bit-reversed order of
+ * the original shfl-down reduction so the first tied token is unchanged. */
+static __device__ __forceinline__ int winner(float score)
+{
+    float peak = score;
+    #pragma unroll
+    for (int off = 16; off; off >>= 1)
+        peak = fmaxf(peak, __shfl_xor_sync(~0u, peak, off));
+    return __ffs(__ballot_sync(~0u, score == peak)) - 1;
+}
+
 /* A split head contributes 16 of the 32 lists from each GPU. Each shard
  * starts on a stripe boundary, preserving lane order for equal scores. */
 template<int K>
@@ -19,46 +30,61 @@ static __global__ void partition(const float *logits, unsigned n, unsigned pad,
 {
     const float *row = logits + (size_t)blockIdx.y * pad;
     Entry *list = lists + (blockIdx.y * 32 + blockIdx.x) * K;
-    Entry local[K];
-    #pragma unroll
-    for (int j = 0; j < K; ++j) local[j] = {-INFINITY, 0};
-    for (unsigned i = blockIdx.x * 256 + threadIdx.x; i < n; i += gridDim.x * 256) {
-        float v = row[i];
-        if (v > local[K - 1].score) {
-            int j = K - 1;
-            while (j && v > local[j - 1].score) {
-                local[j] = local[j - 1];
-                --j;
+    unsigned lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+    unsigned base = blockIdx.x * 256 + warp * 32 + (__brev(lane) >> 27);
+    unsigned step = gridDim.x * 256;
+    /* The 202K head needs 25 values per lane. Keep an unsorted stripe in
+     * registers; only the winning entry is removed on each iteration. */
+    constexpr unsigned cap = 32;
+    bool cached = K > 1 && n <= cap * step;
+    float stripe[cap];
+    if (cached) {
+        #pragma unroll
+        for (unsigned j = 0; j < cap; ++j)
+            stripe[j] = base + j * step < n ? row[base + j * step] : -INFINITY;
+    }
+    __shared__ Entry heads[8][K];
+    Entry best = {-INFINITY, 0};
+    bool advance = true;
+    for (int k = 0; k < K; ++k) {
+        unsigned index = 0;
+        if (cached) {
+            float peak = -INFINITY;
+            #pragma unroll
+            for (unsigned j = 0; j < cap; ++j) {
+                if (stripe[j] > peak) index = j;
+                peak = fmaxf(peak, stripe[j]);
             }
-            local[j] = {v, (int)(first + i)};
+            best = {peak, (int)(base + index * step)};
+        } else if (advance) {
+            /* Argmax needs one read. For larger vocabularies rescan only
+             * the lane whose previous winner has already been consumed. */
+            Entry next = {-INFINITY, 0};
+            for (unsigned i = base; i < n; i += step) {
+                float v = row[i];
+                if ((!k || v < best.score || (v == best.score && i > (unsigned)best.token)) &&
+                    v > next.score)
+                    next = {v, (int)i};
+            }
+            best = next;
+        }
+        advance = lane == winner(best.score);
+        if (advance) heads[warp][k] = {best.score, (int)first + best.token};
+        if (cached) {
+            #pragma unroll
+            for (unsigned j = 0; j < cap; ++j)
+                if (advance && index == j) stripe[j] = -INFINITY;
         }
     }
-
-    __shared__ Entry heads[8];
-    unsigned lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+    __syncthreads();
+    if (warp) return;
+    unsigned cursor = 0;
     for (int k = 0; k < K; ++k) {
-        Entry best = local[0];
-        #pragma unroll
-        for (int off = 16; off; off >>= 1) {
-            float score = __shfl_down_sync(~0u, best.score, off);
-            int token = __shfl_down_sync(~0u, best.token, off);
-            if (score > best.score) best = {score, token};
+        Entry top = lane < 8 ? heads[lane][cursor] : Entry{-INFINITY, 0};
+        if (lane == winner(top.score)) {
+            list[k] = top;
+            ++cursor;
         }
-        if (!lane) heads[warp] = best;
-        __syncthreads();
-        if (!threadIdx.x) {
-            for (unsigned w = 1; w < 8; ++w)
-                if (heads[w].score > best.score) best = heads[w];
-            list[k] = heads[0] = best;
-        }
-        if (k + 1 == K) break;
-        __syncthreads();
-        if (local[0].token == heads[0].token) {
-            #pragma unroll
-            for (int j = 0; j < K - 1; ++j) local[j] = local[j + 1];
-            local[K - 1] = {-INFINITY, 0};
-        }
-        __syncthreads();
     }
 }
 

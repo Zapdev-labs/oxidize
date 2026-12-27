@@ -24,10 +24,12 @@ __device__ __forceinline__ unsigned mul1_pair(unsigned a, unsigned b)
 {
     unsigned x = __dp4a(a * 0x83dcd12du, 0x01010101u, 0x6400u);
     unsigned y = __dp4a(b * 0x83dcd12du, 0x01010101u, 0x6400u);
-    __half2_raw h = __hfma2(muse_mma::unpack(__byte_perm(x, y, 0x5410)),
-                            muse_mma::unpack(0x1eee1eeeu),
-                            muse_mma::unpack(0xc931c931u));
-    return (unsigned)h.x | ((unsigned)h.y << 16);
+    /* Keep the bits in one register. Unpacking the two halves here made
+     * nvcc 13 split and recombine every pair before the HFMA2 on Hopper. */
+    unsigned h;
+    asm("fma.rn.f16x2 %0, %1, %2, %3;"
+        : "=r"(h) : "r"(__byte_perm(x, y, 0x5410)), "r"(0x1eee1eeeu), "r"(0xc931c931u));
+    return h;
 }
 
 /* In a verifier pass each lane needs four successive words, previously
@@ -125,12 +127,12 @@ struct Trellis {
             return make_uint4(mul1_pair(idx[0], idx[1]), mul1_pair(idx[4], idx[5]),
                               mul1_pair(idx[2], idx[3]), mul1_pair(idx[6], idx[7]));
         }
-        unsigned i0 = __funnelshift_l(b, a, 4) & 65535u;
-        unsigned i1 = __funnelshift_l(b, a, 8) & 65535u;
-        unsigned i2 = __funnelshift_l(b, a, 12) & 65535u;
-        return make_uint4(mul1_pair(i0, i1),
-                          mul1_pair((b >> 12) & 65535u, __byte_perm(b, 0, 0x4421)),
-                          mul1_pair(i2, b >> 16),
+        /* Windows 0, 2 and 4 share one byte-aligned view across the lane
+         * boundary, just as 3, 5 and 7 already do in b. */
+        unsigned z = __funnelshift_r(b, a, 12);
+        return make_uint4(mul1_pair(z >> 16, __funnelshift_r(b, a, 24) & 65535u),
+                          mul1_pair(z & 65535u, __byte_perm(b, 0, 0x4421)),
+                          mul1_pair(__byte_perm(z, 0, 0x4421), b >> 16),
                           mul1_pair((b >> 4) & 65535u, b & 65535u));
     }
 
@@ -220,14 +222,21 @@ static __device__ __forceinline__ uint2 compact(const float (&v)[4])
                       muse_mma::pack(make_float2(v[2], v[3])));
 }
 
-template<bool Input, bool Compact = false>
+/* In a 16-row tile, pair rows r and r+8 for one 128-bit load per
+ * lane. A tile still occupies 64 uint2s in each 16-feature slice. */
+static __device__ __forceinline__ unsigned paired_index(unsigned row, unsigned lane)
+{
+    return (row / 16) * 64 + (row & 7) * 8 + (lane & 3) * 2 + ((row >> 3) & 1);
+}
+
+template<bool Input, bool Compact = false, bool Paired = false>
 __global__ void hadamard(const float *in, size_t stride, const __half *scale,
                          unsigned rows, void *fragments, float *out)
 {
     unsigned lane = threadIdx.x, row = blockIdx.y;
     unsigned tile = blockIdx.x * 8 + lane / 4;
     unsigned k = tile * 16 + 2 * (lane & 3);
-    unsigned idx = (tile * gridDim.y + row) * 4 + (lane & 3);
+    unsigned idx = tile * gridDim.y * 4 + (Paired ? paired_index(row, lane) : row * 4 + (lane & 3));
     if (row >= rows) {
         if (Compact) static_cast<uint2 *>(fragments)[idx] = make_uint2(0, 0);
         else if (Input) static_cast<uint4 *>(fragments)[idx] = make_uint4(0, 0, 0, 0);
@@ -271,7 +280,7 @@ static __global__ void prepare_pair(const float *in, const __half *gate, const _
     float b[4] = {a[0], a[1], a[2], a[3]};
     transform(a, lane, gate + base + col);
     transform(b, lane, up + base + col);
-    unsigned i = ((blockIdx.x * 8 + lane / 4) * 16 + row) * 4 + (lane & 3);
+    unsigned i = (blockIdx.x * 8 + lane / 4) * 64 + paired_index(row, lane);
     fragments[i] = compact(a);
     fragments[4 * width + i] = compact(b);
 }
@@ -309,7 +318,7 @@ static __device__ void finish_expansion(Expansion e, unsigned group, unsigned wi
             a[j] = __fmul_rn(g / (1.0f + expf(-g)), u);
         }
         transform(a, lane, e.down_scale + k);
-        reinterpret_cast<uint2 *>(tile)[(lane / 4 * 16 + row) * 4 + (lane & 3)] = compact(a);
+        reinterpret_cast<uint2 *>(tile)[lane / 4 * 64 + paired_index(row, lane)] = compact(a);
     }
     __syncthreads();
     unsigned i = group * 256 + threadIdx.x;
@@ -327,12 +336,13 @@ static __global__ void expand_fragments(Expansion e, unsigned width)
  * output tiles. Reduce in batches of eight fragments to bound shared memory.
  * Never change the K partition or its summation order with the tile width. */
 template<unsigned Groups, unsigned Tiles, bool FourBit, bool Strip = false, bool Pair = false,
-         unsigned Wide = 0>
-static __global__ void __launch_bounds__(256, Pair || Wide ? 3 : Strip ? 5 : 1)
+         unsigned Wide = 0, unsigned FixedK = 0>
+static __global__ void __launch_bounds__(256, Pair || Wide ? 3 : Strip ? 4 : 1)
 project_a16(Trellis<FourBit> w, const uint2 *__restrict__ in,
             float *out, unsigned rows, unsigned K, size_t stride, Expansion pair = {})
 {
     static_assert(!Pair || (Strip && Groups == 2 && Tiles == 1));
+    if (FixedK) K = FixedK;
     if (Pair && (blockIdx.x & 1)) {
         w.packed = pair.up;
         in += 4 * K;
@@ -346,14 +356,18 @@ project_a16(Trellis<FourBit> w, const uint2 *__restrict__ in,
      * Each warp still accumulates kt = warp, warp + 8, ... in that order. */
     constexpr unsigned steps = Strip ? 4 : 1;
     unsigned pitch = Strip ? Groups : gridDim.y * Groups;
-    #pragma unroll (!Strip && FourBit && Groups <= 2 && Tiles == 1 ? 4 : 1)
+    /* Auren's expansion and contraction use 13 and 39 strips. Grouping
+     * by 13 gives ptxas independent loads without an odd tail. */
+    #pragma unroll (FixedK ? 13 : FourBit && Groups <= 2 && Tiles == 1 && !Pair ? (Strip ? 2 : 4) : 1)
     for (unsigned strip = 0; strip < K / (128 * steps); ++strip) {
         uint4 words;
         uint2 high;
         if (Strip) {
             static_assert(!Strip || Tiles == 1);
             const unsigned *block = w.packed + (nt * (K / 512) + strip) * 256 * (Wide ? Wide : 4);
-            words = reinterpret_cast<const uint4 *>(block)[threadIdx.x];
+            /* The strips stream once; keep the reusable activations in L1. */
+            const uint4 *src = reinterpret_cast<const uint4 *>(block) + threadIdx.x;
+            words = FixedK ? __ldcs(src) : __ldcg(src);
             if (Wide) high = strip_tail(block, threadIdx.x, Wide);
         }
         #pragma unroll
@@ -367,12 +381,23 @@ project_a16(Trellis<FourBit> w, const uint2 *__restrict__ in,
                 #pragma unroll
                 for (unsigned t = 0; t < Tiles; ++t) a[t] = w(kt, nt + t, lane);
             }
-            #pragma unroll
-            for (unsigned g = 0; g < Groups; ++g) {
-                uint2 b = in[(kt * pitch + (Strip ? 0 : g0) + g) * 32 + lane];
+            unsigned base = kt * pitch + (Strip ? 0 : g0);
+            if (Groups == 2) {
+                unsigned i = Strip ? (strip * steps + s) * 256 + threadIdx.x : base * 16 + lane;
+                uint4 b = reinterpret_cast<const uint4 *>(in)[i];
                 #pragma unroll
-                for (unsigned t = 0; t < Tiles; ++t)
-                    muse_mma::mma(acc[g][t], a[t], b.x, b.y);
+                for (unsigned t = 0; t < Tiles; ++t) {
+                    muse_mma::mma(acc[0][t], a[t], b.x, b.y);
+                    muse_mma::mma(acc[1][t], a[t], b.z, b.w);
+                }
+            } else {
+                #pragma unroll
+                for (unsigned g = 0; g < Groups; ++g) {
+                    uint2 b = in[(base + g) * 32 + lane];
+                    #pragma unroll
+                    for (unsigned t = 0; t < Tiles; ++t)
+                        muse_mma::mma(acc[g][t], a[t], b.x, b.y);
+                }
             }
         }
     }
@@ -426,10 +451,19 @@ static void project_ready(const OcCudaExl3Mat *w, float *y, size_t ys, unsigned 
     dim3 grid(N / (16 * Tiles), batches);
     const unsigned *packed = (const unsigned *)w->trellis;
     if (w->strips && batches == 1 && Groups <= 2 && Tiles == 1) {
-        if (w->bits_twice == 8)
-            project_a16<Groups, 1, true, true><<<grid, 256, 0, stream>>>(
-                Trellis<true>{packed, N / 16, 8, w->strips}, (const uint2 *)scratch, y, rows, K, ys);
-        else if (w->bits_twice == 7)
+        if (w->bits_twice == 8) {
+            auto weight = Trellis<true>{packed, N / 16, 8, w->strips};
+            auto *input = (const uint2 *)scratch;
+            if (Groups == 2 && K == 6656)
+                project_a16<2, 1, true, true, false, 0, 6656><<<grid, 256, 0, stream>>>(
+                    weight, input, y, rows, K, ys);
+            else if (Groups == 2 && K == 19968)
+                project_a16<2, 1, true, true, false, 0, 19968><<<grid, 256, 0, stream>>>(
+                    weight, input, y, rows, K, ys);
+            else
+                project_a16<Groups, 1, true, true><<<grid, 256, 0, stream>>>(
+                    weight, input, y, rows, K, ys);
+        } else if (w->bits_twice == 7)
             project_a16<Groups, 1, false, true><<<grid, 256, 0, stream>>>(
                 Trellis<false>{packed, N / 16, 7, w->strips}, (const uint2 *)scratch, y, rows, K, ys);
         else if (w->bits_twice == 10)
@@ -456,7 +490,7 @@ static void project_half(const OcCudaExl3Mat *w, const float *x, size_t xs,
 {
     constexpr unsigned tile = Groups * 8;
     unsigned padded = (rows + tile - 1) / tile * tile;
-    hadamard<true, true><<<dim3(w->input_dim / 128, padded), 32, 0, stream>>>(
+    hadamard<true, true, Groups == 2><<<dim3(w->input_dim / 128, padded), 32, 0, stream>>>(
         x, xs, (const __half *)w->suh_h, rows, scratch, nullptr);
     project_ready<Groups, Tiles, Finish>(w, y, ys, rows, scratch, stream);
 }
@@ -496,7 +530,7 @@ static __global__ void attention_input(const float *in, const float *gate, const
                                        unsigned width, uint2 *out)
 {
     unsigned lane = threadIdx.x % 32, warp = threadIdx.x / 32;
-    unsigned row = Send ? blockIdx.y * 4 + warp : blockIdx.y;
+    unsigned row = Send ? blockIdx.y * 2 + warp / 2 + (warp & 1) * 8 : blockIdx.y;
     unsigned tile = blockIdx.x * 8 + lane / 4, k = tile * 16 + 2 * (lane & 3);
     float v[4];
     #pragma unroll
@@ -508,13 +542,14 @@ static __global__ void attention_input(const float *in, const float *gate, const
     transform(v, lane, scale + k);
     if (Send) {
         __shared__ uint2 words[8][4][4];
-        words[lane / 4][warp][lane & 3] = compact(v);
+        unsigned i = paired_index(row, lane) % 16;
+        words[lane / 4][i / 4][i % 4] = compact(v);
         __syncthreads();
         unsigned slice = threadIdx.x / 16, word = threadIdx.x % 16;
         out[(blockIdx.x * 8 + slice) * 64 + blockIdx.y * 16 + word] =
             words[slice][word / 4][word % 4];
     } else {
-        out[(tile * 16 + row) * 4 + (lane & 3)] = compact(v);
+        out[tile * 64 + paired_index(row, lane)] = compact(v);
     }
 }
 
@@ -585,7 +620,9 @@ OcError oc_cuda_exl3_gemm_a16(const OcCudaExl3Mat *w, const float *in,
         return OC_ERR_INVALID_ARG;
     unsigned b = w->bits_twice;
     if (w->codebook != 2 || b < 2 || b > 16 || ((b & 1u) && b > 7)) return OC_ERR_QUANT;
-    if (rows <= 8) project_half<1,1>(w, in, xs, out, ys, rows, scratch, stream);
+    /* A caller may supply a uint2-aligned slice of a larger arena. */
+    if (rows <= 8 || (reinterpret_cast<uintptr_t>(scratch) & 8))
+        project_half<1,1>(w, in, xs, out, ys, rows, scratch, stream);
     else if (rows <= 16 || w->output_dim <= 512)
         project_half<2,1>(w, in, xs, out, ys, rows, scratch, stream);
     else if (rows <= 32) project_half<4,1>(w, in, xs, out, ys, rows, scratch, stream);

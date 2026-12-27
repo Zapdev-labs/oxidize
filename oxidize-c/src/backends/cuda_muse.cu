@@ -1012,7 +1012,7 @@ OcError oc_muse_gpu_init(OcMuseGpu **out, const OcLlamaModel *model,
     /* Exposing cached lengths or timing across unrelated users is unsafe.
      * Reuse is opt-in for a single trust domain, never implicit in TP. */
     const char *reuse = getenv("OC_MUSE_PREFIX_CACHE");
-    if (dual && reuse && !strcmp(reuse, "1")) g->history = 16384;
+    if (reuse && !strcmp(reuse, "1")) g->history = 16384;
     if (dual) g->first_layer = model->cfg.n_layer / 2;
     OcError e = load_target(g, model, opt);
     if (e != OC_OK) { oc_muse_gpu_free(g); return e; }
@@ -1383,8 +1383,8 @@ static OcError target_layers(OcMuseGpu *g, size_t rows, bool capture, size_t log
             (uint32_t)hd, ld->ring ? g->window : 0, 0, kmax, ld->ring, false,
             g->attn_scale, g->d_partial, paths, stream);
 
-        if (remote_gate) {
-            CUCHK(cudaStreamWaitEvent(stream, g->peer->done, 0));
+        if (group) {
+            if (remote_gate) CUCHK(cudaStreamWaitEvent(stream, g->peer->done, 0));
             e = exl3_fragments::project_attention(ld->o, g->d_attn, g->d_gate, g->d_proj,
                                                   projection_scratch(g, 0), stream);
         } else {
@@ -2155,7 +2155,7 @@ static OcError muse_generate(OcMuseGpu *g, const OcTokenizer *tok,
         /* Reuse the full verifier graph at a short output limit. Stop at
          * limit above; never speculate past the cache or a split change. */
         size_t budget = remaining;
-        if (d && g->peer && stats->rounds && remaining < d->block &&
+        if (d && stats->rounds && remaining < d->block &&
             pos + d->block <= g->n_ctx && (pos >= 2048 || pos + d->block <= 2048))
             budget = d->block;
         const size_t span = stats->produced >= spans.order ? spans.propose(block, budget) : 0;

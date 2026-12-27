@@ -30,6 +30,12 @@ static void check_a16(const OcCudaExl3Mat &gpu, const float *dx, float *dy,
     for (unsigned m = 0; m < 256; ++m)
         CHECK(oc_cuda_exl3_gemm_a16(&gpu, dx + m * xs, xs, dy + m * ys, ys, 1, scratch, nullptr) == OC_OK);
     CHECK(cudaMemcpy(solo.data(), dy, solo.size()*sizeof(float), cudaMemcpyDeviceToHost) == cudaSuccess);
+    /* Existing arenas may start at an 8-byte offset from a vector boundary. */
+    CHECK(oc_cuda_exl3_gemm_a16(&gpu, dx, xs, dy, ys, 16, scratch + 2, nullptr) == OC_OK);
+    CHECK(cudaMemcpy(batch.data(), dy, 16 * ys * sizeof(float), cudaMemcpyDeviceToHost) == cudaSuccess);
+    for (unsigned row = 0; row < 16; ++row)
+        for (unsigned col = 0; col < gpu.output_dim; ++col)
+            CHECK(batch[row * ys + col] == solo[row * ys + col]);
     for (unsigned n : {2, 8, 9, 16, 17, 24, 25, 32, 33, 64, 65, 128, 251, 256}) {
         CHECK(cudaMemset(dy, 0xff, batch.size()*sizeof(float)) == cudaSuccess);
         CHECK(oc_cuda_exl3_gemm_a16(&gpu, dx, xs, dy, ys, n, scratch, nullptr) == OC_OK);
@@ -156,9 +162,10 @@ static void check_tree(bool ring)
 
 /* Equal maxima cross partitions, lanes, warps and a second 8192-token
  * stripe. The second row's best tokens all come from one partition. */
-static void check_vocab()
+static void check_vocab(unsigned n)
 {
-    constexpr unsigned n = 8515, pad = 8576, k = 16;
+    constexpr unsigned k = 16;
+    unsigned pad = (n + 127) / 128 * 128;
     std::vector<float> x(2 * pad, -10.f);
     const int tied[] = {256, 8192, 16, 8208, 8, 4, 2, 1, 32, 64};
     for (int i : tied) x[i] = 40.f;
@@ -335,7 +342,7 @@ static int check_matrices(unsigned K, unsigned N, std::initializer_list<unsigned
     return 0;
 }
 
-/* Optional integration test: OC_MUSE_TP=2 OC_MUSE_PREFIX_CACHE=1
+/* Optional integration test: OC_MUSE_TP=1 or 2, OC_MUSE_PREFIX_CACHE=1
  * OC_MUSE_TEST_MODEL=/path/to/checkpoint make cuda-test-muse. The checkpoint
  * must include its matching draft/ directory. Compare actual generated IDs,
  * not just prefix lengths, with forced cold starts. */
@@ -400,12 +407,16 @@ int main()
         check_tree<8>(ring);
         check_tree<32>(ring);
     }
-    check_vocab();
+    check_vocab(8515);
+    check_vocab(202047);
+    check_vocab(262145);  // one stripe beyond the register cache
     CHECK(check_matrices(384, 640, {2, 3, 4, 5, 6, 7, 8, 10, 12, 14, 16}) == 0);
     /* Two full K strips; the narrow N path also batches multiple 16-row tiles. */
     CHECK(check_matrices(1024, 256, {7, 8, 10, 12}) == 0);
     CHECK(check_matrices(1024, 512, {7, 8, 10, 12}) == 0);
     CHECK(check_matrices(512, 640, {10, 12}) == 0);
+    CHECK(check_matrices(6656, 128, {8}) == 0);
+    CHECK(check_matrices(19968, 128, {8}) == 0);
     std::puts("EXL3 CUDA parity: PASS");
     if (const char *model = std::getenv("OC_MUSE_TEST_MODEL")) check_prefix(model);
     return 0;
