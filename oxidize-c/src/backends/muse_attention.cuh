@@ -107,7 +107,7 @@ __device__ __forceinline__ void stage_prefix(__half *dst, const __half *src, uns
 /* Global prefix partitions contain no speculative rows or masked keys.
  * Four query warps can share both K and V. The causal tail and sliding
  * window use a single warp with independent positions and ancestry. */
-template<unsigned Rows>
+template<unsigned Rows, bool Async = false>
 static __global__ void partials(const float *q, const __half *keys, const __half *values,
                                 const int64_t *pos, unsigned cap, unsigned heads,
                                 unsigned kv, unsigned window,
@@ -142,24 +142,48 @@ static __global__ void partials(const float *q, const __half *keys, const __half
     }
     float4 acc[16] = {};
     float m0 = -INFINITY, m1 = -INFINITY, l0 = 0, l1 = 0;
-    __shared__ __align__(16) __half tiles[Rows == 1 ? 1 : 4][16 * 136];
+    __shared__ __align__(16) __half tiles[Rows == 1 && !Async ? 1 : 4][16 * 136];
     auto prefetch = [&](unsigned kp, unsigned stage) {
-        unsigned src = (kp * kv + kvh) * 128;
-        stage_prefix(tiles[stage], values + src, kv);
-        stage_prefix(tiles[stage + 1], keys + src, kv);
+        if (Rows == 1) {
+            const muse_tree::Path *path = paths && kp + 16 > prefix ? paths + row : nullptr;
+            unsigned base_slot = ring ? kp % cap : kp;
+            #pragma unroll
+            for (unsigned t = 0; t < 8; ++t) {
+                unsigned r = 2 * t + lane / 16, c = (lane & 15) * 8;
+                bool use = kp + r < end;
+                unsigned slot = use ? tree_slot(kp + r, prefix, path, base_slot + r, cap) : 0;
+                unsigned src = (slot * kv + kvh) * 128 + c;
+                __half *v = tiles[stage] + r * 136 + c;
+                __half *k = tiles[stage + 1] + r * 136 + c;
+#if __CUDA_ARCH__ >= 800
+                unsigned bytes = use ? 16 : 0;
+                asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;"
+                    :: "r"((unsigned)__cvta_generic_to_shared(v)), "l"(values + src), "r"(bytes) : "memory");
+                asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;"
+                    :: "r"((unsigned)__cvta_generic_to_shared(k)), "l"(keys + src), "r"(bytes) : "memory");
+#else
+                *reinterpret_cast<uint4 *>(v) = use ? *reinterpret_cast<const uint4 *>(values + src) : uint4{};
+                *reinterpret_cast<uint4 *>(k) = use ? *reinterpret_cast<const uint4 *>(keys + src) : uint4{};
+#endif
+            }
+        } else {
+            unsigned src = (kp * kv + kvh) * 128;
+            stage_prefix(tiles[stage], values + src, kv);
+            stage_prefix(tiles[stage + 1], keys + src, kv);
+        }
 #if __CUDA_ARCH__ >= 800
         asm volatile("cp.async.commit_group;" ::: "memory");
 #endif
     };
     unsigned stage = 0;
-    if (Rows > 1) prefetch(start, stage);
+    if ((Rows > 1 || Async) && start < end) prefetch(start, stage);
     unsigned slot = ring ? start % cap : start;
     for (unsigned kp = start; kp < end; kp += 16) {
         unsigned left = Rows == 1 ? end - kp : 16;
         const muse_tree::Path *path = paths && kp + 16 > prefix ? paths + row : nullptr;
         __half *vt = tiles[stage];
         const unsigned *k0, *k1;
-        if (Rows > 1) {
+        if (Rows > 1 || Async) {
             /* The barrier also retires all readers of the alternate tile
              * before we overwrite it. Never prefetch past this partition. */
 #if __CUDA_ARCH__ >= 800

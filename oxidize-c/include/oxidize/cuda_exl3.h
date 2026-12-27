@@ -17,6 +17,7 @@ typedef struct OcCudaExl3Mat {
     size_t output_dim;
     unsigned bits_twice;
     unsigned codebook;
+    unsigned strips; /* Aligned mul1 uploads: four interleaved K slices per strip. */
 } OcCudaExl3Mat;
 
 /* out[M, N] = W @ in[M, K] with EXL3 trellis weights and the suh/svh

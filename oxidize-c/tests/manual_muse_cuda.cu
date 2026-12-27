@@ -27,7 +27,7 @@ static void check_a16(const OcCudaExl3Mat &gpu, const float *dx, float *dy,
     for (unsigned m = 0; m < 256; ++m)
         CHECK(oc_cuda_exl3_gemm_a16(&gpu, dx + m * xs, xs, dy + m * ys, ys, 1, scratch, nullptr) == OC_OK);
     CHECK(cudaMemcpy(solo.data(), dy, solo.size()*sizeof(float), cudaMemcpyDeviceToHost) == cudaSuccess);
-    for (unsigned n : {2, 8, 9, 16, 17, 32, 33, 64, 65, 128, 251, 256}) {
+    for (unsigned n : {2, 8, 9, 16, 17, 24, 25, 32, 33, 64, 65, 128, 251, 256}) {
         CHECK(cudaMemset(dy, 0xff, batch.size()*sizeof(float)) == cudaSuccess);
         CHECK(oc_cuda_exl3_gemm_a16(&gpu, dx, xs, dy, ys, n, scratch, nullptr) == OC_OK);
         CHECK(cudaMemcpy(batch.data(), dy, batch.size()*sizeof(float), cudaMemcpyDeviceToHost) == cudaSuccess);
@@ -109,6 +109,13 @@ static void check_tree(bool ring)
         scale, span, scratch, layout->path, layout->pos, parts, shared);
     muse_attention::merge<<<rows*heads, 256>>>(scratch, parts, out);
     CHECK(cudaMemcpy(got.data(), out, got.size()*sizeof(float), cudaMemcpyDeviceToHost) == cudaSuccess);
+    muse_attention::partials<1, true><<<dim3(rows, 1, parts), 32>>>(
+        dq, dk, dv, layout->pos, cap, heads, 1, window, ring, false,
+        scale, span, scratch, layout->path, layout->pos, parts, 0);
+    muse_attention::merge<<<rows*heads, 256>>>(scratch, parts, out);
+    std::vector<float> pipelined(got.size());
+    CHECK(cudaMemcpy(pipelined.data(), out, got.size()*sizeof(float), cudaMemcpyDeviceToHost) == cudaSuccess);
+    CHECK(pipelined == got);
     for (unsigned row = 0; row < rows; ++row) {
         auto keys = k, values = v;
         unsigned depth = tree.layout.pos[row] - base;
@@ -168,6 +175,15 @@ static void check_vocab()
         CHECK(got[k + j] == 215 - (int)j);
         CHECK(scores[j] == x[got[j]] && scores[k + j] == x[pad + got[k + j]]);
     }
+    /* Preserve the reference tie order when equal maxima span both shards. */
+    constexpr unsigned split = 4096;
+    muse_vocab::partition<k><<<dim3(16, 2), 256>>>(logits, split, pad, scratch);
+    muse_vocab::partition<k><<<dim3(16, 2), 256>>>(
+        logits + split, n - split, pad, scratch + 16 * k, split);
+    muse_vocab::merge<k><<<2, 32>>>(scratch, values, ids);
+    int32_t merged[2 * k];
+    CHECK(cudaMemcpy(merged, ids, sizeof(merged), cudaMemcpyDeviceToHost) == cudaSuccess);
+    for (unsigned j = 0; j < 2 * k; ++j) CHECK(merged[j] == got[j]);
     CHECK(cudaFree(scratch) == cudaSuccess);
     CHECK(cudaFree(ids) == cudaSuccess);
     CHECK(cudaFree(values) == cudaSuccess);
@@ -238,7 +254,7 @@ int main()
     check_vocab();
     CHECK(check_matrices(384, 640, {2, 3, 4, 5, 6, 7, 8, 10, 12, 14, 16}) == 0);
     /* Two full K strips; the narrow N path also batches multiple 16-row tiles. */
-    CHECK(check_matrices(1024, 256, {8}) == 0);
+    CHECK(check_matrices(1024, 256, {7, 8}) == 0);
     std::puts("EXL3 CUDA parity: PASS");
     return 0;
 }

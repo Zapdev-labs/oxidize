@@ -11,17 +11,18 @@ struct Entry {
     int token;
 };
 
-/* Interleave entire 256-token stripes. Each token keeps its original
- * reduction lane, but 32 CTAs can now scan one vocabulary row in parallel. */
+/* A split head contributes 16 of the 32 lists from each GPU. Each shard
+ * starts on a stripe boundary, preserving lane order for equal scores. */
 template<int K>
-static __global__ void partition(const float *logits, unsigned n, unsigned pad, Entry *lists)
+static __global__ void partition(const float *logits, unsigned n, unsigned pad,
+                                 Entry *lists, unsigned first = 0)
 {
     const float *row = logits + (size_t)blockIdx.y * pad;
     Entry *list = lists + (blockIdx.y * 32 + blockIdx.x) * K;
     Entry local[K];
     #pragma unroll
     for (int j = 0; j < K; ++j) local[j] = {-INFINITY, 0};
-    for (unsigned i = blockIdx.x * 256 + threadIdx.x; i < n; i += 32 * 256) {
+    for (unsigned i = blockIdx.x * 256 + threadIdx.x; i < n; i += gridDim.x * 256) {
         float v = row[i];
         if (v > local[K - 1].score) {
             int j = K - 1;
@@ -29,7 +30,7 @@ static __global__ void partition(const float *logits, unsigned n, unsigned pad, 
                 local[j] = local[j - 1];
                 --j;
             }
-            local[j] = {v, (int)i};
+            local[j] = {v, (int)(first + i)};
         }
     }
 

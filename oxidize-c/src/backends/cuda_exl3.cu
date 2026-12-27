@@ -10,7 +10,7 @@
  * Each warp decodes one 16x16 trellis tile straight into the register
  * layout consumed by tensor cores. Eight warps split the input features.
  */
-#include "oxidize/cuda_exl3.h"
+#include "exl3_fragments.cuh"
 #include "muse_mma.cuh"
 #include <stdlib.h>
 #include <string.h>
@@ -29,27 +29,61 @@ __device__ __forceinline__ unsigned mul1_pair(unsigned a, unsigned b)
     return (unsigned)h.x | ((unsigned)h.y << 16);
 }
 
+/* In a verifier pass each lane needs four successive words, previously
+ * scattered across K. Transpose once at upload. This permutation neither
+ * expands the 4-bit data nor changes the order of the split-K sums. */
+template<unsigned Bits>
+static __global__ void pack_strips(const unsigned *src, uint4 *dst, unsigned strips)
+{
+    unsigned nt = blockIdx.x, strip = blockIdx.y, lane = threadIdx.x;
+    constexpr unsigned words = 4 * Bits;
+    const unsigned *p = src + ((strip * 32 + lane / 32) * gridDim.x + nt) * words;
+    auto load = [&](unsigned k) {
+        const unsigned *q = p + k * gridDim.x * words;
+        if (Bits == 8) return q[lane % 32];
+        /* Expand a draft lane's 28 bits to one word at upload. Its last
+         * four bits are unused; the preceding lane supplies the history. */
+        unsigned start = (lane % 32) * words, i = start / 32;
+        return __funnelshift_l(q[(i + 1) % words], q[i], start & 31);
+    };
+    dst[(nt * strips + strip) * 256 + lane] =
+        make_uint4(load(0), load(8), load(16), load(24));
+}
+
 /* Each lane reads the preceding 16 bits and its eight weights (4*b
  * bits), spanning at most three 32-bit words, wrapping within this tile. */
 template<bool FourBit>
 struct Trellis {
     const unsigned *packed;
-    unsigned ntiles, bits;
+    unsigned ntiles, bits, strips = 0;
+
+    __device__ static __forceinline__ uint4 decode(unsigned b, unsigned lane)
+    {
+        unsigned a = __shfl_sync(~0u, b, (lane + 31) & 31);
+        if (!FourBit) {
+            unsigned idx[8];
+            #pragma unroll
+            for (unsigned t = 0; t < 8; t++)
+                idx[t] = __funnelshift_l(b, a >> 4, ((t + 1) * 7) / 2) & 65535u;
+            return make_uint4(mul1_pair(idx[0], idx[1]), mul1_pair(idx[4], idx[5]),
+                              mul1_pair(idx[2], idx[3]), mul1_pair(idx[6], idx[7]));
+        }
+        unsigned i0 = __funnelshift_l(b, a, 4) & 65535u;
+        unsigned i1 = __funnelshift_l(b, a, 8) & 65535u;
+        unsigned i2 = __funnelshift_l(b, a, 12) & 65535u;
+        return make_uint4(mul1_pair(i0, i1),
+                          mul1_pair((b >> 12) & 65535u, __byte_perm(b, 0, 0x4421)),
+                          mul1_pair(i2, b >> 16),
+                          mul1_pair((b >> 4) & 65535u, b & 65535u));
+    }
 
     __device__ __forceinline__ uint4 operator()(unsigned kt, unsigned nt, unsigned lane) const
     {
-        if (FourBit) {
-            /* Four bits per weight: exactly one word per lane. Only the
-             * preceding word can contribute bits across the boundary. */
-            unsigned b = packed[(kt * ntiles + nt) * 32 + lane];
-            unsigned a = __shfl_sync(~0u, b, (lane + 31) & 31);
-            unsigned i0 = __funnelshift_l(b, a, 4) & 65535u;
-            unsigned i1 = __funnelshift_l(b, a, 8) & 65535u;
-            unsigned i2 = __funnelshift_l(b, a, 12) & 65535u;
-            return make_uint4(mul1_pair(i0, i1),
-                              mul1_pair((b >> 12) & 65535u, __byte_perm(b, 0, 0x4421)),
-                              mul1_pair(i2, b >> 16),
-                              mul1_pair((b >> 4) & 65535u, b & 65535u));
+        if (FourBit || strips) {
+            unsigned word = strips
+                ? (((nt * strips + kt / 32) * 8 + kt % 8) * 32 + lane) * 4 + kt / 8 % 4
+                : (kt * ntiles + nt) * 32 + lane;
+            return decode(packed[word], lane);
         }
         const unsigned words = bits * 4;
         const unsigned *p = packed + (kt * ntiles + nt) * words;
@@ -154,12 +188,21 @@ project_a16(Trellis<FourBit> w, const uint2 *__restrict__ in,
     unsigned pitch = Strip ? Groups : gridDim.y * Groups;
     #pragma unroll (!Strip && FourBit && Groups <= 2 && Tiles == 1 ? 4 : 1)
     for (unsigned strip = 0; strip < K / (128 * steps); ++strip) {
+        uint4 words;
+        if (Strip) {
+            static_assert(!Strip || Tiles == 1);
+            words = reinterpret_cast<const uint4 *>(w.packed)[
+                (nt * (K / 512) + strip) * 256 + threadIdx.x];
+        }
         #pragma unroll
         for (unsigned s = 0; s < steps; ++s) {
             unsigned kt = (strip * steps + s) * 8 + warp;
             uint4 a[Tiles];
             #pragma unroll
-            for (unsigned t = 0; t < Tiles; ++t) a[t] = w(kt, nt + t, lane);
+            for (unsigned t = 0; t < Tiles; ++t)
+                a[t] = Strip ? w.decode(s == 0 ? words.x : s == 1 ? words.y :
+                                        s == 2 ? words.z : words.w, lane)
+                             : w(kt, nt + t, lane);
             #pragma unroll
             for (unsigned g = 0; g < Groups; ++g) {
                 uint2 b = in[(kt * pitch + (Strip ? 0 : g0) + g) * 32 + lane];
@@ -195,28 +238,56 @@ project_a16(Trellis<FourBit> w, const uint2 *__restrict__ in,
 }
 
 template<unsigned Groups, unsigned Tiles>
-static void project_half(const OcCudaExl3Mat *w, const float *x, size_t xs,
-                         float *y, size_t ys, unsigned rows, void *scratch,
-                         cudaStream_t stream)
+static void project_ready(const OcCudaExl3Mat *w, float *y, size_t ys, unsigned rows,
+                          const void *scratch, cudaStream_t stream)
 {
     unsigned K = w->input_dim, N = w->output_dim;
     constexpr unsigned tile = Groups * 8;
     unsigned batches = (rows + tile - 1) / tile;
-    hadamard<true, true><<<dim3(K / 128, batches * tile), 32, 0, stream>>>(
-        x, xs, (const __half *)w->suh_h, rows, scratch, nullptr);
     dim3 grid(N / (16 * Tiles), batches);
     const unsigned *packed = (const unsigned *)w->trellis;
-    if (Groups == 2 && Tiles == 1 && w->bits_twice == 8 && K % 512 == 0 && batches == 1)
-        project_a16<2, 1, true, true><<<grid, 256, 0, stream>>>(
-            Trellis<true>{packed, N / 16, 8}, (const uint2 *)scratch, y, rows, K, ys);
-    else if (w->bits_twice == 8)
-        project_a16<Groups, Tiles><<<grid, 256, 0, stream>>>(Trellis<true>{packed, N / 16, 8},
+    if (w->strips && batches == 1 && Groups <= 2 && Tiles == 1) {
+        if (w->bits_twice == 8)
+            project_a16<Groups, 1, true, true><<<grid, 256, 0, stream>>>(
+                Trellis<true>{packed, N / 16, 8, w->strips}, (const uint2 *)scratch, y, rows, K, ys);
+        else
+            project_a16<Groups, 1, false, true><<<grid, 256, 0, stream>>>(
+                Trellis<false>{packed, N / 16, 7, w->strips}, (const uint2 *)scratch, y, rows, K, ys);
+    } else if (w->bits_twice == 8)
+        project_a16<Groups, Tiles><<<grid, 256, 0, stream>>>(Trellis<true>{packed, N / 16, 8, w->strips},
                                                  (const uint2 *)scratch, y, rows, K, ys);
     else
-        project_a16<Groups, Tiles><<<grid, 256, 0, stream>>>(Trellis<false>{packed, N / 16, w->bits_twice},
+        project_a16<Groups, Tiles><<<grid, 256, 0, stream>>>(Trellis<false>{packed, N / 16, w->bits_twice, w->strips},
                                                  (const uint2 *)scratch, y, rows, K, ys);
     hadamard<false><<<dim3(N / 128, rows), 32, 0, stream>>>(
         y, ys, (const __half *)w->svh_h, rows, nullptr, y);
+}
+
+template<unsigned Groups, unsigned Tiles>
+static void project_half(const OcCudaExl3Mat *w, const float *x, size_t xs,
+                         float *y, size_t ys, unsigned rows, void *scratch,
+                         cudaStream_t stream)
+{
+    constexpr unsigned tile = Groups * 8;
+    unsigned padded = (rows + tile - 1) / tile * tile;
+    hadamard<true, true><<<dim3(w->input_dim / 128, padded), 32, 0, stream>>>(
+        x, xs, (const __half *)w->suh_h, rows, scratch, nullptr);
+    project_ready<Groups, Tiles>(w, y, ys, rows, scratch, stream);
+}
+
+OcError exl3_fragments::prepare(const float *input, const __half *scale, unsigned width,
+                                __half *fragments, cudaStream_t stream)
+{
+    hadamard<true, true><<<dim3(width / 128, 16), 32, 0, stream>>>(
+        input, width, scale, 16, fragments, nullptr);
+    return cudaGetLastError() == cudaSuccess ? OC_OK : OC_ERR_BACKEND;
+}
+
+OcError exl3_fragments::project(const OcCudaExl3Mat &w, const __half *fragments,
+                                float *out, unsigned stride, cudaStream_t stream)
+{
+    project_ready<2, 1>(&w, out, stride, 16, fragments, stream);
+    return cudaGetLastError() == cudaSuccess ? OC_OK : OC_ERR_BACKEND;
 }
 
 OcError oc_cuda_exl3_gemm_a16(const OcCudaExl3Mat *w, const float *in,
@@ -266,10 +337,10 @@ OcError oc_cuda_exl3_gemm_multi(const OcCudaExl3Mat *w,
             m, fragments, nullptr);
         float *out = d_out + m0 * out_stride;
         if (b == 8)
-            muse_mma::run(Trellis<true>{packed, (unsigned)(N / 16), b},
+            muse_mma::run(Trellis<true>{packed, (unsigned)(N / 16), b, w->strips},
                           out, out_stride, m, N, K, fragments, stream);
         else
-            muse_mma::run(Trellis<false>{packed, (unsigned)(N / 16), b},
+            muse_mma::run(Trellis<false>{packed, (unsigned)(N / 16), b, w->strips},
                           out, out_stride, m, N, K, fragments, stream);
         dim3 g_out((unsigned)(N / 128), (unsigned)m);
         hadamard<false><<<g_out, 32, 0, stream>>>(
@@ -293,6 +364,19 @@ OcError oc_cuda_exl3_upload(const OcExl3Matrix *m, OcCudaExl3Mat *out)
         cudaFree(tr); return OC_ERR_BACKEND;
     }
     size_t nin = m->input_dim, nout = m->output_dim;
+    if ((m->bits_twice == 8 || m->bits_twice == 7) && nin % 512 == 0) {
+        uint4 *packed = nullptr;
+        if (cudaMalloc(&packed, nin * nout / 2) != cudaSuccess) { cudaFree(tr); return OC_ERR_OOM; }
+        unsigned strips = nin / 512;
+        dim3 grid(nout / 16, strips);
+        if (m->bits_twice == 8) pack_strips<8><<<grid, 256>>>((const unsigned *)tr, packed, strips);
+        else pack_strips<7><<<grid, 256>>>((const unsigned *)tr, packed, strips);
+        cudaError_t rc = cudaGetLastError();
+        cudaError_t done = cudaFree(tr);
+        if (rc != cudaSuccess || done != cudaSuccess) { cudaFree(packed); return OC_ERR_BACKEND; }
+        tr = packed;
+        out->strips = strips;
+    }
     __half *h_su = (__half *)malloc(nin * sizeof(__half));
     __half *h_sv = (__half *)malloc(nout * sizeof(__half));
     if (!h_su || !h_sv) { free(h_su); free(h_sv); cudaFree(tr); return OC_ERR_OOM; }

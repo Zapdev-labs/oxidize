@@ -33,6 +33,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#include <new>
 
 #define OC_MUSE_MAX_LAYERS 64
 #define OC_MUSE_MAX_TAPS   8
@@ -154,6 +155,53 @@ __global__ void k_rmsnorm_w(const float *x, const float *w, float *out,
         if (i < n) store(i, v[j]);
     }
     for (unsigned i = tid + cached * 256; i < n; i += 256) store(i, x[i]);
+}
+
+/* Fuse adjacent RMSNorms without folding the residual add into an FMA.
+ * The two reductions retain the reference's 256-way column partition. */
+template<unsigned Width>
+static __global__ void k_residual_norm(const float *x, const float *post, float *res,
+                                        const float *pre, float *out, float post_eps, float eps)
+{
+    static_assert(Width % 256 == 0);
+    constexpr unsigned count = Width / 256;
+    unsigned tid = threadIdx.x;
+    x += blockIdx.x * Width;
+    res += blockIdx.x * Width;
+    out += blockIdx.x * Width;
+    __shared__ float red[8];
+    auto inverse = [&](float sum, float epsilon) {
+        sum = mwarp_sum(sum);
+        if (!(tid & 31)) red[tid / 32] = sum;
+        __syncthreads();
+        float total = 0;
+        #pragma unroll
+        for (unsigned i = 0; i < 8; ++i) total += red[i];
+        return rsqrtf(total / (float)Width + epsilon);
+    };
+    float v[count], residual[count], a[count], b[count], sum = 0;
+    #pragma unroll
+    for (unsigned i = 0; i < count; ++i) {
+        unsigned k = i * 256 + tid;
+        v[i] = x[k];
+        residual[i] = res[k];
+        a[i] = post[k];
+        b[i] = pre[k];
+        sum += v[i] * v[i];
+    }
+    float r = inverse(sum, post_eps);
+    __syncthreads();
+    sum = 0;
+    #pragma unroll
+    for (unsigned i = 0; i < count; ++i) {
+        v[i] = residual[i] + __fmul_rn(v[i] * r, a[i]);
+        res[i * 256 + tid] = v[i];
+        sum += v[i] * v[i];
+    }
+    float s = inverse(sum, eps);
+    #pragma unroll
+    for (unsigned i = 0; i < count; ++i)
+        out[i * 256 + tid] = __fmul_rn(v[i] * s, b[i]);
 }
 
 __global__ void k_muse_residual_add(float *x, const float *y, size_t n)
@@ -399,15 +447,25 @@ static void attention(const float *q, const __half *k, const __half *v,
     for (unsigned i = 0; i < rows; i += batch) {
         unsigned n = min(batch, rows - i);
         size_t offset = (size_t)i * heads * hd;
-        unsigned shared = n % 4 == 0 ? full : 0;
+        /* With only 16 queries on the GPU, pipeline entire KV tiles
+         * instead of serializing a second launch for a short prefix. */
+        bool pipeline = n == OC_MUSE_DRAFT_ROWS;
+        unsigned shared = n % 4 == 0 && !(pipeline && parts <= 16) ? full : 0;
         if (shared) {
             muse_attention::partials<4><<<dim3(n / 4, kv, shared), 128, 0, stream>>>(
                 q + offset, k, v, pos + i, cap, heads, kv, window,
                 false, false, scale, span, scratch, nullptr, pos, parts, 0);
         }
-        muse_attention::partials<1><<<dim3(n, kv, parts - shared), 32, 0, stream>>>(
-            q + offset, k, v, pos + i, cap, heads, kv, window,
-            ring, bidi, scale, span, scratch, paths ? paths + i : nullptr, pos, parts, shared);
+        dim3 grid(n, kv, parts - shared);
+        const auto *path = paths ? paths + i : nullptr;
+        if (pipeline)
+            muse_attention::partials<1, true><<<grid, 32, 0, stream>>>(
+                q + offset, k, v, pos + i, cap, heads, kv, window,
+                ring, bidi, scale, span, scratch, path, pos, parts, shared);
+        else
+            muse_attention::partials<1><<<grid, 32, 0, stream>>>(
+                q + offset, k, v, pos + i, cap, heads, kv, window,
+                ring, bidi, scale, span, scratch, path, pos, parts, shared);
         muse_attention::merge<<<heads * n, 256, 0, stream>>>(scratch, parts, out + offset);
     }
 }
@@ -522,6 +580,19 @@ struct MuseGraph {
     unsigned bucket;
 };
 
+/* Reuse short-context graphs across requests. Long contexts share a
+ * single replaceable entry rather than growing memory with the context. */
+struct MuseGraphCache {
+    MuseGraph entries[5];
+
+    MuseGraph &at(unsigned kmax) { return entries[min(kmax / 512, 4u)]; }
+
+    void release() {
+        for (auto &entry : entries)
+            if (entry.exec) cudaGraphExecDestroy(entry.exec);
+    }
+};
+
 typedef struct OcMuseDraft {
     uint32_t H, inter, n_head, n_kv, hd, n_layer, vocab, rank, top_k, block;
     uint32_t window, n_taps, mask_token, ksz, gsize, groups;
@@ -542,7 +613,8 @@ typedef struct OcMuseDraft {
     float *h_unary_dev;      /* [block, 16] top-k values */
     int32_t *h_cand_dev;     /* [block, 16] top-k ids */
     muse_tree::Lattice *d_lattice;
-    MuseGraph graph;
+    MuseGraphCache graph;
+    MuseGraph context[OC_MUSE_DRAFT_ROWS];
     size_t kv_cap, ctx_batch;
 } OcMuseDraft;
 
@@ -565,6 +637,10 @@ static __global__ void k_commit_path(const CacheRows *caches, unsigned base,
         }
     }
 }
+
+namespace muse_parallel { struct Peer; }
+static OcError peer_open(OcMuseGpu *g);
+static void peer_close(OcMuseGpu *g);
 
 struct OcMuseGpu {
     OcLlamaConfig cfg;
@@ -596,7 +672,8 @@ struct OcMuseGpu {
 
     OcMuseDraft *draft;
     CacheRows *d_caches;
-    MuseGraph verify_graph;
+    MuseGraphCache verify_graph;
+    muse_parallel::Peer *peer;
     OcMuseGpuOptions opt;
 };
 
@@ -892,7 +969,9 @@ static OcError draft_load(OcMuseGpu *g, const char *dir);
 void oc_muse_gpu_free(OcMuseGpu *g)
 {
     if (!g) return;
-    if (g->verify_graph.exec) cudaGraphExecDestroy(g->verify_graph.exec);
+    g->verify_graph.release();
+    if (g->draft) { draft_free(g->draft); free(g->draft); }
+    peer_close(g);
     cudaFree(g->d_emb);
     oc_cuda_exl3_free(&g->lm_head);
     cudaFree(g->d_final_norm);
@@ -915,7 +994,6 @@ void oc_muse_gpu_free(OcMuseGpu *g)
     cudaFree(g->d_partial);
     cudaFree(g->d_caches);
     cudaFree(g->d_tap_ring); cudaFree(g->d_tap_pos_slot); cudaFree(g->d_taps_row);
-    if (g->draft) { draft_free(g->draft); free(g->draft); }
     free(g);
 }
 
@@ -935,6 +1013,12 @@ OcError oc_muse_gpu_init(OcMuseGpu **out, const OcLlamaModel *model,
             oc_muse_gpu_free(g);
             return e;
         }
+    }
+    const char *tp = getenv("OC_MUSE_TP");
+    if (tp && strcmp(tp, "2") == 0 && g->draft) {
+        e = peer_open(g);
+        if (e != OC_OK) { oc_muse_gpu_free(g); return e; }
+        oc_log(OC_LOG_INFO, "muse-gpu: two-device EXL3 verification enabled");
     }
     size_t kvbytes = 0;
     for (uint32_t l = 0; l < g->n_layer; l++)
@@ -1026,6 +1110,22 @@ struct ProjectionStreams {
     }
 };
 
+#include "muse_parallel.cuh"
+
+static OcError peer_open(OcMuseGpu *g)
+{
+    g->peer = new (std::nothrow) muse_parallel::Peer;
+    if (!g->peer) return OC_ERR_OOM;
+    OcError e = g->peer->init(g);
+    CUCHK(cudaSetDevice(0));
+    return e;
+}
+
+static void peer_close(OcMuseGpu *g)
+{
+    delete g->peer;
+}
+
 /* Empty causal splits have zero mass. Round up to amortize graph
  * construction without changing the 128/512-key reduction boundary. */
 template<class Record>
@@ -1043,6 +1143,7 @@ static OcError replay(MuseGraph &cached, unsigned kmax, Record record)
         cudaStream_t stream = group.streams[0];
         CUCHK(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal));
         e = record(bucket, &group);
+        if (e != OC_OK) cudaSetDevice(0);
         cudaGraph_t graph = nullptr;
         cudaError_t end = cudaStreamEndCapture(stream, &graph);
         if (end != cudaSuccess || e != OC_OK) {
@@ -1091,9 +1192,7 @@ static OcError muse_forward_chunk(OcMuseGpu *g, const uint32_t *tokens,
     if (!paths || rows != OC_MUSE_DRAFT_ROWS)
         return target_layers(g, rows, capture, logit_rows, kmax, paths, nullptr);
 
-    /* Only the fixed-size verifier is captured. Positions and ancestry
-     * are read from persistent device storage, not baked into the graph. */
-    return replay(g->verify_graph, kmax, [&](unsigned bucket, ProjectionStreams *group) {
+    return replay(g->verify_graph.at(kmax), kmax, [&](unsigned bucket, ProjectionStreams *group) {
         return target_layers(g, rows, true, rows, bucket, paths, group);
     });
 }
@@ -1109,9 +1208,18 @@ static OcError target_layers(OcMuseGpu *g, size_t rows, bool capture, size_t log
         return muse_gemm_exl3(g, w, g->d_normed, D, out, width, rows,
                               group ? group->streams[i] : nullptr, group ? i : 0);
     };
+    auto residual = [&](const float *post, const float *next) {
+        if (next && D == 6656) {
+            k_residual_norm<6656><<<rows, threads, 0, stream>>>(
+                g->d_proj, post, g->d_x, next, g->d_normed, g->post_eps, g->eps);
+        } else {
+            k_rmsnorm_w<true><<<rows, threads, 0, stream>>>(g->d_proj, post, g->d_x, g->post_eps, D);
+            if (next) k_rmsnorm_w<<<rows, threads, 0, stream>>>(g->d_x, next, g->d_normed, g->eps, D);
+        }
+    };
+    k_rmsnorm_w<<<rows, threads, 0, stream>>>(g->d_x, g->layers[0].attn_norm, g->d_normed, g->eps, D);
     for (uint32_t l = 0; l < g->n_layer; l++) {
         MuseLayerDev *ld = &g->layers[l];
-        k_rmsnorm_w<<<rows, threads, 0, stream>>>(g->d_x, ld->attn_norm, g->d_normed, g->eps, D);
         if (group && group->fork(4) != OC_OK) return OC_ERR_BACKEND;
         OcError e = project(0, &ld->q, g->d_q, qn);
         if (e != OC_OK) return e;
@@ -1119,9 +1227,11 @@ static OcError target_layers(OcMuseGpu *g, size_t rows, bool capture, size_t log
         if (e != OC_OK) return e;
         e = project(2, &ld->v, g->d_v, kvn);
         if (e != OC_OK) return e;
-        e = project(3, &ld->gate, g->d_gate, qn);
+        const bool remote_gate = group && g->peer;
+        e = remote_gate ? g->peer->start_gate(g, l, group->streams[3])
+                        : project(3, &ld->gate, g->d_gate, qn);
         if (e != OC_OK) return e;
-        if (group && group->join(4) != OC_OK) return OC_ERR_BACKEND;
+        if (group && group->join(remote_gate ? 3 : 4) != OC_OK) return OC_ERR_BACKEND;
 
         const bool rope = !g->rope_swa_only || ld->ring;
         k_qk_norm_rope<<<(unsigned)(rows * (n_head + n_kv)), 128, 0, stream>>>(
@@ -1138,28 +1248,31 @@ static OcError target_layers(OcMuseGpu *g, size_t rows, bool capture, size_t log
             (uint32_t)hd, ld->ring ? g->window : 0, 0, kmax, ld->ring, false,
             g->attn_scale, g->d_partial, paths, stream);
 
+        if (remote_gate) CUCHK(cudaStreamWaitEvent(stream, g->peer->done, 0));
         k_sigmoid_gate_mul<<<(unsigned)((rows * qn + 255) / 256), 256, 0, stream>>>(
             g->d_attn, g->d_gate, rows * qn);
 
         e = muse_gemm_exl3(g, &ld->o, g->d_attn, qn, g->d_proj, D, rows, stream);
         if (e != OC_OK) return e;
-        k_rmsnorm_w<true><<<rows, threads, 0, stream>>>(
-            g->d_proj, ld->post_attn_norm, g->d_x, g->post_eps, D);
-
-        k_rmsnorm_w<<<rows, threads, 0, stream>>>(g->d_x, ld->ffn_norm, g->d_normed, g->eps, D);
-        if (group && group->fork(2) != OC_OK) return OC_ERR_BACKEND;
-        e = project(0, &ld->ffn_gate, g->d_ffn_gate, n_ff);
-        if (e != OC_OK) return e;
-        e = project(1, &ld->ffn_up, g->d_ffn_up, n_ff);
-        if (e != OC_OK) return e;
-        if (group && group->join(2) != OC_OK) return OC_ERR_BACKEND;
-        k_silu_mul<<<(unsigned)((rows * n_ff + 255) / 256), 256, 0, stream>>>(
-            g->d_ffn_gate, g->d_ffn_up, rows * n_ff);
-        e = muse_gemm_exl3(g, &ld->ffn_down, g->d_ffn_gate, n_ff,
-                           g->d_proj, D, rows, stream);
-        if (e != OC_OK) return e;
-        k_rmsnorm_w<true><<<rows, threads, 0, stream>>>(
-            g->d_proj, ld->post_ffn_norm, g->d_x, g->post_eps, D);
+        residual(ld->post_attn_norm, ld->ffn_norm);
+        if (group && g->peer) {
+            e = g->peer->ffn(g, {ld->ffn_gate, ld->ffn_up, ld->ffn_down},
+                             g->peer->weights[l], g->d_normed, g->d_proj, group);
+            if (e != OC_OK) return e;
+        } else {
+            if (group && group->fork(2) != OC_OK) return OC_ERR_BACKEND;
+            e = project(0, &ld->ffn_gate, g->d_ffn_gate, n_ff);
+            if (e != OC_OK) return e;
+            e = project(1, &ld->ffn_up, g->d_ffn_up, n_ff);
+            if (e != OC_OK) return e;
+            if (group && group->join(2) != OC_OK) return OC_ERR_BACKEND;
+            k_silu_mul<<<(unsigned)((rows * n_ff + 255) / 256), 256, 0, stream>>>(
+                g->d_ffn_gate, g->d_ffn_up, rows * n_ff);
+            e = muse_gemm_exl3(g, &ld->ffn_down, g->d_ffn_gate, n_ff,
+                               g->d_proj, D, rows, stream);
+            if (e != OC_OK) return e;
+        }
+        residual(ld->post_ffn_norm, l + 1 < g->n_layer ? g->layers[l + 1].attn_norm : nullptr);
 
         if (capture) {
             for (uint32_t ti = 0; ti < g->n_taps; ti++) {
@@ -1176,6 +1289,9 @@ static OcError target_layers(OcMuseGpu *g, size_t rows, bool capture, size_t log
         const float *x = g->d_x + (rows - logit_rows) * D;
         rows = logit_rows;
         k_rmsnorm_w<<<rows, threads, 0, stream>>>(x, g->d_final_norm, g->d_normed, g->eps, D);
+        if (group && g->peer)
+            return g->peer->select<1>(g, g->d_normed, rows, g->logit_scale, g->softcap,
+                                      nullptr, g->d_argmax, group);
         OcError e = muse_gemm_exl3(g, &g->lm_head, g->d_normed, D,
                                    g->d_logits, g->vocab_pad, rows, stream);
         if (e != OC_OK) return e;
@@ -1218,60 +1334,78 @@ static __global__ void k_selector_scores(const float *unary, const int32_t *cand
     }
 }
 
-/* Expand [block, taps*H] concatenated taps through fc + hidden_norm, then
- * per-layer k_proj/v_proj — reused for every committed batch. */
-static OcError draft_build_ctx_batch(OcMuseGpu *g, int64_t p0, size_t rows)
+/* Project committed taps only. During graph replay the ring offsets change
+ * every round, so gather into a stable address from the device positions. */
+static __global__ void k_gather_taps(const float4 *ring, float4 *out, const int64_t *pos,
+                                     unsigned cap, unsigned stride)
+{
+    unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
+    unsigned r = blockIdx.y;
+    if (i < stride) out[r * stride + i] = ring[(pos[r] % cap) * stride + i];
+}
+
+static OcError draft_context(OcMuseGpu *g, const float *src, size_t rows, ProjectionStreams *group)
 {
     OcMuseDraft *d = g->draft;
-    if (!d || rows == 0) return OC_OK;
-    if (rows > OC_MUSE_MAX_CHUNK) return OC_ERR_INVALID_ARG;
-    const size_t H = d->H;
-    const size_t taps_h = d->n_taps * H;
-    /* Project the ring directly unless this batch straddles its end. */
-    size_t slot = (size_t)p0 % g->tap_cap;
-    const float *src = g->d_tap_ring + slot * taps_h;
-    if (rows > g->tap_cap - slot) {
-        size_t first = (g->tap_cap - slot) * taps_h;
-        CUCHK(cudaMemcpyAsync(d->d_taps_in, src, first * sizeof(float), cudaMemcpyDeviceToDevice));
-        CUCHK(cudaMemcpyAsync(d->d_taps_in + first, g->d_tap_ring,
-                              (rows * taps_h - first) * sizeof(float), cudaMemcpyDeviceToDevice));
+    const size_t H = d->H, taps_h = d->n_taps * H;
+    cudaStream_t stream = group ? group->streams[0] : nullptr;
+    if (!src) {
+        unsigned stride = taps_h / 4;
+        k_gather_taps<<<dim3((stride + 255) / 256, rows), 256, 0, stream>>>(
+            (const float4 *)g->d_tap_ring, (float4 *)d->d_taps_in, d->d_pos, g->tap_cap, stride);
         src = d->d_taps_in;
     }
-    double tb0 = muse_now();
-    OcError e = draft_gemm(g, src, taps_h, d->fc, d->d_ctx, H,
-                              rows, H, taps_h);
+    OcError e = draft_gemm(g, src, taps_h, d->fc, d->d_ctx, H, rows, H, taps_h, stream);
     if (e != OC_OK) return e;
-    k_rmsnorm_w<<<rows, 256>>>(d->d_ctx, d->hidden_norm, d->d_ctx, d->eps, H);
-    /* positions of this batch for RoPE */
-    {
-        int64_t pos_h[OC_MUSE_MAX_CHUNK];
-        for (size_t r = 0; r < rows; r++) pos_h[r] = p0 + (int64_t)r;
-        CUCHK(cudaMemcpy(d->d_pos, pos_h, rows * sizeof(int64_t),
-                         cudaMemcpyHostToDevice));
-    }
+    k_rmsnorm_w<<<rows, 256, 0, stream>>>(d->d_ctx, d->hidden_norm, d->d_ctx, d->eps, H);
     /* per-layer ctx K/V into the rings */
     const size_t kvn = d->n_kv * d->hd;
     for (uint32_t l = 0; l < d->n_layer; l++) {
         MuseDraftLayer *L = &d->layers[l];
-        e = draft_gemm(g, d->d_ctx, H, L->k, d->d_k, kvn, rows, kvn, H);
+        if (group && group->fork(2) != OC_OK) return OC_ERR_BACKEND;
+        e = draft_gemm(g, d->d_ctx, H, L->k, d->d_k, kvn, rows, kvn, H, stream);
         if (e != OC_OK) return e;
-        e = draft_gemm(g, d->d_ctx, H, L->v, d->d_v, kvn, rows, kvn, H);
+        e = draft_gemm(g, d->d_ctx, H, L->v, d->d_v, kvn, rows, kvn, H,
+                       group ? group->streams[1] : nullptr, group ? 1 : 0);
         if (e != OC_OK) return e;
-        /* k_norm + RoPE for context rows */
-        k_qk_norm_rope_w<<<(unsigned)(rows * d->n_kv), 128>>>(
+        k_qk_norm_rope_w<<<(unsigned)(rows * d->n_kv), 128, 0, stream>>>(
             d->d_k, d->d_k, rows, 0, d->n_kv, d->n_kv, d->hd,
             L->k_norm, L->k_norm, d->d_pos, d->d_pos, d->rope_theta, d->eps,
             true);
-        k_kv_write<<<dim3((unsigned)((kvn + 255) / 256), (unsigned)rows), 256>>>(
+        if (group && group->join(2) != OC_OK) return OC_ERR_BACKEND;
+        k_kv_write<<<dim3((unsigned)((kvn + 255) / 256), (unsigned)rows), 256, 0, stream>>>(
             L->k_cache, L->v_cache, L->slot_pos, d->d_k, d->d_v, d->d_pos,
             d->kv_cap, rows, d->n_kv, d->hd, true);
+    }
+    return cudaGetLastError() == cudaSuccess ? OC_OK : OC_ERR_BACKEND;
+}
+
+static OcError draft_build_ctx_batch(OcMuseGpu *g, int64_t p0, size_t rows)
+{
+    OcMuseDraft *d = g->draft;
+    if (!d || !rows) return OC_OK;
+    if (rows > d->ctx_batch) return OC_ERR_INVALID_ARG;
+    double tb0 = muse_now();
+    int64_t pos_h[OC_MUSE_MAX_CHUNK];
+    for (size_t r = 0; r < rows; ++r) pos_h[r] = p0 + r;
+    CUCHK(cudaMemcpy(d->d_pos, pos_h, rows * sizeof(int64_t), cudaMemcpyHostToDevice));
+    OcError e;
+    if (rows <= OC_MUSE_DRAFT_ROWS) {
+        e = replay(d->context[rows - 1], 0, [&](unsigned, ProjectionStreams *group) {
+            return draft_context(g, nullptr, rows, group);
+        });
+    } else {
+        size_t slot = (size_t)p0 % g->tap_cap;
+        const float *src = rows <= g->tap_cap - slot
+            ? g->d_tap_ring + slot * d->n_taps * d->H : nullptr;
+        e = draft_context(g, src, rows, nullptr);
     }
     if (muse_trace()) {
         cudaDeviceSynchronize();
         oc_log(OC_LOG_INFO, "trace: draft ctx rows=%zu %.2f ms", rows,
                (muse_now() - tb0) * 1e3);
     }
-    return cudaGetLastError() == cudaSuccess ? OC_OK : OC_ERR_BACKEND;
+    return e;
 }
 
 static OcError draft_layers(OcMuseGpu *g, size_t block, unsigned kmax, ProjectionStreams *group)
@@ -1342,16 +1476,21 @@ static OcError draft_layers(OcMuseGpu *g, size_t block, unsigned kmax, Projectio
         k_dynconv<<<(unsigned)((total_h + 255) / 256), 256, 0, stream>>>(
             d->d_normed, d->d_conv_dyn, L->mconv_base,
             d->d_conv_out, block, H, groups, gsize, ksz, 0);
-        if (group && group->fork(2) != OC_OK) return OC_ERR_BACKEND;
-        e = project(0, L->mlp_gate, d->d_up, inter);
-        if (e != OC_OK) return e;
-        e = project(1, L->mlp_up, d->d_gu, inter);
-        if (e != OC_OK) return e;
-        if (group && group->join(2) != OC_OK) return OC_ERR_BACKEND;
-        k_silu_mul<<<(unsigned)((block * inter + 255) / 256), 256, 0, stream>>>(
-            d->d_up, d->d_gu, block * inter);
-        e = draft_gemm(g, d->d_up, inter, L->mlp_down, d->d_proj, H, block,
-                          H, inter, stream);
+        if (group && g->peer && g->peer->draft[l].down.trellis) {
+            e = g->peer->ffn(g, {L->mlp_gate.xl, L->mlp_up.xl, L->mlp_down.xl},
+                             g->peer->draft[l], d->d_conv_out, d->d_proj, group);
+        } else {
+            if (group && group->fork(2) != OC_OK) return OC_ERR_BACKEND;
+            e = project(0, L->mlp_gate, d->d_up, inter);
+            if (e != OC_OK) return e;
+            e = project(1, L->mlp_up, d->d_gu, inter);
+            if (e != OC_OK) return e;
+            if (group && group->join(2) != OC_OK) return OC_ERR_BACKEND;
+            k_silu_mul<<<(unsigned)((block * inter + 255) / 256), 256, 0, stream>>>(
+                d->d_up, d->d_gu, block * inter);
+            e = draft_gemm(g, d->d_up, inter, L->mlp_down, d->d_proj, H, block,
+                           H, inter, stream);
+        }
         if (e != OC_OK) return e;
         k_dynconv<<<(unsigned)((total_h + 255) / 256), 256, 0, stream>>>(
             d->d_proj, d->d_conv_dyn, L->mconv_base,
@@ -1363,15 +1502,20 @@ static OcError draft_layers(OcMuseGpu *g, size_t block, unsigned kmax, Projectio
     k_rmsnorm_w<<<block, 256, 0, stream>>>(d->d_hidden, d->norm, d->d_hidden, d->eps, H);
     /* draft logits via target lm_head on rows 1..block-1 */
     const size_t n_draft = block - 1;
-    OcError e = muse_gemm_exl3(g, &g->lm_head, d->d_hidden + H, H,
-                               d->d_logits, g->vocab_pad, n_draft, stream);
-    if (e != OC_OK) return e;
-    if (d->out_mult != 1.0f || d->softcap > 0)
-        k_logit_finish<<<(unsigned)((n_draft * g->vocab_pad + 255) / 256), 256, 0, stream>>>(
-            d->d_logits, n_draft * g->vocab_pad, d->out_mult, d->softcap);
-    /* top-16 candidates per row */
-    muse_vocab::select<XL_TOPK>(d->d_logits, g->vocab, g->vocab_pad, n_draft,
-                                g->d_xl_scratch, d->h_unary_dev, d->h_cand_dev, stream);
+    if (group && g->peer) {
+        OcError e = g->peer->select<XL_TOPK>(g, d->d_hidden + H, n_draft,
+            d->out_mult, d->softcap, d->h_unary_dev, d->h_cand_dev, group);
+        if (e != OC_OK) return e;
+    } else {
+        OcError e = muse_gemm_exl3(g, &g->lm_head, d->d_hidden + H, H,
+                                   d->d_logits, g->vocab_pad, n_draft, stream);
+        if (e != OC_OK) return e;
+        if (d->out_mult != 1.0f || d->softcap > 0)
+            k_logit_finish<<<(unsigned)((n_draft * g->vocab_pad + 255) / 256), 256, 0, stream>>>(
+                d->d_logits, n_draft * g->vocab_pad, d->out_mult, d->softcap);
+        muse_vocab::select<XL_TOPK>(d->d_logits, g->vocab, g->vocab_pad, n_draft,
+                                    g->d_xl_scratch, d->h_unary_dev, d->h_cand_dev, stream);
+    }
     /* hidden projection for the selector */
     return draft_gemm(g, d->d_hidden + H, H, d->hidden_proj, d->d_proj_h, d->rank,
                       n_draft, d->rank, H, stream);
@@ -1393,7 +1537,8 @@ static OcError draft_propose(OcMuseGpu *g, uint32_t anchor, int64_t start_pos,
         d->kv_cap > 32 && d->n_head / d->n_kv <= 16) {
         /* The draft ring stops growing, so its graph can be reused even
          * as the target global attention expands into the next bucket. */
-        e = replay(d->graph, min(kmax, (unsigned)d->kv_cap - 1),
+        kmax = min(kmax, (unsigned)d->kv_cap - 1);
+        e = replay(d->graph.at(kmax), kmax,
                    [&](unsigned bucket, ProjectionStreams *group) {
                        return draft_layers(g, block, bucket, group);
                    });
@@ -1413,7 +1558,9 @@ static OcError draft_propose(OcMuseGpu *g, uint32_t anchor, int64_t start_pos,
 static void draft_free(OcMuseDraft *d)
 {
     if (!d) return;
-    if (d->graph.exec) cudaGraphExecDestroy(d->graph.exec);
+    d->graph.release();
+    for (auto &graph : d->context)
+        if (graph.exec) cudaGraphExecDestroy(graph.exec);
     d->fc.release(); d->hidden_proj.release();
     cudaFree(d->hidden_norm); cudaFree(d->norm);
     cudaFree(d->pred_cb); cudaFree(d->succ_cb);
