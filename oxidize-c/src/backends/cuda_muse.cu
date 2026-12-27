@@ -425,7 +425,10 @@ static void attention(const float *q, const __half *k, const __half *v,
                       bool ring, bool bidi, float scale, AttnPartial *scratch,
                       const muse_tree::Path *paths = nullptr, cudaStream_t stream = nullptr)
 {
-    const unsigned length = min(kmax + 1, cap);
+    /* Extra ring slots retain prior prompt rows, not extra attention keys.
+     * Keep the same split and reduction boundaries as an unpadded ring. */
+    unsigned extent = ring && !bidi && window ? min(cap, window + OC_MUSE_MAX_CHUNK - 1) : cap;
+    const unsigned length = min(kmax + 1, extent);
     if (length <= 32 || heads / kv > 16) {
         k_attn_warp<<<dim3((heads + 7) / 8, rows), 256, 0, stream>>>(
             q, k, v, out, pos, slots, rows, cap, heads, kv, hd,
@@ -639,7 +642,7 @@ static __global__ void k_commit_path(const CacheRows *caches, unsigned base,
 }
 
 namespace muse_parallel { struct Peer; }
-static OcError peer_open(OcMuseGpu *g);
+static OcError peer_open(OcMuseGpu *g, const OcLlamaModel *model);
 static void peer_close(OcMuseGpu *g);
 
 struct OcMuseGpu {
@@ -675,6 +678,11 @@ struct OcMuseGpu {
     MuseGraphCache verify_graph;
     muse_parallel::Peer *peer;
     OcMuseGpuOptions opt;
+    /* A single exact token prefix. Global K/V is linear; ring rows before
+     * retained_from may have been overwritten by a rejected draft branch. */
+    uint32_t *prefix;
+    size_t prefix_len, retained_from, cached_tokens;
+    unsigned history;
 };
 
 static uint32_t MUSE_TAPS_DEFAULT[5] = { 1, 13, 25, 37, 49 };
@@ -842,13 +850,13 @@ static OcError load_linear(const OcSafetensorsFile *f, const char *key,
 /* ─── target init ──────────────────────────────────────────────────────── */
 
 static OcError load_target(OcMuseGpu *g, const OcLlamaModel *m,
-                           const OcMuseGpuOptions *opt)
+                           const OcMuseGpuOptions *opt, unsigned front_layers = 0)
 {
     const OcLlamaConfig *c = &m->cfg;
     g->cfg = *c;
     g->vocab = c->vocab_size;
     g->vocab_pad = ((g->vocab + 127u) / 128u) * 128u;
-    g->n_layer = c->n_layer;
+    g->n_layer = front_layers ? front_layers : c->n_layer;
     g->n_head = c->n_head;
     g->n_kv = c->n_head_kv;
     g->hd = c->head_dim;
@@ -877,15 +885,23 @@ static OcError load_target(OcMuseGpu *g, const OcLlamaModel *m,
     const OcWeightView *emb = &m->tok_embeddings;
     if (!emb->data || emb->rows != g->vocab || emb->cols != g->D)
         return OC_ERR_TENSOR;
-    size_t en = (size_t)g->vocab * g->D;
     if (emb->qtype != OC_QUANT_F16 && emb->qtype != OC_QUANT_BF16 &&
         emb->qtype != OC_QUANT_F32) return OC_ERR_QUANT;
-    OcError e = upload_weights(emb->data, en, emb->qtype == OC_QUANT_BF16,
-                               emb->qtype == OC_QUANT_F32, &g->d_emb);
-    if (e != OC_OK) return e;
-    e = up_f32(m->final_norm, g->D, &g->d_final_norm);
-    if (e == OC_OK) e = up_exl3(m->output.exl3, &g->lm_head);
-    if (e != OC_OK) return e;
+    OcError e;
+    g->history = min(g->history, g->n_ctx);
+    if (!front_layers) {
+        size_t en = (size_t)g->vocab * g->D;
+        e = upload_weights(emb->data, en, emb->qtype == OC_QUANT_BF16,
+                           emb->qtype == OC_QUANT_F32, &g->d_emb);
+        if (e != OC_OK) return e;
+        e = up_f32(m->final_norm, g->D, &g->d_final_norm);
+        if (e == OC_OK) e = up_exl3(m->output.exl3, &g->lm_head);
+        if (e != OC_OK) return e;
+        if (g->history) {
+            g->prefix = (uint32_t *)malloc(g->n_ctx * sizeof(uint32_t));
+            if (!g->prefix) return OC_ERR_OOM;
+        }
+    }
 
     for (uint32_t l = 0; l < g->n_layer; l++) {
         const OcLlamaLayer *L = &m->layers[l];
@@ -906,7 +922,7 @@ static OcError load_target(OcMuseGpu *g, const OcLlamaModel *m,
         d->ring = L->sliding_window > 0;
         /* A verify block writes all K/V before its first query runs. The
          * rejected suffix must not evict any of that query's history. */
-        d->kv_cap = d->ring ? (size_t)g->window + OC_MUSE_MAX_CHUNK - 1 : g->n_ctx;
+        d->kv_cap = d->ring ? (size_t)g->window + OC_MUSE_MAX_CHUNK - 1 + g->history : g->n_ctx;
         if (d->kv_cap == 0) return OC_ERR_MODEL;
         size_t bytes = d->kv_cap * (size_t)g->n_kv * g->hd * sizeof(__half);
         CUCHK(cudaMalloc(&d->k_cache, bytes));
@@ -930,24 +946,25 @@ static OcError load_target(OcMuseGpu *g, const OcLlamaModel *m,
     CUCHK(cudaMalloc(&g->d_ffn_gate, ffn_n * sizeof(float)));
     CUCHK(cudaMalloc(&g->d_ffn_up, ffn_n * sizeof(float)));
     CUCHK(cudaMalloc(&g->d_proj, mc * g->D * sizeof(float)));
-    CUCHK(cudaMalloc(&g->d_logits, mc * (size_t)g->vocab_pad * sizeof(float)));
+    if (!front_layers) CUCHK(cudaMalloc(&g->d_logits, mc * (size_t)g->vocab_pad * sizeof(float)));
     CUCHK(cudaMalloc(&g->d_xl_scratch, mc * OC_MUSE_MAX_K * sizeof(__half)));
     size_t parts = mc * attn_splits(g->n_ctx);
     if (parts > 32768) parts = 32768;
     CUCHK(cudaMalloc(&g->d_partial, parts * g->n_head * sizeof(AttnPartial)));
-    CUCHK(cudaMalloc(&g->d_argmax, mc * sizeof(int32_t)));
+    CUCHK(cudaMalloc(&g->d_argmax, (front_layers ? g->n_ctx : mc) * sizeof(int32_t)));
     CUCHK(cudaMalloc(&g->d_pos, mc * sizeof(int64_t)));
     if (!opt || !opt->draft_dir || !*opt->draft_dir) return OC_OK;
     g->opt = *opt;
 
     g->n_taps = 5;
     for (uint32_t i = 0; i < 5; i++) g->tap_ids[i] = MUSE_TAPS_DEFAULT[i];
-    g->tap_cap = (size_t)min(g->window, g->n_ctx) + mc;
+    CUCHK(cudaMalloc(&g->d_taps_row,
+                     mc * g->n_taps * g->D * sizeof(float)));
+    if (front_layers) return OC_OK;
+    g->tap_cap = (size_t)min(g->window, g->n_ctx) + mc + g->history;
     CUCHK(cudaMalloc(&g->d_tap_ring,
                      g->tap_cap * g->n_taps * g->D * sizeof(float)));
     CUCHK(cudaMalloc(&g->d_tap_pos_slot, g->tap_cap * sizeof(int64_t)));
-    CUCHK(cudaMalloc(&g->d_taps_row,
-                     mc * g->n_taps * g->D * sizeof(float)));
     CUCHK(cudaMemset(g->d_tap_pos_slot, 0xff, g->tap_cap * sizeof(int64_t)));
     CacheRows caches[OC_MUSE_MAX_LAYERS * 2 + 1];
     unsigned stride = g->n_kv * g->hd / 8;
@@ -994,6 +1011,7 @@ void oc_muse_gpu_free(OcMuseGpu *g)
     cudaFree(g->d_partial);
     cudaFree(g->d_caches);
     cudaFree(g->d_tap_ring); cudaFree(g->d_tap_pos_slot); cudaFree(g->d_taps_row);
+    free(g->prefix);
     free(g);
 }
 
@@ -1004,6 +1022,12 @@ OcError oc_muse_gpu_init(OcMuseGpu **out, const OcLlamaModel *model,
     *out = NULL;
     OcMuseGpu *g = (OcMuseGpu *)calloc(1, sizeof(*g));
     if (!g) return OC_ERR_OOM;
+    const char *tp = getenv("OC_MUSE_TP");
+    bool dual = tp && strcmp(tp, "2") == 0 && opt && opt->draft_dir && *opt->draft_dir;
+    /* Exposing cached lengths or timing across unrelated users is unsafe.
+     * Reuse is opt-in for a single trust domain, never implicit in TP. */
+    const char *reuse = getenv("OC_MUSE_PREFIX_CACHE");
+    if (dual && reuse && !strcmp(reuse, "1")) g->history = 16384;
     OcError e = load_target(g, model, opt);
     if (e != OC_OK) { oc_muse_gpu_free(g); return e; }
     if (opt && opt->draft_dir && opt->draft_dir[0]) {
@@ -1014,11 +1038,10 @@ OcError oc_muse_gpu_init(OcMuseGpu **out, const OcLlamaModel *model,
             return e;
         }
     }
-    const char *tp = getenv("OC_MUSE_TP");
-    if (tp && strcmp(tp, "2") == 0 && g->draft) {
-        e = peer_open(g);
+    if (dual) {
+        e = peer_open(g, model);
         if (e != OC_OK) { oc_muse_gpu_free(g); return e; }
-        oc_log(OC_LOG_INFO, "muse-gpu: two-device EXL3 verification enabled");
+        oc_log(OC_LOG_INFO, "muse-gpu: pipelined prefill, %u extra prefix rows, two-device verification", g->history);
     }
     size_t kvbytes = 0;
     for (uint32_t l = 0; l < g->n_layer; l++)
@@ -1112,11 +1135,11 @@ struct ProjectionStreams {
 
 #include "muse_parallel.cuh"
 
-static OcError peer_open(OcMuseGpu *g)
+static OcError peer_open(OcMuseGpu *g, const OcLlamaModel *model)
 {
     g->peer = new (std::nothrow) muse_parallel::Peer;
     if (!g->peer) return OC_ERR_OOM;
-    OcError e = g->peer->init(g);
+    OcError e = g->peer->init(g, model);
     CUCHK(cudaSetDevice(0));
     return e;
 }
@@ -1160,7 +1183,8 @@ static OcError replay(MuseGraph &cached, unsigned kmax, Record record)
 }
 
 static OcError target_layers(OcMuseGpu *g, size_t rows, bool capture, size_t logit_rows,
-                              unsigned kmax, const muse_tree::Path *paths, ProjectionStreams *group);
+                              unsigned kmax, const muse_tree::Path *paths, ProjectionStreams *group,
+                              unsigned first_layer = 0, OcMuseGpu *mirror = nullptr);
 
 static OcError muse_forward_chunk(OcMuseGpu *g, const uint32_t *tokens,
                                   int64_t pos0, size_t rows,
@@ -1198,7 +1222,8 @@ static OcError muse_forward_chunk(OcMuseGpu *g, const uint32_t *tokens,
 }
 
 static OcError target_layers(OcMuseGpu *g, size_t rows, bool capture, size_t logit_rows,
-                              unsigned kmax, const muse_tree::Path *paths, ProjectionStreams *group)
+                              unsigned kmax, const muse_tree::Path *paths, ProjectionStreams *group,
+                              unsigned first_layer, OcMuseGpu *mirror)
 {
     cudaStream_t stream = group ? group->streams[0] : nullptr;
     const size_t D = g->D, n_head = g->n_head, n_kv = g->n_kv, hd = g->hd;
@@ -1217,8 +1242,8 @@ static OcError target_layers(OcMuseGpu *g, size_t rows, bool capture, size_t log
             if (next) k_rmsnorm_w<<<rows, threads, 0, stream>>>(g->d_x, next, g->d_normed, g->eps, D);
         }
     };
-    k_rmsnorm_w<<<rows, threads, 0, stream>>>(g->d_x, g->layers[0].attn_norm, g->d_normed, g->eps, D);
-    for (uint32_t l = 0; l < g->n_layer; l++) {
+    k_rmsnorm_w<<<rows, threads, 0, stream>>>(g->d_x, g->layers[first_layer].attn_norm, g->d_normed, g->eps, D);
+    for (uint32_t l = first_layer; l < g->n_layer; l++) {
         MuseLayerDev *ld = &g->layers[l];
         if (group && group->fork(4) != OC_OK) return OC_ERR_BACKEND;
         OcError e = project(0, &ld->q, g->d_q, qn);
@@ -1241,6 +1266,14 @@ static OcError target_layers(OcMuseGpu *g, size_t rows, bool capture, size_t log
         k_kv_write<<<dim3((unsigned)((kvn + 255) / 256), (unsigned)rows), 256, 0, stream>>>(
             ld->k_cache, ld->v_cache, ld->slot_pos, g->d_k, g->d_v, g->d_pos,
             ld->kv_cap, rows, (uint32_t)n_kv, (uint32_t)hd, ld->ring);
+        if (mirror) {
+            /* Keep rank zero's decode cache current without ever reading
+             * attention history over PCIe. The other stage owns later layers. */
+            auto &dest = mirror->layers[l];
+            k_kv_write<<<dim3((kvn + 255) / 256, rows), 256, 0, stream>>>(
+                dest.k_cache, dest.v_cache, dest.slot_pos, g->d_k, g->d_v, g->d_pos,
+                dest.kv_cap, rows, n_kv, hd, ld->ring);
+        }
 
         attention(
             g->d_q, ld->k_cache, ld->v_cache, g->d_attn, g->d_pos,
@@ -1257,7 +1290,7 @@ static OcError target_layers(OcMuseGpu *g, size_t rows, bool capture, size_t log
         residual(ld->post_attn_norm, ld->ffn_norm);
         if (group && g->peer) {
             e = g->peer->ffn(g, {ld->ffn_gate, ld->ffn_up, ld->ffn_down},
-                             g->peer->weights[l], g->d_normed, g->d_proj, group);
+                             g->peer->layer(l), g->d_normed, g->d_proj, group);
             if (e != OC_OK) return e;
         } else {
             if (group && group->fork(2) != OC_OK) return OC_ERR_BACKEND;
@@ -1829,6 +1862,8 @@ struct MuseStats {
     size_t produced, rounds, accepted, proposed, span_rounds, span_accepted;
 };
 
+#include "muse_prefill.cuh"
+
 /* File edits often reproduce many consecutive tokens of this request's
  * input. A suffix match is only a proposal: even the longest continuation
  * is verified by the same causal target as a DFlash2 block. No state is
@@ -1932,18 +1967,19 @@ static OcError muse_generate(OcMuseGpu *g, const OcTokenizer *tok,
 {
     if (!g || !prompt || !n_prompt || n_prompt >= g->n_ctx ||
         (n_stop && !stops) || (cb && !tok)) return OC_ERR_INVALID_ARG;
+    g->cached_tokens = 0;
     if (limit > g->n_ctx - n_prompt) limit = g->n_ctx - n_prompt;
     if (!limit) return OC_OK;
 
     double start = muse_now();
-    size_t pos = 0;
-    while (pos < n_prompt) {
-        size_t n = n_prompt - pos;
-        if (n > OC_MUSE_MAX_CHUNK) n = OC_MUSE_MAX_CHUNK;
-        OcError e = target_forward_step(g, prompt + pos, pos, n, pos + n == n_prompt);
-        if (e != OC_OK) return e;
-        pos += n;
-    }
+    /* Invalidate before dispatch: a failed generation may have overwritten
+     * any row in the previously retained interval. Benchmarks stay cold. */
+    size_t shared = tok ? prompt_match(g, prompt, n_prompt) : 0;
+    g->prefix_len = 0;
+    if (!shared) g->retained_from = 0;
+    OcError prefill = prompt_forward(g, prompt, n_prompt, shared);
+    if (prefill != OC_OK) return prefill;
+    size_t pos = n_prompt, written = n_prompt;
     uint32_t pending[OC_MUSE_MAX_CHUNK];
     CUCHK(cudaMemcpy(pending, g->d_argmax, sizeof(uint32_t), cudaMemcpyDeviceToHost));
     const double first = muse_now();
@@ -2026,6 +2062,7 @@ static OcError muse_generate(OcMuseGpu *g, const OcTokenizer *tok,
         }
         OcError e = target_forward_step(g, block, pos, n, n, layout);
         if (e != OC_OK) return e;
+        written = pos + n > written ? pos + n : written;
         CUCHK(cudaMemcpy(pending, g->d_argmax, n * sizeof(uint32_t),
                          cudaMemcpyDeviceToHost));
         if (layout) {
@@ -2053,12 +2090,25 @@ static OcError muse_generate(OcMuseGpu *g, const OcTokenizer *tok,
 done:
     if (cb && more && decoder.sd.pending_len) cb("\xef\xbf\xbd", user);
     stats->decode = stats->rounds ? muse_now() - first : 0;
+    if (tok && g->prefix) {
+        memcpy(g->prefix + shared, prompt + shared, (n_prompt - shared) * sizeof(uint32_t));
+        g->prefix_len = n_prompt;
+        g->cached_tokens = shared;
+        size_t cap = g->window + OC_MUSE_MAX_CHUNK - 1 + g->history;
+        if (written > cap && written - cap > g->retained_from)
+            g->retained_from = written - cap;
+    }
     return OC_OK;
 }
 
 static double muse_tps(const MuseStats &s)
 {
     return s.decode > 0 && s.produced > 1 ? (s.produced - 1) / s.decode : 0;
+}
+
+size_t oc_muse_gpu_cached_tokens(const OcMuseGpu *g)
+{
+    return g->cached_tokens;
 }
 
 OcError oc_muse_gpu_generate(OcMuseGpu *g, const OcTokenizer *tok,
@@ -2074,10 +2124,10 @@ OcError oc_muse_gpu_generate(OcMuseGpu *g, const OcTokenizer *tok,
                               n_stop, out_ids, text_cb, text_user, &stats);
     *out_len = stats.produced;
     if (e == OC_OK)
-        oc_log(OC_LOG_INFO, "muse-gpu: prompt=%zu output=%zu prefill=%.4fs "
+        oc_log(OC_LOG_INFO, "muse-gpu: prompt=%zu output=%zu cached=%zu prefill=%.4fs "
                "decode=%.4fs rounds=%zu accepted=%zu/%zu span_rounds=%zu "
                "span_accepted=%zu %.2f tok/s",
-               n_prompt, stats.produced, stats.prefill, stats.decode, stats.rounds,
+               n_prompt, stats.produced, g->cached_tokens, stats.prefill, stats.decode, stats.rounds,
                stats.accepted, stats.proposed, stats.span_rounds, stats.span_accepted,
                muse_tps(stats));
     return e;

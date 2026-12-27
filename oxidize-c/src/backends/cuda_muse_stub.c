@@ -11,6 +11,7 @@ OcError oc_muse_gpu_init(OcMuseGpu **out, const OcLlamaModel *model,
     return OC_ERR_BACKEND;
 }
 void oc_muse_gpu_free(OcMuseGpu *g) { (void)g; }
+size_t oc_muse_gpu_cached_tokens(const OcMuseGpu *g) { (void)g; return 0; }
 OcError oc_muse_gpu_generate(OcMuseGpu *g, const OcTokenizer *tok,
                              const uint32_t *prompt, size_t n_prompt,
                              size_t max_tokens,

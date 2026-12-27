@@ -2,6 +2,7 @@
  * Check trellis wraparound, partial MMA tiles and multiple 16-row chunks
  * against the CPU decoder, with unaligned strides and output canaries. */
 #include "oxidize/cuda_exl3.h"
+#include "oxidize/cuda_muse.h"
 #include "../src/backends/muse_attention.cuh"
 #include "../src/backends/muse_vocab.cuh"
 #include <cuda_runtime.h>
@@ -10,6 +11,7 @@
 #include <cstdlib>
 #include <initializer_list>
 #include <random>
+#include <string>
 #include <vector>
 
 #define CHECK(expr) do { if (!(expr)) { \
@@ -247,6 +249,58 @@ static int check_matrices(unsigned K, unsigned N, std::initializer_list<unsigned
     return 0;
 }
 
+/* Optional integration test: OC_MUSE_TP=2 OC_MUSE_PREFIX_CACHE=1
+ * OC_MUSE_TEST_MODEL=/path/to/checkpoint make cuda-test-muse. The checkpoint
+ * must include its matching draft/ directory. Compare actual generated IDs,
+ * not just prefix lengths, with forced cold starts. */
+static void check_prefix(const char *path)
+{
+    OcLlamaModel model = {};
+    OcTokenizer tok = {};
+    CHECK(oc_llama_load(path, &model) == OC_OK);
+    CHECK(oc_tokenizer_load_from_gguf(&model.gguf.unified, &tok) == OC_OK);
+    OcMuseGpu *gpu = nullptr;
+    std::string draft = std::string(path) + "/draft";
+    OcMuseGpuOptions opt = {};
+    opt.n_ctx = 24576;
+    opt.draft_dir = draft.c_str();
+    CHECK(oc_muse_gpu_init(&gpu, &model, &opt) == OC_OK);
+    using Ids = std::vector<uint32_t>;
+    auto run = [&](const Ids &prompt, size_t cached) {
+        Ids out(35);
+        size_t n = 0;
+        CHECK(oc_muse_gpu_generate(gpu, &tok, prompt.data(), prompt.size(), out.size(),
+                                    nullptr, 0, out.data(), &n, nullptr, nullptr) == OC_OK);
+        CHECK(oc_muse_gpu_cached_tokens(gpu) == cached);
+        CHECK(n > 0);
+        out.resize(n);
+        return out;
+    };
+    Ids prompt(2047);
+    for (unsigned i = 0; i < prompt.size(); ++i) prompt[i] = 13 + i * 317 % 24000;
+    auto cold = run(prompt, 0);
+    CHECK(run(prompt, 2046) == cold);
+    /* A non-aligned extension crosses the attention split threshold. */
+    prompt.resize(2181, 103);
+    auto extended = run(prompt, 2047);
+    run(Ids(16, 70), 0);
+    CHECK(run(prompt, 0) == extended);
+    prompt[1007]++;
+    auto edited = run(prompt, 1007);
+    run(Ids(16, 70), 0);
+    CHECK(run(prompt, 0) == edited);
+    /* The original prefix still matches by ID, but the ring no longer
+     * holds its first rows. Shortening to it must restart at position 0. */
+    prompt.resize(19041, 83);
+    run(prompt, 2181);
+    prompt.resize(2181);
+    CHECK(run(prompt, 0) == edited);
+    oc_muse_gpu_free(gpu);
+    oc_tokenizer_free(&tok);
+    oc_llama_free(&model);
+    std::puts("Muse prefix replay: PASS");
+}
+
 int main()
 {
     check_tree(false);
@@ -256,5 +310,6 @@ int main()
     /* Two full K strips; the narrow N path also batches multiple 16-row tiles. */
     CHECK(check_matrices(1024, 256, {7, 8}) == 0);
     std::puts("EXL3 CUDA parity: PASS");
+    if (const char *model = std::getenv("OC_MUSE_TEST_MODEL")) check_prefix(model);
     return 0;
 }
