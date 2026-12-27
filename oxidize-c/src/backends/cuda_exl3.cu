@@ -12,6 +12,7 @@
  */
 #include "exl3_fragments.cuh"
 #include "muse_mma.cuh"
+#include <cuda/atomic>
 #include <stdlib.h>
 #include <string.h>
 
@@ -54,6 +55,7 @@ static __global__ void pack_strips(const unsigned *src, uint4 *dst, unsigned str
  * bits), spanning at most three 32-bit words, wrapping within this tile. */
 template<bool FourBit>
 struct Trellis {
+    static constexpr bool four_bit = FourBit;
     const unsigned *packed;
     unsigned ntiles, bits, strips = 0;
 
@@ -191,45 +193,91 @@ __global__ void hadamard(const float *in, size_t stride, const __half *scale,
     }
 }
 
-/* Both inverse transforms, SwiGLU, and the next input transform cover
- * exactly the same 128 columns. Don't write three intermediates to VRAM. */
-static __global__ void expand_fragments(const float *gate, const float *up,
-                                         const __half *gate_scale, const __half *up_scale,
-                                         const __half *down_scale, unsigned width, uint2 *out)
+/* Fetch a normalized row just once, including when it lives on the peer.
+ * Consecutive float4 reads fill PCIe packets; the warp then redistributes
+ * features into MMA order. Gate and up have independent input scales. */
+static __global__ void prepare_pair(const float *in, const __half *gate, const __half *up,
+                                    unsigned width, uint2 *fragments)
 {
-    unsigned lane = threadIdx.x, row = blockIdx.y;
-    unsigned tile = blockIdx.x * 8 + lane / 4;
-    unsigned k = tile * 16 + 2 * (lane & 3);
-    float a[4], b[4];
-    #pragma unroll
-    for (unsigned j = 0; j < 4; ++j) {
-        unsigned i = row * width + k + (j & 1) + (j / 2) * 8;
-        a[j] = gate[i]; b[j] = up[i];
+    unsigned lane = threadIdx.x % 32, warp = threadIdx.x / 32;
+    unsigned row = blockIdx.y * 4 + warp, base = blockIdx.x * 128;
+    __shared__ float4 tile[4][32];
+    tile[warp][lane] = reinterpret_cast<const float4 *>(in + row * width + base)[lane];
+    __syncwarp();
+    unsigned col = lane / 4 * 16 + (lane & 3) * 2;
+    const float *x = reinterpret_cast<const float *>(tile[warp]) + col;
+    float a[4] = {x[0], x[1], x[8], x[9]};
+    float b[4] = {a[0], a[1], a[2], a[3]};
+    transform(a, lane, gate + base + col);
+    transform(b, lane, up + base + col);
+    unsigned i = ((blockIdx.x * 8 + lane / 4) * 16 + row) * 4 + (lane & 3);
+    fragments[i] = compact(a);
+    fragments[4 * width + i] = compact(b);
+}
+
+struct Expansion {
+    const unsigned *up;
+    float *gate_out, *up_out;
+    const __half *gate_scale, *up_scale, *down_scale;
+    uint4 *local, *peer;
+    unsigned *arrivals;
+};
+
+/* The two inverse transforms, SwiGLU and down transform all operate on
+ * the same 128 features. Stage their 16 rows for contiguous peer stores. */
+static __device__ void finish_expansion(Expansion e, unsigned group, unsigned width, uint4 *tile)
+{
+    unsigned lane = threadIdx.x % 32, warp = threadIdx.x / 32;
+    unsigned k = group * 128 + (lane / 4) * 16 + 2 * (lane & 3);
+    #pragma unroll 1
+    for (unsigned row = warp; row < 16; row += 8) {
+        float a[4], b[4];
+        #pragma unroll
+        for (unsigned j = 0; j < 4; ++j) {
+            unsigned i = row * width + k + (j & 1) + (j / 2) * 8;
+            a[j] = __ldcg(e.gate_out + i);
+            b[j] = __ldcg(e.up_out + i);
+        }
+        transform(a, lane);
+        transform(b, lane);
+        #pragma unroll
+        for (unsigned j = 0; j < 4; ++j) {
+            unsigned col = k + (j & 1) + (j / 2) * 8;
+            float g = __fmul_rn(a[j], __half2float(e.gate_scale[col]));
+            float u = __fmul_rn(b[j], __half2float(e.up_scale[col]));
+            a[j] = __fmul_rn(g / (1.0f + expf(-g)), u);
+        }
+        transform(a, lane, e.down_scale + k);
+        reinterpret_cast<uint2 *>(tile)[(lane / 4 * 16 + row) * 4 + (lane & 3)] = compact(a);
     }
-    transform(a, lane);
-    transform(b, lane);
-    #pragma unroll
-    for (unsigned j = 0; j < 4; ++j) {
-        unsigned col = k + (j & 1) + (j / 2) * 8;
-        float g = __fmul_rn(a[j], __half2float(gate_scale[col]));
-        float u = __fmul_rn(b[j], __half2float(up_scale[col]));
-        a[j] = __fmul_rn(g / (1.0f + expf(-g)), u);
-    }
-    transform(a, lane, down_scale + k);
-    out[(tile * 16 + row) * 4 + (lane & 3)] = compact(a);
+    __syncthreads();
+    unsigned i = group * 256 + threadIdx.x;
+    e.local[i] = e.peer[i] = tile[threadIdx.x];
+}
+
+static __global__ void expand_fragments(Expansion e, unsigned width)
+{
+    __shared__ uint4 tile[256];
+    finish_expansion(e, blockIdx.x, width, tile);
 }
 
 /* One CTA handles up to 64 positions x 64 features. Reuse each trellis
  * decode across all token groups, and each activation across adjacent
  * output tiles. Reduce in batches of eight fragments to bound shared memory.
  * Never change the K partition or its summation order with the tile width. */
-template<unsigned Groups, unsigned Tiles, bool FourBit, bool Strip = false>
-static __global__ void __launch_bounds__(256, Strip ? 5 : 1)
+template<unsigned Groups, unsigned Tiles, bool FourBit, bool Strip = false, bool Pair = false>
+static __global__ void __launch_bounds__(256, Pair ? 3 : Strip ? 5 : 1)
 project_a16(Trellis<FourBit> w, const uint2 *__restrict__ in,
-            float *out, unsigned rows, unsigned K, size_t stride)
+            float *out, unsigned rows, unsigned K, size_t stride, Expansion pair = {})
 {
+    static_assert(!Pair || (Strip && Groups == 2 && Tiles == 1));
+    if (Pair && (blockIdx.x & 1)) {
+        w.packed = pair.up;
+        in += 4 * K;
+        out = pair.up_out;
+    }
     unsigned lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
-    unsigned nt = blockIdx.x * Tiles, g0 = blockIdx.y * Groups;
+    unsigned nt = Pair ? blockIdx.x / 2 : blockIdx.x * Tiles, g0 = blockIdx.y * Groups;
     float4 acc[Groups][Tiles] = {};
     /* For an aligned verification tile, expose four complete 128-column
      * slices to the scheduler without a remainder loop or a runtime pitch.
@@ -285,6 +333,21 @@ project_a16(Trellis<FourBit> w, const uint2 *__restrict__ in,
         dst[0] = s.x; dst[8] = s.z;
         if (m + 1 < rows) { dst[stride] = s.y; dst[stride + 8] = s.w; }
     }
+    if (Pair) {
+        /* Eight gate and eight up CTAs produce one transform block. The
+         * last arrival acquires all 16 writes and sends the completed tile
+         * while other CTAs keep projecting. No spinning or counter reset:
+         * every launch advances each counter by 16, even across wrap. */
+        __syncthreads();
+        __shared__ int last;
+        unsigned group = nt / 8;
+        if (!threadIdx.x) {
+            cuda::atomic_ref<unsigned, cuda::thread_scope_device> count(pair.arrivals[group]);
+            last = (count.fetch_add(1, cuda::memory_order_acq_rel) & 15) == 15;
+        }
+        __syncthreads();
+        if (last) finish_expansion(pair, group, stride, reinterpret_cast<uint4 *>(sums));
+    }
 }
 
 template<unsigned Groups, unsigned Tiles, bool Finish = true>
@@ -328,22 +391,104 @@ static void project_half(const OcCudaExl3Mat *w, const float *x, size_t xs,
 
 OcError exl3_fragments::expand(const OcCudaExl3Mat &gate, const OcCudaExl3Mat &up,
                                const __half *down_scale, const float *x, float *a, float *b,
-                               __half *scratch, __half *fragments, cudaStream_t stream)
+                               __half *scratch, __half *local, __half *peer, unsigned *arrivals,
+                               cudaStream_t stream)
 {
-    unsigned width = gate.output_dim;
-    project_half<2, 1, false>(&gate, x, gate.input_dim, a, width, 16, scratch, stream);
-    project_half<2, 1, false>(&up, x, up.input_dim, b, width, 16, scratch, stream);
-    expand_fragments<<<dim3(width / 128, 16), 32, 0, stream>>>(
-        a, b, (const __half *)gate.svh_h, (const __half *)up.svh_h,
-        down_scale, width, (uint2 *)fragments);
+    unsigned width = gate.output_dim, k = gate.input_dim;
+    Expansion pair = {(const unsigned *)up.trellis, a, b, (const __half *)gate.svh_h,
+                      (const __half *)up.svh_h, down_scale, (uint4 *)local, (uint4 *)peer, arrivals};
+    uint2 *inputs = reinterpret_cast<uint2 *>(scratch);
+    prepare_pair<<<dim3(k / 128, 4), 128, 0, stream>>>(
+        x, (const __half *)gate.suh_h, (const __half *)up.suh_h, k, inputs);
+    if (gate.strips && up.strips && gate.bits_twice == up.bits_twice) {
+        auto launch = [&](auto weights) {
+            project_a16<2, 1, decltype(weights)::four_bit, true, true>
+                <<<width / 8, 256, 0, stream>>>(weights, inputs, a, 16, k, width, pair);
+        };
+        const unsigned *packed = (const unsigned *)gate.trellis;
+        if (gate.bits_twice == 8) launch(Trellis<true>{packed, width / 16, 8, gate.strips});
+        else launch(Trellis<false>{packed, width / 16, 7, gate.strips});
+    } else {
+        project_ready<2, 1, false>(&gate, a, width, 16, inputs, stream);
+        project_ready<2, 1, false>(&up, b, width, 16, inputs + 4 * k, stream);
+        expand_fragments<<<width / 128, 256, 0, stream>>>(pair, width);
+    }
     return cudaGetLastError() == cudaSuccess ? OC_OK : OC_ERR_BACKEND;
+}
+
+/* The two sides of the attention gate use the same transform. Send
+ * four rows together for contiguous peer writes; for the local O input,
+ * apply the sigmoid before the transform instead of materializing it. */
+template<bool Send>
+static __global__ void attention_input(const float *in, const float *gate, const __half *scale,
+                                       unsigned width, uint2 *out)
+{
+    unsigned lane = threadIdx.x % 32, warp = threadIdx.x / 32;
+    unsigned row = Send ? blockIdx.y * 4 + warp : blockIdx.y;
+    unsigned tile = blockIdx.x * 8 + lane / 4, k = tile * 16 + 2 * (lane & 3);
+    float v[4];
+    #pragma unroll
+    for (unsigned j = 0; j < 4; ++j) {
+        unsigned i = row * width + k + (j & 1) + (j / 2) * 8;
+        v[j] = in[i];
+        if (!Send) v[j] = __fmul_rn(v[j], 1.0f / (1.0f + expf(-gate[i])));
+    }
+    transform(v, lane, scale + k);
+    if (Send) {
+        __shared__ uint2 words[8][4][4];
+        words[lane / 4][warp][lane & 3] = compact(v);
+        __syncthreads();
+        unsigned slice = threadIdx.x / 16, word = threadIdx.x % 16;
+        out[(blockIdx.x * 8 + slice) * 64 + blockIdx.y * 16 + word] =
+            words[slice][word / 4][word % 4];
+    } else {
+        out[(tile * 16 + row) * 4 + (lane & 3)] = compact(v);
+    }
 }
 
 OcError exl3_fragments::prepare(const float *input, const __half *scale, unsigned width,
                                 __half *fragments, cudaStream_t stream)
 {
-    hadamard<true, true><<<dim3(width / 128, 16), 32, 0, stream>>>(
-        input, width, scale, 16, fragments, nullptr);
+    attention_input<true><<<dim3(width / 128, 4), 128, 0, stream>>>(
+        input, nullptr, scale, width, (uint2 *)fragments);
+    return cudaGetLastError() == cudaSuccess ? OC_OK : OC_ERR_BACKEND;
+}
+
+OcError exl3_fragments::project_attention(const OcCudaExl3Mat &w, const float *input,
+                                          const float *gate, float *out, __half *scratch,
+                                          cudaStream_t stream)
+{
+    attention_input<false><<<dim3(w.input_dim / 128, 16), 32, 0, stream>>>(
+        input, gate, (const __half *)w.suh_h, w.input_dim, (uint2 *)scratch);
+    project_ready<2, 1>(&w, out, w.output_dim, 16, scratch, stream);
+    return cudaGetLastError() == cudaSuccess ? OC_OK : OC_ERR_BACKEND;
+}
+
+static __global__ void return_gate(const float *src, const __half *scale, unsigned width, float *dst)
+{
+    unsigned lane = threadIdx.x, col = lane / 4 * 16 + 2 * (lane & 3);
+    unsigned base = blockIdx.y * width + blockIdx.x * 128;
+    __shared__ float4 row[32];
+    float v[4];
+    #pragma unroll
+    for (unsigned j = 0; j < 4; ++j)
+        v[j] = src[base + col + (j & 1) + (j / 2) * 8];
+    transform(v, lane);
+    #pragma unroll
+    for (unsigned j = 0; j < 4; ++j) {
+        unsigned k = col + (j & 1) + (j / 2) * 8;
+        reinterpret_cast<float *>(row)[k] = v[j] * __half2float(scale[blockIdx.x * 128 + k]);
+    }
+    __syncwarp();
+    reinterpret_cast<float4 *>(dst + base)[lane] = row[lane];
+}
+
+OcError exl3_fragments::project_gate(const OcCudaExl3Mat &w, const __half *fragments, float *tmp,
+                                     float *peer, cudaStream_t stream)
+{
+    project_ready<2, 1, false>(&w, tmp, w.output_dim, 16, fragments, stream);
+    return_gate<<<dim3(w.output_dim / 128, 16), 32, 0, stream>>>(
+        tmp, (const __half *)w.svh_h, w.output_dim, peer);
     return cudaGetLastError() == cudaSuccess ? OC_OK : OC_ERR_BACKEND;
 }
 

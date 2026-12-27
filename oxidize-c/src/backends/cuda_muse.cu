@@ -1383,11 +1383,15 @@ static OcError target_layers(OcMuseGpu *g, size_t rows, bool capture, size_t log
             (uint32_t)hd, ld->ring ? g->window : 0, 0, kmax, ld->ring, false,
             g->attn_scale, g->d_partial, paths, stream);
 
-        if (remote_gate) CUCHK(cudaStreamWaitEvent(stream, g->peer->done, 0));
-        k_sigmoid_gate_mul<<<(unsigned)((rows * qn + 255) / 256), 256, 0, stream>>>(
-            g->d_attn, g->d_gate, rows * qn);
-
-        e = muse_gemm_exl3(g, &ld->o, g->d_attn, qn, g->d_proj, D, rows, stream);
+        if (remote_gate) {
+            CUCHK(cudaStreamWaitEvent(stream, g->peer->done, 0));
+            e = exl3_fragments::project_attention(ld->o, g->d_attn, g->d_gate, g->d_proj,
+                                                  projection_scratch(g, 0), stream);
+        } else {
+            k_sigmoid_gate_mul<<<(unsigned)((rows * qn + 255) / 256), 256, 0, stream>>>(
+                g->d_attn, g->d_gate, rows * qn);
+            e = muse_gemm_exl3(g, &ld->o, g->d_attn, qn, g->d_proj, D, rows, stream);
+        }
         if (e != OC_OK) return e;
         residual(ld->post_attn_norm, ld->ffn_norm);
         if (group && g->peer) {

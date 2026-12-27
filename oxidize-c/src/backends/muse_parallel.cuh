@@ -37,6 +37,7 @@ struct Weights {
 struct Buffers {
     float *gate, *up;
     __half *scratch, *fragments;
+    unsigned *arrivals;
 };
 
 static OcError copy_slice(OcCudaExl3Mat &to, const OcCudaExl3Mat &w, size_t first, int owner)
@@ -61,12 +62,13 @@ static OcError copy_slice(OcCudaExl3Mat &to, const OcCudaExl3Mat &w, size_t firs
     return e;
 }
 
-static OcError expand(Weights w, Buffers b, unsigned width, unsigned first,
+static OcError expand(Weights w, Buffers b, __half *peer, unsigned width, unsigned first,
                       const float *x, cudaStream_t stream)
 {
     w.gate.output_dim = w.up.output_dim = width;
     return exl3_fragments::expand(w.gate, w.up, (const __half *)w.down.suh_h + first,
-                                  x, b.gate, b.up, b.scratch, b.fragments + rows * first, stream);
+                                  x, b.gate, b.up, b.scratch, b.fragments + rows * first,
+                                  peer + rows * first, b.arrivals, stream);
 }
 
 /* Capture both devices as one dependency graph. Events are only issued at
@@ -76,6 +78,7 @@ struct Peer {
     Weights draft[OC_MUSE_DRAFT_MAX_LAYERS] = {};
     OcCudaExl3Mat attention_gate[OC_MUSE_MAX_LAYERS] = {};
     Buffers right = {};
+    unsigned *left_arrivals = nullptr;
     OcCudaExl3Mat head = {};
     float *input = nullptr, *output = nullptr, *logits = nullptr;
     unsigned vocab_cut = 0;
@@ -120,10 +123,10 @@ struct Peer {
 
     OcError init_shards(OcMuseGpu *g) {
         CUCHK(cudaSetDevice(helper));
-        /* Two extra 128-column blocks on the owner hide the send;
-         * the return path similarly favors a shorter remote down shard. */
-        mid = (g->n_ff / 2 + 256) & ~127u;
-        out = (g->D * 9 / 16) & ~127u;
+        /* The helper reads its input and returns its output across PCIe.
+         * Bias both cuts toward the owner, on whole transform blocks. */
+        mid = (g->n_ff * 17 / 30) & ~127u;
+        out = (g->D * 7 / 12) & ~127u;
         if (mid >= g->n_ff || !out) return OC_ERR_MODEL;
         auto split = [&](Weights &w, const OcCudaExl3Mat &gate,
                          const OcCudaExl3Mat &up, const OcCudaExl3Mat &down) {
@@ -156,14 +159,20 @@ struct Peer {
         size_t width = g->n_ff - mid;
         CUCHK(cudaMalloc(&right.gate, rows * max(width, (size_t)g->n_head * g->hd) * sizeof(float)));
         CUCHK(cudaMalloc(&right.up, rows * width * sizeof(float)));
-        CUCHK(cudaMalloc(&right.scratch, rows * g->D * sizeof(__half)));
+        CUCHK(cudaMalloc(&right.scratch, 2 * rows * g->D * sizeof(__half)));
         CUCHK(cudaMalloc(&right.fragments, rows * g->n_ff * sizeof(__half)));
+        size_t counters = width / 128 * sizeof(unsigned);
+        CUCHK(cudaMalloc(&right.arrivals, counters));
+        CUCHK(cudaMemset(right.arrivals, 0, counters));
         CUCHK(cudaMalloc(&input, rows * g->D * sizeof(float)));
         CUCHK(cudaMalloc(&output, rows * (g->D - out) * sizeof(float)));
         CUCHK(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
         CUCHK(cudaEventCreateWithFlags(&right_ready, cudaEventDisableTiming));
         CUCHK(cudaEventCreateWithFlags(&done, cudaEventDisableTiming));
         CUCHK(cudaSetDevice(owner));
+        counters = mid / 128 * sizeof(unsigned);
+        CUCHK(cudaMalloc(&left_arrivals, counters));
+        CUCHK(cudaMemset(left_arrivals, 0, counters));
         CUCHK(cudaEventCreateWithFlags(&sent, cudaEventDisableTiming));
         CUCHK(cudaEventCreateWithFlags(&left_ready, cudaEventDisableTiming));
         return owner == 1 ? verify.init() : OC_OK;
@@ -188,9 +197,11 @@ struct Peer {
             cudaFree(input); cudaFree(output);
             cudaFree(right.gate); cudaFree(right.up);
             cudaFree(right.scratch); cudaFree(right.fragments);
+            cudaFree(right.arrivals);
             if (enabled[helper]) cudaDeviceDisablePeerAccess(owner);
         }
         cudaSetDevice(owner);
+        cudaFree(left_arrivals);
         if (sent) cudaEventDestroy(sent);
         if (left_ready) cudaEventDestroy(left_ready);
         if (enabled[owner]) cudaDeviceDisablePeerAccess(helper);
@@ -236,17 +247,14 @@ struct Peer {
      * A16 fragments and overlap its projection with Q, K, V and softmax. */
     OcError start_gate(OcMuseGpu *g, unsigned layer, cudaStream_t send) {
         auto &w = attention_gate[layer];
-        __half *fragments = projection_scratch(g, 3);
         OcError e = exl3_fragments::prepare(g->d_normed,
-            (const __half *)g->layers[layer].gate.suh_h, g->D, fragments, send);
+            (const __half *)g->layers[layer].gate.suh_h, g->D, right.scratch, send);
         if (e != OC_OK) return e;
-        push(fragments, right.scratch, rows * g->D * sizeof(__half), send);
         CUCHK(cudaEventRecord(sent, send));
         CUCHK(cudaSetDevice(helper));
         CUCHK(cudaStreamWaitEvent(stream, sent, 0));
-        e = exl3_fragments::project(w, right.scratch, right.gate, w.output_dim, stream);
+        e = exl3_fragments::project_gate(w, right.scratch, right.gate, g->d_gate, stream);
         if (e != OC_OK) return e;
-        push(right.gate, g->d_gate, rows * w.output_dim * sizeof(float), stream);
         CUCHK(cudaEventRecord(done, stream));
         CUCHK(cudaSetDevice(owner));
         return OC_OK;
@@ -257,21 +265,18 @@ struct Peer {
         unsigned d = g->D, f = g->n_ff;
         cudaStream_t main = group->streams[0];
         Buffers left = {g->d_ffn_gate, g->d_ffn_up, projection_scratch(g, 0),
-                        projection_scratch(g, 2)};
-        if (group->fork(2) != OC_OK) return OC_ERR_BACKEND;
-        push(x, input, rows * d * sizeof(float), group->streams[1]);
-        CUCHK(cudaEventRecord(sent, group->streams[1]));
-        OcError e = expand(local, left, mid, 0, x, main);
+                        projection_scratch(g, 2), left_arrivals};
+        /* Both transforms read x directly. The helper finishes reading
+         * before the down projection can overwrite the caller's workspace. */
+        CUCHK(cudaEventRecord(sent, main));
+        OcError e = expand(local, left, right.fragments, mid, 0, x, main);
         if (e != OC_OK) return e;
-        push(left.fragments, right.fragments, rows * mid * sizeof(__half), main);
         CUCHK(cudaEventRecord(left_ready, main));
 
         CUCHK(cudaSetDevice(helper));
         CUCHK(cudaStreamWaitEvent(stream, sent, 0));
-        e = expand(peer, right, f - mid, mid, input, stream);
+        e = expand(peer, right, left.fragments, f - mid, mid, x, stream);
         if (e != OC_OK) return e;
-        push(right.fragments + rows * mid, left.fragments + rows * mid,
-             rows * (f - mid) * sizeof(__half), stream);
         CUCHK(cudaEventRecord(right_ready, stream));
         CUCHK(cudaStreamWaitEvent(stream, left_ready, 0));
         e = exl3_fragments::project(peer.down, right.fragments, output, d - out, stream);

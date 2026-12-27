@@ -220,18 +220,37 @@ static void check_expand(OcCudaExl3Mat w, const float *x, float *y, float *scrat
     up.trellis = (const char *)w.trellis + width * w.input_dim / 2;
     up.svh_h = (const __half *)w.svh_h + width;
     const __half *scale = (const __half *)w.suh_h + width;
-    __half *fragments = nullptr;
-    CHECK(cudaMalloc(&fragments, n * sizeof(__half)) == cudaSuccess);
+    /* A shared input need not have the same scales for both matrices. */
+    std::vector<__half> scales(w.input_dim);
+    for (unsigned i = 0; i < w.input_dim; ++i) scales[i] = __float2half(i % 3 ? 0.375f : -0.75f);
+    __half *up_scale = nullptr, *fragments = nullptr;
+    unsigned *arrivals = nullptr;
+    CHECK(cudaMalloc(&up_scale, scales.size() * sizeof(__half)) == cudaSuccess);
+    CHECK(cudaMemcpy(up_scale, scales.data(), scales.size() * sizeof(__half), cudaMemcpyHostToDevice) == cudaSuccess);
+    up.suh_h = up_scale;
+    CHECK(cudaMalloc(&fragments, 2 * n * sizeof(__half)) == cudaSuccess);
+    CHECK(cudaMalloc(&arrivals, width / 128 * sizeof(unsigned)) == cudaSuccess);
+    std::vector<unsigned> wrap(width / 128, ~15u);
+    CHECK(cudaMemcpy(arrivals, wrap.data(), wrap.size() * sizeof(unsigned), cudaMemcpyHostToDevice) == cudaSuccess);
     std::vector<uint16_t> ref(n), got(n);
     CHECK(oc_cuda_exl3_gemm_a16(&w, x, w.input_dim, y, width, rows, scratch, nullptr) == OC_OK);
     CHECK(oc_cuda_exl3_gemm_a16(&up, x, w.input_dim, y + n, width, rows, scratch, nullptr) == OC_OK);
     swiglu<<<n / 256, 256>>>(y, y + n);
     CHECK(exl3_fragments::prepare(y, scale, width, fragments, nullptr) == OC_OK);
     CHECK(cudaMemcpy(ref.data(), fragments, n * sizeof(__half), cudaMemcpyDeviceToHost) == cudaSuccess);
-    CHECK(cudaMemset(fragments, 0xff, n * sizeof(__half)) == cudaSuccess);
-    CHECK(exl3_fragments::expand(w, up, scale, x, y, y + n, (__half *)scratch, fragments, nullptr) == OC_OK);
-    CHECK(cudaMemcpy(got.data(), fragments, n * sizeof(__half), cudaMemcpyDeviceToHost) == cudaSuccess);
-    CHECK(got == ref);
+    /* Cross unsigned wrap and reuse the same counters. Check both outputs. */
+    for (unsigned repeat = 0; repeat < 2; ++repeat) {
+        CHECK(cudaMemset(fragments, 0xff, 2 * n * sizeof(__half)) == cudaSuccess);
+        CHECK(cudaMemset(y, 0xff, 2 * n * sizeof(float)) == cudaSuccess);
+        CHECK(exl3_fragments::expand(w, up, scale, x, y, y + n, (__half *)scratch,
+                                     fragments, fragments + n, arrivals, nullptr) == OC_OK);
+        for (auto *dst : {fragments, fragments + n}) {
+            CHECK(cudaMemcpy(got.data(), dst, n * sizeof(__half), cudaMemcpyDeviceToHost) == cudaSuccess);
+            CHECK(got == ref);
+        }
+    }
+    CHECK(cudaFree(arrivals) == cudaSuccess);
+    CHECK(cudaFree(up_scale) == cudaSuccess);
     CHECK(cudaFree(fragments) == cudaSuccess);
 }
 
@@ -362,6 +381,7 @@ int main()
     CHECK(check_matrices(384, 640, {2, 3, 4, 5, 6, 7, 8, 10, 12, 14, 16}) == 0);
     /* Two full K strips; the narrow N path also batches multiple 16-row tiles. */
     CHECK(check_matrices(1024, 256, {7, 8}) == 0);
+    CHECK(check_matrices(1024, 512, {7, 8}) == 0);
     std::puts("EXL3 CUDA parity: PASS");
     if (const char *model = std::getenv("OC_MUSE_TEST_MODEL")) check_prefix(model);
     return 0;
