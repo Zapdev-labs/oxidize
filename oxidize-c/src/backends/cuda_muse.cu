@@ -461,7 +461,17 @@ static void attention(const float *q, const __half *k, const __half *v,
         }
         dim3 grid(n, kv, parts - shared);
         const auto *path = paths ? paths + i : nullptr;
-        if (pipeline)
+        /* Spend more warps per split only on narrow causal batches. */
+        if (pipeline && !bidi && heads == 16 * kv && parts - shared <= (span == 128 ? 12 : 8)) {
+            if (span == 128)
+                muse_attention::scan<8><<<grid, 256, 0, stream>>>(
+                    q + offset, k, v, pos + i, cap, heads, kv, window, scale,
+                    scratch, path, parts, shared);
+            else
+                muse_attention::scan<32><<<grid, 256, 0, stream>>>(
+                    q + offset, k, v, pos + i, cap, heads, kv, window, scale,
+                    scratch, path, parts, shared);
+        } else if (pipeline)
             muse_attention::partials<1, true><<<grid, 32, 0, stream>>>(
                 q + offset, k, v, pos + i, cap, heads, kv, window,
                 ring, bidi, scale, span, scratch, path, pos, parts, shared);
@@ -1871,7 +1881,7 @@ struct MuseStats {
 struct PromptSpans {
     static constexpr unsigned order = 10;
     const uint32_t *tokens;
-    size_t len, next = 0, start = 0;
+    size_t len, next = 0, start = 0, streak = 0;
     bool resync = false;
     uint32_t recent[order] = {};
     uint32_t *index = nullptr;
@@ -1909,7 +1919,11 @@ struct PromptSpans {
             start = index[bucket(recent)];
             if (!start || memcmp(tokens + start - order, recent, sizeof(recent))) return 0;
         }
-        size_t n = resync ? OC_MUSE_DRAFT_ROWS : start == next ? OC_MUSE_MAX_CHUNK : 128;
+        /* A matching suffix often ends at an edited identifier or value.
+         * Prove continuity on the cheap verification graph before widening. */
+        if (start != next) streak = 0;
+        size_t n = streak < 2 * OC_MUSE_DRAFT_ROWS ? OC_MUSE_DRAFT_ROWS :
+                   streak < 6 * OC_MUSE_DRAFT_ROWS ? 64 : OC_MUSE_MAX_CHUNK;
         if (n > budget) n = budget;
         if (n > len - start + 1) n = len - start + 1;
         memcpy(block + 1, tokens + start, (n - 1) * sizeof(*tokens));
@@ -1919,7 +1933,8 @@ struct PromptSpans {
     void commit(size_t count, size_t n) {
         /* On a single-token replacement, try one small probe after the
          * correction instead of rebuilding the draft's entire KV window. */
-        resync = count < n && count > order;
+        resync = count < n && streak + count > order;
+        streak = count == n ? streak + count : 0;
         next = (resync || count == n) ? start + count : 0;
     }
 };
@@ -2023,9 +2038,19 @@ static OcError muse_generate(OcMuseGpu *g, const OcTokenizer *tok,
         uint32_t block[OC_MUSE_MAX_CHUNK];
         block[0] = pending[count - 1];
         const size_t remaining = limit - stats->produced;
-        const size_t span = stats->produced >= spans.order ? spans.propose(block, remaining) : 0;
+        /* Reuse the full verifier graph at a short output limit. Stop at
+         * limit above; never speculate past the cache or a split change. */
+        size_t budget = remaining;
+        if (d && g->peer && stats->rounds && remaining < d->block &&
+            pos + d->block <= g->n_ctx && (pos >= 2048 || pos + d->block <= 2048))
+            budget = d->block;
+        const size_t span = stats->produced >= spans.order ? spans.propose(block, budget) : 0;
         size_t n = span ? span : (d ? d->block : 1);
-        if (n > remaining) n = remaining;
+        if (n > budget) n = budget;
+        /* Warp fallback and a pass straddling the split change both
+         * require contiguous history rather than speculative addressing. */
+        const bool can_branch = pos >= 32 && g->n_head / g->n_kv <= 16 &&
+                                (pos >= 2048 || pos + n <= 2048);
         muse_tree::Tree tree;
         const muse_tree::Layout *layout = nullptr;
         if (!span && n > 1) {
@@ -2042,10 +2067,7 @@ static OcError muse_generate(OcMuseGpu *g, const OcTokenizer *tok,
             muse_tree::Lattice lattice;
             OcError e = draft_propose(g, block[0], pos, &lattice, n);
             if (e != OC_OK) return e;
-            /* The warp fallback needs contiguous history, as does a pass
-             * straddling a change in the attention reduction partition. */
-            if (pos >= 32 && g->n_head / g->n_kv <= 16 &&
-                (pos >= 2048 || pos + n <= 2048)) {
+            if (can_branch) {
                 tree.build(lattice, pos, (unsigned)n, block);
                 n = tree.size;
                 layout = &tree.layout;
@@ -2059,13 +2081,21 @@ static OcError muse_generate(OcMuseGpu *g, const OcTokenizer *tok,
                     block[i] = lattice.token[i-1][prev];
                 }
             }
+        } else if (span == OC_MUSE_DRAFT_ROWS && can_branch) {
+            /* A copy is a single path, so it can replay the same graph
+             * without running the draft or compacting the result. */
+            for (unsigned r = 0; r < n; ++r) {
+                tree.layout.pos[r] = pos + r;
+                for (unsigned i = 0; i <= r; ++i) tree.layout.path[r].row[i] = i;
+            }
+            layout = &tree.layout;
         }
         OcError e = target_forward_step(g, block, pos, n, n, layout);
         if (e != OC_OK) return e;
         written = pos + n > written ? pos + n : written;
         CUCHK(cudaMemcpy(pending, g->d_argmax, n * sizeof(uint32_t),
                          cudaMemcpyDeviceToHost));
-        if (layout) {
+        if (layout && !span) {
             muse_tree::Path path;
             count = tree.follow(block, pending, &path);
             if (path.row[count-1] != count-1) {

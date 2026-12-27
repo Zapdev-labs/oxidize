@@ -251,6 +251,143 @@ static __global__ void partials(const float *q, const __half *keys, const __half
     }
 }
 
+/* A 16-row verifier has too few independent splits to hide the latency of
+ * 32 sequential softmax updates in one warp. Score the tiles in parallel,
+ * scan just their maxima, then accumulate masses and values in the original
+ * tile order. Each warp owns two eight-column stripes of the value product.
+ * This changes neither the split boundaries nor the floating point sums. */
+template<unsigned Tiles>
+static __global__ void scan(const float *q, const __half *keys, const __half *values,
+                            const int64_t *pos, unsigned cap, unsigned heads, unsigned kv,
+                            unsigned window, float scale, AttnPartial *scratch,
+                            const muse_tree::Path *paths, unsigned parts, unsigned offset)
+{
+    static_assert(Tiles == 8 || Tiles == 32);
+    constexpr unsigned span = Tiles * 16, warps = 8, count = Tiles / warps;
+    const unsigned row = blockIdx.x, base = row * heads + blockIdx.y * 16;
+    const unsigned tid = threadIdx.x, warp = tid / 32, lane = tid % 32;
+    const unsigned h = lane / 4, pair = 2 * (lane & 3), part = blockIdx.z + offset;
+    unsigned p = (unsigned)pos[row], first = window && p >= window ? p + 1 - window : 0;
+    unsigned start = first + part * span, end = min(start + span, p + 1);
+    AttnPartial *dst = scratch + base * parts + part;
+    if (start >= end) {
+        if (tid < 16) dst[tid * parts].mass = 0;
+        return;
+    }
+    unsigned prefix = paths ? (unsigned)*pos : 0;
+    const auto *path = paths && end > prefix ? paths + row : nullptr;
+    unsigned slot = window ? start % cap : start;
+    auto address = [&](unsigned i) {
+        /* Padded keys have zero probability. Use a live value even there. */
+        if (start + i >= end) i = 0;
+        return (tree_slot(start + i, prefix, path, slot + i, cap) * kv + blockIdx.y) * 128;
+    };
+
+    __shared__ unsigned slots[span];
+    __shared__ float peak[16][Tiles + 1], keep[Tiles][16], mass[Tiles][16];
+    __shared__ uint4 hi[Tiles][32], lo[Tiles][32];
+    for (unsigned i = tid; i < span; i += warps * 32) slots[i] = address(i);
+    unsigned k0[count], k1[count];
+    float4 a[count] = {}, b[count] = {};
+    #pragma unroll
+    for (unsigned i = 0; i < count; ++i) {
+        unsigned r = (warp + i * warps) * 16 + h;
+        k0[i] = address(r);
+        k1[i] = address(r + 8);
+    }
+    #pragma unroll
+    for (unsigned j = 0; j < 8; ++j) {
+        const float *x = q + (base + h) * 128 + j * 16 + pair, *y = x + 8 * 128;
+        uint4 u = muse_mma::activation(muse_mma::load_pair(x), muse_mma::load_pair(x + 8));
+        uint4 v = muse_mma::activation(muse_mma::load_pair(y), muse_mma::load_pair(y + 8));
+        uint4 qh = make_uint4(u.x, v.x, u.y, v.y), ql = make_uint4(u.z, v.z, u.w, v.w);
+        #pragma unroll
+        for (unsigned i = 0; i < count; ++i) {
+            const unsigned *r = (const unsigned *)(keys + k0[i] + j * 16 + pair);
+            const unsigned *s = (const unsigned *)(keys + k1[i] + j * 16 + pair);
+            muse_mma::mma(a[i], qh, r[0], r[4]); muse_mma::mma(b[i], qh, s[0], s[4]);
+            muse_mma::mma(a[i], ql, r[0], r[4]); muse_mma::mma(b[i], ql, s[0], s[4]);
+        }
+    }
+    #pragma unroll
+    for (unsigned i = 0; i < count; ++i) {
+        unsigned t = warp + i * warps;
+        int left = (int)(end - start) - (int)(t * 16 + pair);
+        auto scores = [&](float &x, float &y, float &z, float &w, unsigned head) {
+            x = left > 0 ? x * scale : -INFINITY;
+            y = left > 1 ? y * scale : -INFINITY;
+            z = left > 8 ? z * scale : -INFINITY;
+            w = left > 9 ? w * scale : -INFINITY;
+            float m = row_max(fmaxf(fmaxf(x, y), fmaxf(z, w)));
+            if (!pair) peak[head][t] = m;
+        };
+        scores(a[i].x, a[i].y, b[i].x, b[i].y, h);
+        scores(a[i].z, a[i].w, b[i].z, b[i].w, h + 8);
+    }
+    __syncthreads();
+    for (unsigned i = tid; i < Tiles * 16; i += warps * 32) {
+        unsigned head = i / Tiles, t = i % Tiles;
+        float m = peak[head][t];
+        #pragma unroll
+        for (unsigned d = 1; d < Tiles; d <<= 1) {
+            float before = __shfl_up_sync(~0u, m, d, Tiles);
+            if (t >= d) m = fmaxf(m, before);
+        }
+        float before = __shfl_up_sync(~0u, m, 1, Tiles);
+        peak[head][t] = m;
+        keep[t][head] = t ? __expf(before - m) : 0;
+        if (t == Tiles - 1) dst[head * parts].peak = m;
+    }
+    __syncthreads();
+    #pragma unroll
+    for (unsigned i = 0; i < count; ++i) {
+        unsigned t = warp + i * warps;
+        auto prob = [&](float x, float y, float z, float w, unsigned head) {
+            float m = peak[head][t];
+            x = __expf(x - m); y = __expf(y - m);
+            z = __expf(z - m); w = __expf(w - m);
+            float l = row_sum((x + y) + (z + w));
+            if (!pair) mass[t][head] = l;
+            return muse_mma::activation(make_float2(x, y), make_float2(z, w));
+        };
+        uint4 u = prob(a[i].x, a[i].y, b[i].x, b[i].y, h);
+        uint4 v = prob(a[i].z, a[i].w, b[i].z, b[i].w, h + 8);
+        hi[t][lane] = make_uint4(u.x, v.x, u.y, v.y);
+        lo[t][lane] = make_uint4(u.z, v.z, u.w, v.w);
+    }
+    __syncthreads();
+    if (tid < 16) {
+        float l = 0;
+        #pragma unroll
+        for (unsigned t = 0; t < Tiles; ++t) l = l * keep[t][tid] + mass[t][tid];
+        dst[tid * parts].mass = l;
+    }
+    float4 acc[2] = {};
+    #pragma unroll 8
+    for (unsigned t = 0; t < (end - start + 15) / 16; ++t) {
+        unsigned r = t * 16 + pair;
+        #pragma unroll
+        for (unsigned i = 0; i < 2; ++i) {
+            unsigned col = (warp + i * warps) * 8 + h;
+            auto value = [&](unsigned j) {
+                return (unsigned)__half_as_ushort(values[slots[r + j] + col]);
+            };
+            unsigned x = value(0) | value(1) << 16, y = value(8) | value(9) << 16;
+            float4 &z = acc[i];
+            z.x *= keep[t][h]; z.y *= keep[t][h];
+            z.z *= keep[t][h + 8]; z.w *= keep[t][h + 8];
+            muse_mma::mma(z, hi[t][lane], x, y);
+            muse_mma::mma(z, lo[t][lane], x, y);
+        }
+    }
+    #pragma unroll
+    for (unsigned i = 0; i < 2; ++i) {
+        unsigned j = (warp + i * warps) * 4 + pair / 2;
+        dst[h * parts].value[j] = make_float2(acc[i].x, acc[i].y);
+        dst[(h + 8) * parts].value[j] = make_float2(acc[i].z, acc[i].w);
+    }
+}
+
 /* One block per output head. Ignore empty splits at the causal tail. */
 static __global__ void merge(const AttnPartial *scratch, unsigned parts, float *out)
 {

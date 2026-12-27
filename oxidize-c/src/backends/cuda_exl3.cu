@@ -119,6 +119,44 @@ static __device__ __forceinline__ void butterfly(float &a, float &b)
     b = t - b;
 }
 
+static __device__ __forceinline__ void transform(float (&v)[4], unsigned lane,
+                                                  const __half *input_scale = nullptr)
+{
+    #pragma unroll
+    for (unsigned j = 0; j < 4; j += 2) {
+        if (input_scale) {
+            /* Keep the same contracted first butterfly as the standalone
+             * A16 input transform, even when its producer is inlined. */
+            float even = v[j], s = __half2float(input_scale[j * 4]);
+            float odd = __fmul_rn(v[j + 1], __half2float(input_scale[j * 4 + 1]));
+            v[j] = __fmaf_rn(even, s, odd);
+            v[j + 1] = __fmaf_rn(even, s, -odd);
+        } else {
+            butterfly(v[j], v[j + 1]);
+        }
+    }
+    #pragma unroll
+    for (unsigned s = 1; s < 32; s <<= 1) {
+        if (s == 4) {
+            butterfly(v[0], v[2]);
+            butterfly(v[1], v[3]);
+        }
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            float other = __shfl_xor_sync(~0u, v[j], s);
+            v[j] = (lane & s) ? other - v[j] : v[j] + other;
+        }
+    }
+    #pragma unroll
+    for (float &x : v) x *= 0.08838834764831844055f;
+}
+
+static __device__ __forceinline__ uint2 compact(const float (&v)[4])
+{
+    return make_uint2(muse_mma::pack(make_float2(v[0], v[1])),
+                      muse_mma::pack(make_float2(v[2], v[3])));
+}
+
 template<bool Input, bool Compact = false>
 __global__ void hadamard(const float *in, size_t stride, const __half *scale,
                          unsigned rows, void *fragments, float *out)
@@ -137,36 +175,48 @@ __global__ void hadamard(const float *in, size_t stride, const __half *scale,
     for (unsigned j = 0; j < 4; ++j) {
         unsigned col = k + (j & 1) + (j / 2) * 8;
         v[j] = in[row * stride + col];
-        if (Input) v[j] *= __half2float(scale[col]);
+        if (Input && !Compact) v[j] *= __half2float(scale[col]);
     }
-    butterfly(v[0], v[1]);
-    butterfly(v[2], v[3]);
-    #pragma unroll
-    for (unsigned s = 1; s < 32; s <<= 1) {
-        if (s == 4) {
-            butterfly(v[0], v[2]);
-            butterfly(v[1], v[3]);
-        }
+    transform(v, lane, Compact ? scale + k : nullptr);
+    if (Compact) static_cast<uint2 *>(fragments)[idx] = compact(v);
+    else if (Input)
+        static_cast<uint4 *>(fragments)[idx] =
+            muse_mma::activation(make_float2(v[0], v[1]), make_float2(v[2], v[3]));
+    else {
         #pragma unroll
-        for (int j = 0; j < 4; ++j) {
-            float other = __shfl_xor_sync(~0u, v[j], s);
-            v[j] = (lane & s) ? other - v[j] : v[j] + other;
-        }
-    }
-    #pragma unroll
-    for (unsigned j = 0; j < 4; ++j) {
-        v[j] *= 0.08838834764831844055f;
-        if (!Input) {
+        for (unsigned j = 0; j < 4; ++j) {
             unsigned col = k + (j & 1) + (j / 2) * 8;
             out[row * stride + col] = v[j] * __half2float(scale[col]);
         }
     }
-    if (Compact)
-        static_cast<uint2 *>(fragments)[idx] = make_uint2(
-            muse_mma::pack(make_float2(v[0], v[1])), muse_mma::pack(make_float2(v[2], v[3])));
-    else if (Input)
-        static_cast<uint4 *>(fragments)[idx] =
-            muse_mma::activation(make_float2(v[0], v[1]), make_float2(v[2], v[3]));
+}
+
+/* Both inverse transforms, SwiGLU, and the next input transform cover
+ * exactly the same 128 columns. Don't write three intermediates to VRAM. */
+static __global__ void expand_fragments(const float *gate, const float *up,
+                                         const __half *gate_scale, const __half *up_scale,
+                                         const __half *down_scale, unsigned width, uint2 *out)
+{
+    unsigned lane = threadIdx.x, row = blockIdx.y;
+    unsigned tile = blockIdx.x * 8 + lane / 4;
+    unsigned k = tile * 16 + 2 * (lane & 3);
+    float a[4], b[4];
+    #pragma unroll
+    for (unsigned j = 0; j < 4; ++j) {
+        unsigned i = row * width + k + (j & 1) + (j / 2) * 8;
+        a[j] = gate[i]; b[j] = up[i];
+    }
+    transform(a, lane);
+    transform(b, lane);
+    #pragma unroll
+    for (unsigned j = 0; j < 4; ++j) {
+        unsigned col = k + (j & 1) + (j / 2) * 8;
+        float g = __fmul_rn(a[j], __half2float(gate_scale[col]));
+        float u = __fmul_rn(b[j], __half2float(up_scale[col]));
+        a[j] = __fmul_rn(g / (1.0f + expf(-g)), u);
+    }
+    transform(a, lane, down_scale + k);
+    out[(tile * 16 + row) * 4 + (lane & 3)] = compact(a);
 }
 
 /* One CTA handles up to 64 positions x 64 features. Reuse each trellis
@@ -237,7 +287,7 @@ project_a16(Trellis<FourBit> w, const uint2 *__restrict__ in,
     }
 }
 
-template<unsigned Groups, unsigned Tiles>
+template<unsigned Groups, unsigned Tiles, bool Finish = true>
 static void project_ready(const OcCudaExl3Mat *w, float *y, size_t ys, unsigned rows,
                           const void *scratch, cudaStream_t stream)
 {
@@ -259,11 +309,12 @@ static void project_ready(const OcCudaExl3Mat *w, float *y, size_t ys, unsigned 
     else
         project_a16<Groups, Tiles><<<grid, 256, 0, stream>>>(Trellis<false>{packed, N / 16, w->bits_twice, w->strips},
                                                  (const uint2 *)scratch, y, rows, K, ys);
-    hadamard<false><<<dim3(N / 128, rows), 32, 0, stream>>>(
-        y, ys, (const __half *)w->svh_h, rows, nullptr, y);
+    if (Finish)
+        hadamard<false><<<dim3(N / 128, rows), 32, 0, stream>>>(
+            y, ys, (const __half *)w->svh_h, rows, nullptr, y);
 }
 
-template<unsigned Groups, unsigned Tiles>
+template<unsigned Groups, unsigned Tiles, bool Finish = true>
 static void project_half(const OcCudaExl3Mat *w, const float *x, size_t xs,
                          float *y, size_t ys, unsigned rows, void *scratch,
                          cudaStream_t stream)
@@ -272,7 +323,20 @@ static void project_half(const OcCudaExl3Mat *w, const float *x, size_t xs,
     unsigned padded = (rows + tile - 1) / tile * tile;
     hadamard<true, true><<<dim3(w->input_dim / 128, padded), 32, 0, stream>>>(
         x, xs, (const __half *)w->suh_h, rows, scratch, nullptr);
-    project_ready<Groups, Tiles>(w, y, ys, rows, scratch, stream);
+    project_ready<Groups, Tiles, Finish>(w, y, ys, rows, scratch, stream);
+}
+
+OcError exl3_fragments::expand(const OcCudaExl3Mat &gate, const OcCudaExl3Mat &up,
+                               const __half *down_scale, const float *x, float *a, float *b,
+                               __half *scratch, __half *fragments, cudaStream_t stream)
+{
+    unsigned width = gate.output_dim;
+    project_half<2, 1, false>(&gate, x, gate.input_dim, a, width, 16, scratch, stream);
+    project_half<2, 1, false>(&up, x, up.input_dim, b, width, 16, scratch, stream);
+    expand_fragments<<<dim3(width / 128, 16), 32, 0, stream>>>(
+        a, b, (const __half *)gate.svh_h, (const __half *)up.svh_h,
+        down_scale, width, (uint2 *)fragments);
+    return cudaGetLastError() == cudaSuccess ? OC_OK : OC_ERR_BACKEND;
 }
 
 OcError exl3_fragments::prepare(const float *input, const __half *scale, unsigned width,

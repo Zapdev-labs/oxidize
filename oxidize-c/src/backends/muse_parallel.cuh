@@ -62,16 +62,11 @@ static OcError copy_slice(OcCudaExl3Mat &to, const OcCudaExl3Mat &w, size_t firs
 }
 
 static OcError expand(Weights w, Buffers b, unsigned width, unsigned first,
-                      const float *x, unsigned d, cudaStream_t stream)
+                      const float *x, cudaStream_t stream)
 {
     w.gate.output_dim = w.up.output_dim = width;
-    OcError e = oc_cuda_exl3_gemm_a16(&w.gate, x, d, b.gate, width, rows, b.scratch, stream);
-    if (e != OC_OK) return e;
-    e = oc_cuda_exl3_gemm_a16(&w.up, x, d, b.up, width, rows, b.scratch, stream);
-    if (e != OC_OK) return e;
-    k_silu_mul<<<rows * width / 256, 256, 0, stream>>>(b.gate, b.up, rows * width);
-    return exl3_fragments::prepare(b.gate, (const __half *)w.down.suh_h + first,
-                                    width, b.fragments + rows * first, stream);
+    return exl3_fragments::expand(w.gate, w.up, (const __half *)w.down.suh_h + first,
+                                  x, b.gate, b.up, b.scratch, b.fragments + rows * first, stream);
 }
 
 /* Capture both devices as one dependency graph. Events are only issued at
@@ -267,14 +262,14 @@ struct Peer {
         if (group->fork(2) != OC_OK) return OC_ERR_BACKEND;
         push(x, input, rows * d * sizeof(float), group->streams[1]);
         CUCHK(cudaEventRecord(sent, group->streams[1]));
-        OcError e = expand(local, left, mid, 0, x, d, main);
+        OcError e = expand(local, left, mid, 0, x, main);
         if (e != OC_OK) return e;
         push(left.fragments, right.fragments, rows * mid * sizeof(__half), main);
         CUCHK(cudaEventRecord(left_ready, main));
 
         CUCHK(cudaSetDevice(1));
         CUCHK(cudaStreamWaitEvent(stream, sent, 0));
-        e = expand(peer, right, f - mid, mid, input, d, stream);
+        e = expand(peer, right, f - mid, mid, input, stream);
         if (e != OC_OK) return e;
         push(right.fragments + rows * mid, left.fragments + rows * mid,
              rows * (f - mid) * sizeof(__half), stream);

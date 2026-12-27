@@ -3,6 +3,7 @@
  * against the CPU decoder, with unaligned strides and output canaries. */
 #include "oxidize/cuda_exl3.h"
 #include "oxidize/cuda_muse.h"
+#include "../src/backends/exl3_fragments.cuh"
 #include "../src/backends/muse_attention.cuh"
 #include "../src/backends/muse_vocab.cuh"
 #include <cuda_runtime.h>
@@ -50,6 +51,7 @@ static void check_a16(const OcCudaExl3Mat &gpu, const float *dx, float *dy,
 
 /* A target miss on the first-ranked child can still take its sibling and
  * continue. The rejected sibling must not contribute either keys or values. */
+template<unsigned Tiles>
 static void check_tree(bool ring)
 {
     muse_tree::Lattice draft = {};
@@ -62,7 +64,7 @@ static void check_tree(bool ring)
     draft.token[0][0] = 42;
     draft.token[0][1] = 43;
     draft.token[1][3] = 55;
-    constexpr unsigned base = 510, rows = 4, heads = 16, dim = 128;
+    constexpr unsigned span = Tiles * 16, base = 4 * span - 2, rows = 4, heads = 16, dim = 128;
     uint32_t tokens[rows] = {11}, next[rows] = {43, 999, 55, 77};
     muse_tree::Tree tree;
     tree.build(draft, base, rows, tokens);
@@ -74,8 +76,8 @@ static void check_tree(bool ring)
     next[0] = 37;
     CHECK(tree.follow(tokens, next, &path) == 1 && next[0] == 37);
 
-    const unsigned cap = ring ? 512 : 520, window = ring ? 128 : 0;
-    constexpr unsigned parts = 5, span = 128, stride = heads * dim;
+    const unsigned cap = ring ? 4 * span : 4 * span + 8, window = ring ? span + 11 : 0;
+    constexpr unsigned parts = 5, stride = heads * dim;
     const float scale = 1.f / std::sqrt(float(dim));
     std::mt19937 rng(17);
     std::vector<float> q(rows * stride), got(q.size()), ref(stride);
@@ -116,6 +118,15 @@ static void check_tree(bool ring)
         scale, span, scratch, layout->path, layout->pos, parts, 0);
     muse_attention::merge<<<rows*heads, 256>>>(scratch, parts, out);
     std::vector<float> pipelined(got.size());
+    CHECK(cudaMemcpy(pipelined.data(), out, got.size()*sizeof(float), cudaMemcpyDeviceToHost) == cudaSuccess);
+    CHECK(pipelined == got);
+    /* The selected path wraps a physical slot; all extra splits are empty.
+     * Poison scratch so stale mass cannot make an empty split look valid. */
+    CHECK(cudaMemset(scratch, 0xff, parts * heads * rows * sizeof(*scratch)) == cudaSuccess);
+    muse_attention::scan<Tiles><<<dim3(rows, 1, parts), 256>>>(
+        dq, dk, dv, layout->pos, cap, heads, 1, window, scale,
+        scratch, layout->path, parts, 0);
+    muse_attention::merge<<<rows*heads, 256>>>(scratch, parts, out);
     CHECK(cudaMemcpy(pipelined.data(), out, got.size()*sizeof(float), cudaMemcpyDeviceToHost) == cudaSuccess);
     CHECK(pipelined == got);
     for (unsigned row = 0; row < rows; ++row) {
@@ -192,6 +203,38 @@ static void check_vocab()
     CHECK(cudaFree(logits) == cudaSuccess);
 }
 
+static __global__ void swiglu(float *gate, const float *up)
+{
+    unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
+    float x = gate[i];
+    gate[i] = (x / (1.f + expf(-x))) * up[i];
+}
+
+/* Fuse only if the exchanged fragments match the separate projections.
+ * Use distinct halves of one packed matrix, including an offset scale. */
+static void check_expand(OcCudaExl3Mat w, const float *x, float *y, float *scratch)
+{
+    unsigned width = w.output_dim / 2, rows = 16, n = rows * width;
+    w.output_dim = width;
+    OcCudaExl3Mat up = w;
+    up.trellis = (const char *)w.trellis + width * w.input_dim / 2;
+    up.svh_h = (const __half *)w.svh_h + width;
+    const __half *scale = (const __half *)w.suh_h + width;
+    __half *fragments = nullptr;
+    CHECK(cudaMalloc(&fragments, n * sizeof(__half)) == cudaSuccess);
+    std::vector<uint16_t> ref(n), got(n);
+    CHECK(oc_cuda_exl3_gemm_a16(&w, x, w.input_dim, y, width, rows, scratch, nullptr) == OC_OK);
+    CHECK(oc_cuda_exl3_gemm_a16(&up, x, w.input_dim, y + n, width, rows, scratch, nullptr) == OC_OK);
+    swiglu<<<n / 256, 256>>>(y, y + n);
+    CHECK(exl3_fragments::prepare(y, scale, width, fragments, nullptr) == OC_OK);
+    CHECK(cudaMemcpy(ref.data(), fragments, n * sizeof(__half), cudaMemcpyDeviceToHost) == cudaSuccess);
+    CHECK(cudaMemset(fragments, 0xff, n * sizeof(__half)) == cudaSuccess);
+    CHECK(exl3_fragments::expand(w, up, scale, x, y, y + n, (__half *)scratch, fragments, nullptr) == OC_OK);
+    CHECK(cudaMemcpy(got.data(), fragments, n * sizeof(__half), cudaMemcpyDeviceToHost) == cudaSuccess);
+    CHECK(got == ref);
+    CHECK(cudaFree(fragments) == cudaSuccess);
+}
+
 static int check_matrices(unsigned K, unsigned N, std::initializer_list<unsigned> bits)
 {
     const unsigned M = 256, xs = K + 3, ys = N + 5;
@@ -221,6 +264,7 @@ static int check_matrices(unsigned K, unsigned N, std::initializer_list<unsigned
         CHECK(oc_cuda_exl3_upload(&cpu, &gpu) == OC_OK);
         CHECK(oc_exl3_matmul(&cpu, x.data(), xs, reference.data(), ys, M) == OC_OK);
         check_a16(gpu, dx, dy, scratch, xs, ys, reference);
+        if (gpu.strips && K >= N && N % 256 == 0) check_expand(gpu, dx, dy, scratch);
         for (unsigned rows : {1, 3, 8, 9, 15, 16, 17, 32, 33}) {
             CHECK(cudaMemset(dy, 0xff, y.size() * sizeof(float)) == cudaSuccess);
             CHECK(oc_cuda_exl3_gemm_multi(&gpu, dx, xs, dy, ys, rows, nullptr, scratch) == OC_OK);
@@ -303,8 +347,10 @@ static void check_prefix(const char *path)
 
 int main()
 {
-    check_tree(false);
-    check_tree(true);
+    for (bool ring : {false, true}) {
+        check_tree<8>(ring);
+        check_tree<32>(ring);
+    }
     check_vocab();
     CHECK(check_matrices(384, 640, {2, 3, 4, 5, 6, 7, 8, 10, 12, 14, 16}) == 0);
     /* Two full K strips; the narrow N path also batches multiple 16-row tiles. */
